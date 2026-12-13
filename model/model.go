@@ -1,0 +1,94 @@
+// Package model holds the records Quarry keeps. Every other package speaks
+// in these types.
+package model
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"time"
+)
+
+type Tenant struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// TokenKind says what a token may do; see package api for the rules.
+type TokenKind string
+
+const (
+	// Admin manages sources, people, secrets and tokens of its tenant.
+	Admin TokenKind = "admin"
+	// Service is held by an agent platform; it searches for the person
+	// named in each request.
+	Service TokenKind = "service"
+	// User is bound to one person and always acts as them.
+	User TokenKind = "user"
+	// Connector may only push events to one push source.
+	Connector TokenKind = "connector"
+)
+
+func ParseTokenKind(s string) (TokenKind, error) {
+	switch k := TokenKind(s); k {
+	case Admin, Service, User, Connector:
+		return k, nil
+	}
+	return "", fmt.Errorf("unknown token kind %q: expected admin, service, user or connector", s)
+}
+
+type Token struct {
+	ID        string    `json:"id"`
+	TenantID  string    `json:"-"`
+	Kind      TokenKind `json:"kind"`
+	Principal string    `json:"principal,omitempty"` // user tokens: the person
+	SourceID  string    `json:"source_id,omitempty"` // connector tokens: the source
+	Label     string    `json:"label,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type Source struct {
+	ID         string          `json:"id"`
+	TenantID   string          `json:"-"`
+	Kind       string          `json:"kind"`
+	Name       string          `json:"name"`
+	Config     json.RawMessage `json:"config,omitempty"`
+	Cursor     string          `json:"-"`
+	LastSyncAt *time.Time      `json:"last_sync_at"`
+	LastError  string          `json:"last_error,omitempty"`
+	// Syncing: a run holds the source's lease now.
+	Syncing bool `json:"syncing"`
+	// SyncRequested: someone asked for a run that has not started yet.
+	SyncRequested bool `json:"sync_requested"`
+}
+
+// Document is one searchable item from a source.
+type Document struct {
+	ID          string   `json:"id"`
+	TenantID    string   `json:"-"`
+	SourceID    string   `json:"source_id"`
+	ExternalID  string   `json:"external_id"`
+	Title       string   `json:"title"`
+	URL         string   `json:"url,omitempty"`
+	Author      string   `json:"author,omitempty"`
+	UpdatedAt   int64    `json:"updated_at,omitempty"` // Unix seconds; 0 when unknown
+	ContentHash string   `json:"-"`
+	ACL         []string `json:"-"`
+	Body        string   `json:"-"`
+}
+
+// Passage is one searchable piece of a document's text.
+type Passage struct {
+	ID         int64
+	DocumentID string
+	Ordinal    int
+	Text       string
+	Embedding  []float32
+}
+
+// DocumentID is stable: the same source item always gets the same id.
+func DocumentID(sourceID, externalID string) string {
+	sum := sha256.Sum256([]byte(sourceID + "\x1f" + externalID))
+	return "doc_" + hex.EncodeToString(sum[:])[:24]
+}

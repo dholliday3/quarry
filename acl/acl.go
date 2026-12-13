@@ -1,0 +1,78 @@
+// Package acl defines permission tokens. A document's ACL is a list of
+// tokens; a person is expanded to the tokens they hold; a document is
+// visible when the two share one.
+//
+//   - public: everyone in the tenant.
+//   - user:<email>: one person.
+//   - domain:<example.com>: everyone with an email at that domain.
+//   - group:<namespace>:<id>: members a source reports, such as a Slack channel.
+package acl
+
+import (
+	"strings"
+)
+
+const Public = "public"
+
+func User(email string) string    { return "user:" + strings.ToLower(strings.TrimSpace(email)) }
+func Domain(domain string) string { return "domain:" + strings.ToLower(strings.TrimSpace(domain)) }
+func Group(ns, id string) string  { return "group:" + ns + ":" + id }
+func IsGroup(token string) bool {
+	return strings.HasPrefix(token, "group:") && len(token) > len("group:")
+}
+func NormalizeEmail(e string) string { return strings.ToLower(strings.TrimSpace(e)) }
+
+// Normalize trims tokens, lowercases emails and domains, and drops empties
+// and duplicates, keeping order.
+func Normalize(tokens []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(tokens))
+	for _, t := range tokens {
+		t = strings.TrimSpace(t)
+		switch {
+		case t == "":
+			continue
+		case strings.HasPrefix(t, "user:"):
+			t = User(t[len("user:"):])
+		case strings.HasPrefix(t, "domain:"):
+			t = Domain(t[len("domain:"):])
+		}
+		if !seen[t] {
+			seen[t] = true
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// Principal is who a request acts for, expanded to the tokens they hold.
+type Principal struct {
+	Email  string // empty for nobody
+	Tokens []string
+}
+
+// Anonymous sees only workspace-wide documents.
+func Anonymous() Principal { return Principal{Tokens: []string{Public}} }
+
+// ForEmail holds public, user:<email> and domain:<their domain>; group
+// tokens are added by the caller.
+func ForEmail(email string) Principal {
+	email = NormalizeEmail(email)
+	p := Principal{Email: email, Tokens: []string{Public, User(email)}}
+	if at := strings.LastIndexByte(email, '@'); at > 0 && at < len(email)-1 {
+		p.Tokens = append(p.Tokens, Domain(email[at+1:]))
+	}
+	return p
+}
+
+// CanSee reports whether the principal holds one of the document's tokens.
+func (p Principal) CanSee(acl []string) bool {
+	for _, a := range acl {
+		for _, t := range p.Tokens {
+			if a == t {
+				return true
+			}
+		}
+	}
+	return false
+}

@@ -1,0 +1,163 @@
+// Package connector is the contract between Quarry's core and the systems it
+// indexes. A connector returns batches of events; the sync runner applies
+// them and saves the cursor after each batch, so an interrupted sync resumes
+// where it stopped. External connectors send the same events over HTTP to a
+// push source. docs/connectors.md describes the contract in full, and the
+// conformance package checks a connector against it.
+package connector
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"sort"
+	"sync"
+)
+
+// Document is an item as a connector (or the push API) hands it in.
+type Document struct {
+	ExternalID string   `json:"external_id"`
+	Title      string   `json:"title"`
+	Text       string   `json:"text,omitempty"`
+	URL        string   `json:"url,omitempty"`
+	Author     string   `json:"author,omitempty"`
+	UpdatedAt  int64    `json:"updated_at,omitempty"` // Unix seconds
+	ACL        []string `json:"acl"`
+	// File, when Text is empty, is extracted by its extension (PDF, Office...).
+	File *File `json:"file,omitempty"`
+}
+
+// File carries raw bytes; over JSON, base64 in content_base64.
+type File struct {
+	Name    string `json:"name"`
+	Content []byte `json:"content_base64"`
+}
+
+// Event is one of Upsert, Delete, Retain, RetainRange, Group, Person.
+type Event interface{ event() }
+
+// Upsert adds or replaces a document.
+type Upsert struct{ Doc Document }
+
+// Delete removes one document by its id at the source.
+type Delete struct{ ExternalID string }
+
+// Retain lists every document the source has now; the rest of the source
+// is removed. Send only after reading the whole source.
+type Retain struct{ Keep []string }
+
+// RetainRange lists every document whose external id is in [From, To)
+// (no upper bound when To is empty); the others in that range are removed.
+type RetainRange struct {
+	From string
+	To   string
+	Keep []string
+}
+
+// Group is the full membership of a group token, as emails. It replaces what
+// this source said before about that group.
+type Group struct {
+	Group   string
+	Members []string
+}
+
+// Person gives a display name.
+type Person struct{ Email, Name string }
+
+func (Upsert) event()      {}
+func (Delete) event()      {}
+func (Retain) event()      {}
+func (RetainRange) event() {}
+func (Group) event()       {}
+func (Person) event()      {}
+
+// Batch is what one call returns. Events are applied in order; Cursor is
+// saved after they are, and handed back on the next call.
+type Batch struct {
+	Events []Event
+	Cursor string
+	// More says another batch follows in this run.
+	More bool
+}
+
+type Connector interface {
+	NextBatch(ctx context.Context, cursor string) (Batch, error)
+}
+
+// Env is what the server gives every connector.
+type Env struct {
+	HTTP *http.Client
+	Log  *slog.Logger
+	// AllowCustomEndpoints lets a source config point an API base URL
+	// somewhere other than the vendor's; for tests and proxies only.
+	AllowCustomEndpoints bool
+	// FilesRoot confines the files connector; empty disables it.
+	FilesRoot string
+}
+
+// Factory builds a connector from a source's config, with secret references
+// already resolved.
+type Factory func(config json.RawMessage, env Env) (Connector, error)
+
+// Registry maps source kinds to factories.
+type Registry struct {
+	mu        sync.RWMutex
+	factories map[string]Factory
+}
+
+func NewRegistry() *Registry {
+	r := &Registry{factories: map[string]Factory{}}
+	r.Register("push", func(json.RawMessage, Env) (Connector, error) { return push{}, nil })
+	return r
+}
+
+func (r *Registry) Register(kind string, f Factory) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.factories[kind] = f
+}
+
+func (r *Registry) Build(kind string, config json.RawMessage, env Env) (Connector, error) {
+	r.mu.RLock()
+	f, ok := r.factories[kind]
+	r.mu.RUnlock()
+	if !ok {
+		return nil, fmt.Errorf("unknown source kind %q; expected one of %v", kind, r.Kinds())
+	}
+	if len(config) == 0 {
+		config = json.RawMessage("{}")
+	}
+	return f(config, env)
+}
+
+func (r *Registry) Kinds() []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	kinds := make([]string, 0, len(r.factories))
+	for k := range r.factories {
+		kinds = append(kinds, k)
+	}
+	sort.Strings(kinds)
+	return kinds
+}
+
+// push sources receive events over HTTP; there is nothing to pull.
+type push struct{}
+
+func (push) NextBatch(_ context.Context, cursor string) (Batch, error) {
+	return Batch{Cursor: cursor}, nil
+}
+
+// Endpoint returns the API base a source may use: the vendor's default,
+// unless custom endpoints are allowed and the config names one.
+func (e Env) Endpoint(configured, vendor string) (string, error) {
+	if configured == "" || configured == vendor {
+		return vendor, nil
+	}
+	if !e.AllowCustomEndpoints {
+		return "", fmt.Errorf("custom endpoint %q is not allowed; set QUARRY_ALLOW_CUSTOM_ENDPOINTS for tests or proxies", configured)
+	}
+	return configured, nil
+}

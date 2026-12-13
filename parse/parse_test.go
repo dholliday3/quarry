@@ -1,0 +1,78 @@
+package parse
+
+import (
+	"archive/zip"
+	"bytes"
+	"strings"
+	"testing"
+)
+
+func zipOf(t *testing.T, files map[string]string) []byte {
+	var buf bytes.Buffer
+	w := zip.NewWriter(&buf)
+	for name, body := range files {
+		f, err := w.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.Write([]byte(body))
+	}
+	w.Close()
+	return buf.Bytes()
+}
+
+func TestHTMLDropsScriptsAndKeepsBlocks(t *testing.T) {
+	got := HTML(`<html><head><style>x{}</style><script>alert(1)</script></head><body><h1>Title</h1><p>One &amp; two</p><p>Three</p></body></html>`)
+	if got != "Title\n\nOne & two\n\nThree" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestDocx(t *testing.T) {
+	doc := zipOf(t, map[string]string{"word/document.xml": `<w:document xmlns:w="w"><w:body><w:p><w:r><w:t>Hello</w:t></w:r><w:r><w:t xml:space="preserve"> world</w:t></w:r></w:p><w:p><w:r><w:t>Second</w:t></w:r></w:p></w:body></w:document>`})
+	got, err := Extract("a.docx", doc)
+	if err != nil || got != "Hello world\nSecond" {
+		t.Fatalf("got %q %v", got, err)
+	}
+}
+
+func TestPptxSlidesInOrder(t *testing.T) {
+	slide := func(s string) string {
+		return `<p:sld xmlns:a="a" xmlns:p="p"><a:p><a:r><a:t>` + s + `</a:t></a:r></a:p></p:sld>`
+	}
+	doc := zipOf(t, map[string]string{"ppt/slides/slide10.xml": slide("ten"), "ppt/slides/slide2.xml": slide("two")})
+	got, err := Extract("deck.pptx", doc)
+	if err != nil || got != "two\n\nten" {
+		t.Fatalf("got %q %v", got, err)
+	}
+}
+
+func TestXlsxSharedStrings(t *testing.T) {
+	doc := zipOf(t, map[string]string{
+		"xl/sharedStrings.xml":     `<sst><si><t>Region</t></si><si><t>North</t></si></sst>`,
+		"xl/worksheets/sheet1.xml": `<worksheet><sheetData><row><c t="s"><v>0</v></c><c><v>2024</v></c></row><row><c t="s"><v>1</v></c><c><v>42</v></c></row></sheetData></worksheet>`,
+	})
+	got, err := Extract("book.xlsx", doc)
+	if err != nil || got != "Region\t2024\nNorth\t42" {
+		t.Fatalf("got %q %v", got, err)
+	}
+}
+
+func TestUnsupportedAndTooLarge(t *testing.T) {
+	if _, err := Extract("a.exe", nil); err == nil {
+		t.Fatal("exe should be unsupported")
+	}
+	if _, err := Extract("a.txt", make([]byte, MaxFileBytes+1)); err == nil {
+		t.Fatal("expected too large")
+	}
+}
+
+func TestNormalizeCapsAndCollapses(t *testing.T) {
+	if got := Normalize("a\r\n\n\n\nb  \n"); got != "a\n\nb" {
+		t.Fatalf("got %q", got)
+	}
+	big := strings.Repeat("é", MaxTextBytes)
+	if got := Normalize(big); len(got) > MaxTextBytes {
+		t.Fatal("not capped")
+	}
+}

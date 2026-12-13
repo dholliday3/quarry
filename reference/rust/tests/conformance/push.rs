@@ -56,7 +56,7 @@ impl Adapter for PythonPush {
         std::fs::write(&path, serde_json::to_vec(&body).unwrap()).unwrap();
         let script = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/examples/push-connector/push_connector.py"
+            "/../../examples/push-connector/push_connector.py"
         );
         let out = tokio::process::Command::new("python3")
             .arg(script)
