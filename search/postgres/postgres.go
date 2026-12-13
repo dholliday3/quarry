@@ -53,7 +53,6 @@ func Open(ctx context.Context, pool *pgxpool.Pool, requireBM25 bool) (*Index, er
 			}
 			if _, err := tx.Exec(ctx, `CREATE INDEX IF NOT EXISTS passages_bm25 ON passages USING bm25 (
 				id,
-				(title::pdb.simple('stemmer=english')),
 				(text::pdb.simple('stemmer=english')),
 				(tenant_id::pdb.literal),
 				(source_id::pdb.literal),
@@ -198,9 +197,10 @@ func (ix *Index) keyword(ctx context.Context, q search.Query, n int) ([]search.H
 			args = append(args, src)
 			filter = "AND source_id === $5::text[]"
 		}
+		// A document's first passage starts with its title, so text alone
+		// finds titles; searching the title column too would count them twice.
 		sql = `SELECT id, document_id, pdb.score(id) FROM passages
-			WHERE (title ||| $1::pdb.boost(2) OR text ||| $1::text)
-			  AND tenant_id === $2::text AND acl === $3::text[] ` + filter + `
+			WHERE text ||| $1::text AND tenant_id === $2::text AND acl === $3::text[] ` + filter + `
 			ORDER BY pdb.score(id) DESC LIMIT $4`
 	} else {
 		args = append(args, sources(q))

@@ -272,3 +272,19 @@ func TestEmbeddingsTooLongForAVectorIndex(t *testing.T) {
 		})
 	}
 }
+
+func TestKeywordSearchLooksForTheWordsAskedAndTitles(t *testing.T) {
+	e := testenv.Engine(t)
+	src := testenv.Source(t, e, "push", "docs")
+	apply(t, e, src.ID,
+		// The words pg_search uses to write a boosted query down as text.
+		doc("1", "Credit checks", "The adjusted credit score uses a boost factor for each query.", acl.Public),
+		doc("2", "Parking", "Visitors use the north garage.", acl.Public),
+	)
+	for query, want := range map[string]string{"parking": "Parking", "north garage": "Parking", "credit checks": "Credit checks"} {
+		rs, err := e.Search(context.Background(), testenv.Tenant, acl.Anonymous(), engine.Request{Query: query, Mode: search.Keyword})
+		if err != nil || titles(rs) != want {
+			t.Errorf("%q found %q, want %q (%v)", query, titles(rs), want, err)
+		}
+	}
+}
