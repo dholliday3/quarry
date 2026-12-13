@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -162,13 +163,35 @@ func (o *OpenAI) EmbedPassages(ctx context.Context, texts []string) ([][]float32
 			}
 			batch = p
 		}
-		v, err := o.embed(ctx, batch, 3)
+		v, err := o.embedSplitting(ctx, batch)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, v...)
 	}
 	return out, nil
+}
+
+// errTooLarge is an endpoint refusing a request as too big (413), such as
+// Text Embeddings Inference's default limit of 32 inputs.
+var errTooLarge = errors.New("embeddings request too large")
+
+// embedSplitting halves a batch the endpoint refuses as too large.
+func (o *OpenAI) embedSplitting(ctx context.Context, texts []string) ([][]float32, error) {
+	v, err := o.embed(ctx, texts, 3)
+	if !errors.Is(err, errTooLarge) || len(texts) == 1 {
+		return v, err
+	}
+	half := len(texts) / 2
+	a, err := o.embedSplitting(ctx, texts[:half])
+	if err != nil {
+		return nil, err
+	}
+	b, err := o.embedSplitting(ctx, texts[half:])
+	if err != nil {
+		return nil, err
+	}
+	return append(a, b...), nil
 }
 
 func (o *OpenAI) embed(ctx context.Context, texts []string, retries int) ([][]float32, error) {
@@ -203,6 +226,9 @@ func (o *OpenAI) embed(ctx context.Context, texts []string, retries int) ([][]fl
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
+		}
+		if resp.StatusCode == http.StatusRequestEntityTooLarge && len(texts) > 1 {
+			return nil, fmt.Errorf("%w: %.300s", errTooLarge, data)
 		}
 		if resp.StatusCode != http.StatusOK {
 			return nil, fmt.Errorf("embeddings endpoint returned %d: %.300s", resp.StatusCode, data)
