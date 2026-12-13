@@ -172,3 +172,50 @@ func TestPushWaitsForAnotherWriter(t *testing.T) {
 		t.Fatalf("push after the lease: %d %s", r.status, r.body)
 	}
 }
+
+func TestConnectorTokenCannotGrantAccessToAnotherSource(t *testing.T) {
+	en := newEnv(t)
+	var hr struct{ ID string }
+	en.must(en.do("POST", "/v1/sources", en.admin, nil, map[string]any{"kind": "push", "name": "hr"}), 201, &hr)
+	secret := doc("pay", "Salary bands", "walrus salaries")
+	secret["acl"] = []string{"group:hr:all"}
+	en.must(en.do("POST", "/v1/sources/"+hr.ID+"/documents", en.admin, nil, map[string]any{"upsert": []any{secret}}), 200, nil)
+
+	for _, group := range []string{"group:hr:all", "group:wikis:all", "group:wiki"} {
+		for form, body := range map[string]any{
+			"keyed":  map[string]any{"upsert": []any{doc("w", "Walrus page", "walrus")}, "groups": []any{map[string]any{"group": group, "members": []string{"eve@acme.com"}}}},
+			"events": map[string]any{"events": []any{map[string]any{"type": "group", "group": group, "members": []string{"eve@acme.com"}}}},
+		} {
+			if r := en.do("POST", "/v1/sources/"+en.wiki+"/documents", en.connector, nil, body); r.status != 403 {
+				t.Errorf("%s %s: %d %s", group, form, r.status, r.body)
+			}
+		}
+	}
+	if got := en.titles(en.service, "eve@acme.com", "walrus"); has(got, "Salary bands") || has(got, "Walrus page") {
+		t.Errorf("a refused push was applied: eve finds %v", got)
+	}
+	// Even an admin's push may only set groups its source owns; the hr
+	// source owns group:hr:, and an admin can grant others in config.
+	if r := en.do("POST", "/v1/sources/"+en.wiki+"/documents", en.admin, nil, map[string]any{"groups": []any{map[string]any{"group": "group:hr:all", "members": []string{"eve@acme.com"}}}}); r.status != 403 {
+		t.Errorf("admin push into another source's namespace: %d %s", r.status, r.body)
+	}
+	en.must(en.do("POST", "/v1/sources/"+hr.ID+"/documents", en.admin, nil, map[string]any{"groups": []any{map[string]any{"group": "group:hr:all", "members": []string{"eve@acme.com"}}}}), 200, nil)
+	if got := en.titles(en.service, "eve@acme.com", "walrus"); !has(got, "Salary bands") {
+		t.Errorf("after an admin added her, eve finds %v", got)
+	}
+}
+
+func TestUnknownFieldsAreRefusedNotIgnored(t *testing.T) {
+	en := newEnv(t)
+	for _, c := range []struct {
+		method, path string
+		body         map[string]any
+	}{
+		{"POST", "/v1/search", map[string]any{"query": "x", "updated_after": 1765000000}},
+		{"PUT", "/v1/principals/ann@acme.com", map[string]any{"name": "Ann", "groups": []string{"group:wiki:execs"}}},
+	} {
+		if r := en.do(c.method, c.path, en.admin, nil, c.body); r.status != 400 {
+			t.Errorf("%s %s: %d %s", c.method, c.path, r.status, r.body)
+		}
+	}
+}

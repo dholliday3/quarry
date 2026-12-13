@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -104,26 +105,117 @@ func TestSecretsResolveAndEnvIsRestricted(t *testing.T) {
 	_ = model.Full
 }
 
-func TestFailedSourceWaitsBeforeRetrying(t *testing.T) {
+func TestAFailingSourceWaitsLongerEachTime(t *testing.T) {
 	e := testenv.Engine(t)
 	ctx := context.Background()
-	failed := false
+	st := e.Store.(*store.Store)
+	src := testenv.Source(t, e, "files", "f")
+	const interval = time.Hour
+	due := func() bool {
+		t.Helper()
+		l, err := st.DueSources(ctx, interval)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(l) == 1
+	}
+	run := func(err error) {
+		t.Helper()
+		f, _, berr := st.BeginSync(ctx, src.ID, "t", time.Minute)
+		if berr != nil {
+			t.Fatal(berr)
+		}
+		if eerr := st.EndSync(ctx, f, err); eerr != nil {
+			t.Fatal(eerr)
+		}
+	}
+	failedAgo := func(d time.Duration) {
+		t.Helper()
+		if _, err := st.Pool.Exec(ctx, `UPDATE sources SET failed_at = now() - $1::interval`, d.String()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !due() {
+		t.Fatal("a new source is due")
+	}
+	down := errors.New("source is down")
+	run(down)
+	if due() {
+		t.Error("due again right after failing")
+	}
+	failedAgo(store.RetryAfter + time.Second)
+	if !due() {
+		t.Error("not due after the first wait")
+	}
+	run(down)
+	failedAgo(store.RetryAfter + time.Second)
+	if due() {
+		t.Error("the second wait should be longer than the first")
+	}
+	if err := st.RequestSync(ctx, testenv.Tenant, src.ID); err != nil || !due() {
+		t.Errorf("a sync asked for by hand should not wait: %v", err)
+	}
+	for range 40 {
+		run(down)
+	}
+	failedAgo(interval + time.Second)
+	if !due() {
+		t.Error("the wait should never pass the interval")
+	}
+	run(nil)
+	if due() {
+		t.Error("due right after a good run")
+	}
+	run(down)
+	if _, err := st.Pool.Exec(ctx, `UPDATE sources SET last_sync_at = now() - interval '2 hours'`); err != nil {
+		t.Fatal(err)
+	}
+	failedAgo(store.RetryAfter + time.Second)
+	if !due() {
+		t.Error("a good run should reset the wait")
+	}
+}
+
+// flaky fails the first lease renewals, as a database restart would.
+type flaky struct {
+	store.Backend
+	failures *atomic.Int32
+}
+
+func (f flaky) RenewSync(ctx context.Context, fence store.Fence, ttl time.Duration) error {
+	if f.failures.Add(-1) >= 0 {
+		return errors.New("connection reset")
+	}
+	return f.Backend.RenewSync(ctx, fence, ttl)
+}
+
+type slow struct{ wait time.Duration }
+
+func (s slow) NextBatch(ctx context.Context, _ string) (connector.Batch, error) {
+	select {
+	case <-time.After(s.wait):
+		return connector.Batch{Cursor: "done"}, nil
+	case <-ctx.Done():
+		return connector.Batch{}, ctx.Err()
+	}
+}
+
+func TestOneFailedLeaseRenewalDoesNotStopARun(t *testing.T) {
+	e := testenv.Engine(t)
+	var failures atomic.Int32
+	failures.Store(1)
+	e.Store = flaky{e.Store, &failures}
+	const lease = 3 * time.Second
 	reg := connector.NewRegistry()
-	reg.Register("counter", func(json.RawMessage, connector.Env) (connector.Connector, error) {
-		return counter{n: 4, failAt: 0, failed: &failed}, nil
+	reg.Register("slow", func(json.RawMessage, connector.Env) (connector.Connector, error) {
+		return slow{lease + time.Second}, nil
 	})
 	sec, _ := secrets.New(e.Store, "")
-	r := &syncer.Runner{Engine: e, Registry: reg, Secrets: sec, Lease: time.Minute}
-	src := testenv.Source(t, e, "counter", "c")
-	if _, err := r.SyncOnce(ctx, src); err == nil {
-		t.Fatal("should fail")
+	r := &syncer.Runner{Engine: e, Registry: reg, Secrets: sec, Lease: lease}
+	if _, err := r.SyncOnce(context.Background(), testenv.Source(t, e, "slow", "s")); err != nil {
+		t.Fatalf("a run outlasting its first lease, after one failed renewal: %v", err)
 	}
-	due, _ := e.Store.DueSources(ctx, time.Hour)
-	if len(due) != 0 {
-		t.Fatalf("a failed source should back off, due: %v", due)
-	}
-	e.Store.RequestSync(ctx, testenv.Tenant, src.ID)
-	if due, _ := e.Store.DueSources(ctx, time.Hour); len(due) != 1 {
-		t.Fatal("asking for a sync skips the wait")
+	if failures.Load() >= 0 {
+		t.Fatal("the failing renewal never happened")
 	}
 }

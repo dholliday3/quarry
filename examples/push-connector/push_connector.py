@@ -13,7 +13,7 @@ Run it on a schedule, or whenever the source system changes. It needs only
 the standard library. The contract it follows is docs/connectors.md.
 
     python3 push_connector.py --quarry http://localhost:7700 \
-        --token "$QUARRY_ADMIN_TOKEN" --source src_123 --export export.json
+        --token "$TOKEN" --source src_123 --namespace wiki --export export.json
 
 The export looks like:
 
@@ -63,16 +63,16 @@ def push(args, body):
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--quarry", required=True, help="Quarry's base URL")
-    p.add_argument("--token", required=True, help="an admin token")
+    p.add_argument("--token", required=True, help="the source's connector token")
     p.add_argument("--source", required=True, help="the push source's id")
     p.add_argument("--export", required=True, help="the source system's export")
-    p.add_argument("--namespace", default="py", help="prefix for team group tokens")
+    p.add_argument("--namespace", required=True, help="the source's name; team groups become group:<namespace>:<team>")
     args = p.parse_args()
 
     with open(args.export) as f:
         export = json.load(f)
 
-    totals = {"indexed": 0, "unchanged": 0, "acl_updated": 0, "deleted": 0, "groups": 0}
+    totals = {"upserted": 0, "unchanged": 0, "deleted": 0, "groups": 0, "people": 0}
 
     def add(stats):
         for k in totals:

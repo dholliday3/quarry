@@ -33,8 +33,9 @@ A source may only report members of groups in namespaces it owns: built-in
 kinds own theirs (`slack`, `google`), every source owns the namespace named
 like the source, and an admin can grant more in the source's config
 (`"group_namespaces": ["files"]`). Otherwise one push source could add
-anyone to a private Slack channel's group. Documents may carry any group
-token.
+anyone to a private Slack channel's group. A connector token is stricter
+still: it may only report groups named after its own source. Documents may
+carry any group token.
 
 A connector maps the source's own permissions to these tokens, from the
 source's authoritative data, and never widens them. When it cannot read a

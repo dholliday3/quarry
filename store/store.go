@@ -149,8 +149,9 @@ CREATE TABLE IF NOT EXISTS sources (
 );
 
 ALTER TABLE sources ADD COLUMN IF NOT EXISTS content_mode text NOT NULL DEFAULT 'full';
+-- Failed runs since the last good one, and when the last of them ended.
 ALTER TABLE sources ADD COLUMN IF NOT EXISTS failures int NOT NULL DEFAULT 0;
-ALTER TABLE sources ADD COLUMN IF NOT EXISTS next_attempt_at timestamptz;
+ALTER TABLE sources ADD COLUMN IF NOT EXISTS failed_at timestamptz;
 
 CREATE TABLE IF NOT EXISTS documents (
 	id           text PRIMARY KEY,
