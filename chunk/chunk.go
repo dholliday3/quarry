@@ -7,8 +7,10 @@ import (
 )
 
 const (
-	WordsPerChunk = 400
-	OverlapWords  = 50
+	// WordsPerChunk keeps an English passage near 350 tokens, inside the
+	// 512 that common open embedding models (bge, e5, MiniLM) accept.
+	WordsPerChunk = 256
+	OverlapWords  = 32
 	// MaxBytes keeps a chunk within the 8,191 tokens OpenAI's embedding
 	// models accept: a token is at least one byte. Only text with few spaces
 	// (Japanese, minified data) reaches it before WordsPerChunk.

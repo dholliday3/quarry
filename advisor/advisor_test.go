@@ -26,16 +26,16 @@ func inventory(n int, size int64) advisor.Inventory {
 func TestEstimateChunksEachItem(t *testing.T) {
 	a := advisor.DefaultAssumptions()
 	// 6 bytes a word: 600 bytes is 100 words (one passage); 6000 bytes is
-	// 1000 words, which the 400-word, 50-overlap chunker cuts into 3.
+	// 1000 words, which the 256-word, 32-overlap chunker cuts into 5.
 	e := advisor.EstimateFor(inventory(10, 600), a)
 	if e.Passages != 10 || e.Words != 1000 {
 		t.Fatalf("small items: %+v", e)
 	}
 	e = advisor.EstimateFor(inventory(10, 6000), a)
-	if e.Passages != 30 {
+	if e.Passages != 50 {
 		t.Fatalf("long items: %d passages", e.Passages)
 	}
-	if e.VectorBytes != 30*int64((a.Dims+48)*5/4)+10*200 || e.EmbedCostUSD <= 0 || e.IndexTime <= 0 {
+	if e.VectorBytes != 50*int64((a.Dims+48)*5/4)+10*200 || e.EmbedCostUSD <= 0 || e.IndexTime <= 0 {
 		t.Fatalf("costs: %+v", e)
 	}
 	io := a
