@@ -25,6 +25,9 @@ type Index struct {
 	BM25 bool
 	// iterative is true when pgvector can keep scanning past filtered rows.
 	iterative bool
+	// halfvec is true when pgvector (0.7+) can index long embeddings at
+	// half precision; without it they are searched exactly.
+	halfvec bool
 	// EfSearch is pgvector's HNSW candidate list size.
 	EfSearch int
 
@@ -69,6 +72,7 @@ func Open(ctx context.Context, pool *pgxpool.Pool, requireBM25 bool) (*Index, er
 			return err
 		}
 		ix.iterative = versionAtLeast(version, 0, 8)
+		ix.halfvec = versionAtLeast(version, 0, 7)
 		rows, err := tx.Query(ctx, `SELECT DISTINCT dims FROM passages WHERE dims > 0`)
 		if err != nil {
 			return err
@@ -78,7 +82,7 @@ func Open(ctx context.Context, pool *pgxpool.Pool, requireBM25 bool) (*Index, er
 			return err
 		}
 		for _, d := range dims {
-			if err := createVectorIndex(ctx, tx, d); err != nil {
+			if err := createVectorIndex(ctx, tx, d, ix.halfvec); err != nil {
 				return err
 			}
 			ix.dims[d] = true
@@ -104,19 +108,19 @@ const (
 // vectorType is the type embeddings of this size are indexed and compared
 // as: halfvec when they are too long for a vector index. It must be the same
 // in the index and the query, or Postgres will not use the index.
-func vectorType(dims int) string {
-	if dims > maxVectorDims && dims <= maxHalfvecDims {
+func vectorType(dims int, halfvec bool) string {
+	if halfvec && dims > maxVectorDims && dims <= maxHalfvecDims {
 		return "halfvec"
 	}
 	return "vector"
 }
 
-func createVectorIndex(ctx context.Context, tx pgx.Tx, dims int) error {
-	if dims > maxHalfvecDims {
+func createVectorIndex(ctx context.Context, tx pgx.Tx, dims int, halfvec bool) error {
+	if dims > maxHalfvecDims || (dims > maxVectorDims && !halfvec) {
 		return nil // searched exactly
 	}
 	_, err := tx.Exec(ctx, fmt.Sprintf(`CREATE INDEX IF NOT EXISTS passages_hnsw_%[1]d ON passages
-		USING hnsw ((embedding::%[2]s(%[1]d)) %[2]s_cosine_ops) WHERE dims = %[1]d`, dims, vectorType(dims)))
+		USING hnsw ((embedding::%[2]s(%[1]d)) %[2]s_cosine_ops) WHERE dims = %[1]d`, dims, vectorType(dims, halfvec)))
 	return err
 }
 
@@ -131,7 +135,7 @@ func (ix *Index) EnsureDims(ctx context.Context, dims int) error {
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, setupLock); err != nil {
 			return err
 		}
-		return createVectorIndex(ctx, tx, dims)
+		return createVectorIndex(ctx, tx, dims, ix.halfvec)
 	})
 	if err == nil {
 		ix.dims[dims] = true
@@ -229,9 +233,9 @@ func (ix *Index) vector(ctx context.Context, q search.Query, n int) ([]search.Hi
 				WHERE dims = %[1]d AND model = $2 AND tenant_id = $3 AND acl && $4
 				  AND ($5::text[] IS NULL OR source_id = ANY($5))
 				ORDER BY embedding::%[2]s(%[1]d) <=> $1::vector::%[2]s(%[1]d) LIMIT $6
-			) t ORDER BY distance`, dims, vectorType(dims))
+			) t WHERE 1 - distance >= $7 ORDER BY distance`, dims, vectorType(dims, ix.halfvec))
 		var err error
-		hits, err = collect(tx.Query(ctx, sql, pgvector.NewVector(q.Vector), q.Model, q.TenantID, q.Tokens, sources(q), n))
+		hits, err = collect(tx.Query(ctx, sql, pgvector.NewVector(q.Vector), q.Model, q.TenantID, q.Tokens, sources(q), n, q.MinSimilarity))
 		return err
 	})
 	return hits, err

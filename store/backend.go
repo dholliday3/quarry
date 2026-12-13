@@ -66,7 +66,14 @@ type Outbox interface {
 	EnqueueAll(ctx context.Context) error
 }
 
+// BatchWriter is implemented by backends that write several documents in
+// one transaction; the engine uses it when present.
+type BatchWriter interface {
+	PutDocuments(ctx context.Context, f Fence, docs []DocumentWrite, embedModel string) error
+}
+
 var (
-	_ Backend = (*Store)(nil)
+	_ Backend     = (*Store)(nil)
+	_ BatchWriter = (*Store)(nil)
 	_ Outbox  = (*Store)(nil)
 )

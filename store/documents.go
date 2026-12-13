@@ -35,41 +35,65 @@ func (s *Store) DocStates(ctx context.Context, ids []string) (map[string]DocStat
 	return out, rows.Err()
 }
 
+// DocumentWrite is one document and its passages.
+type DocumentWrite struct {
+	Doc      model.Document
+	Passages []model.Passage
+}
+
 // PutDocument writes a document and replaces its passages.
 func (s *Store) PutDocument(ctx context.Context, f Fence, d model.Document, passages []model.Passage, embedModel string) error {
+	return s.PutDocuments(ctx, f, []DocumentWrite{{Doc: d, Passages: passages}}, embedModel)
+}
+
+// PutDocuments writes several documents in one transaction, which is much
+// faster than one each when search indexes live in Postgres.
+func (s *Store) PutDocuments(ctx context.Context, f Fence, docs []DocumentWrite, embedModel string) error {
+	if len(docs) == 0 {
+		return nil
+	}
 	return s.Tx(ctx, func(tx pgx.Tx) error {
 		if err := checkFence(ctx, tx, f); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO documents (id, tenant_id, source_id, external_id, title, url, author, updated_at, content_hash, acl, body, indexed_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now())
-			ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title, url = EXCLUDED.url, author = EXCLUDED.author,
-				updated_at = EXCLUDED.updated_at, content_hash = EXCLUDED.content_hash, acl = EXCLUDED.acl,
-				body = EXCLUDED.body, indexed_at = now()`,
-			d.ID, d.TenantID, d.SourceID, d.ExternalID, d.Title, d.URL, d.Author, d.UpdatedAt, d.ContentHash, d.ACL, d.Body,
-		); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `DELETE FROM passages WHERE document_id = $1`, d.ID); err != nil {
-			return err
-		}
-		rows := make([][]any, len(passages))
-		for i, p := range passages {
-			var emb any
-			dims := 0
-			if len(p.Embedding) > 0 {
-				emb = pgvector.NewVector(p.Embedding)
-				dims = len(p.Embedding)
+		batch := &pgx.Batch{}
+		ids := make([]string, len(docs))
+		var rows [][]any
+		for i, w := range docs {
+			d := w.Doc
+			ids[i] = d.ID
+			batch.Queue(`
+				INSERT INTO documents (id, tenant_id, source_id, external_id, title, url, author, updated_at, content_hash, acl, body, indexed_at)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now())
+				ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title, url = EXCLUDED.url, author = EXCLUDED.author,
+					updated_at = EXCLUDED.updated_at, content_hash = EXCLUDED.content_hash, acl = EXCLUDED.acl,
+					body = EXCLUDED.body, indexed_at = now()`,
+				d.ID, d.TenantID, d.SourceID, d.ExternalID, d.Title, d.URL, d.Author, d.UpdatedAt, d.ContentHash, d.ACL, d.Body)
+			for j, p := range w.Passages {
+				var emb any
+				dims := 0
+				if len(p.Embedding) > 0 {
+					emb = pgvector.NewVector(p.Embedding)
+					dims = len(p.Embedding)
+				}
+				rows = append(rows, []any{d.TenantID, d.ID, d.SourceID, j, d.Title, p.Text, d.ACL, embedModel, dims, emb})
 			}
-			rows[i] = []any{d.TenantID, d.ID, d.SourceID, i, d.Title, p.Text, d.ACL, embedModel, dims, emb}
+		}
+		batch.Queue(`DELETE FROM passages WHERE document_id = ANY($1)`, ids)
+		if err := tx.SendBatch(ctx, batch).Close(); err != nil {
+			return err
 		}
 		if _, err := tx.CopyFrom(ctx, pgx.Identifier{"passages"},
 			[]string{"tenant_id", "document_id", "source_id", "ordinal", "title", "text", "acl", "model", "dims", "embedding"},
 			pgx.CopyFromRows(rows)); err != nil {
 			return fmt.Errorf("write passages: %w", err)
 		}
-		return s.enqueue(ctx, tx, d.TenantID, d.ID)
+		for _, w := range docs {
+			if err := s.enqueue(ctx, tx, w.Doc.TenantID, w.Doc.ID); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
 

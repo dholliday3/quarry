@@ -627,7 +627,7 @@ func (ix *Index) keyword(q search.Query) spec {
 	return spec{params: p, score: func(h rawHit) float64 { return float64(h.TextMatch) }}
 }
 
-func (ix *Index) vectorQuery(v []float32, k int, extra string) string {
+func (ix *Index) vectorQuery(v []float32, k int, minSim float64, extra string) string {
 	var b strings.Builder
 	b.WriteString(embeddingField)
 	b.WriteString(":([")
@@ -641,6 +641,9 @@ func (ix *Index) vectorQuery(v []float32, k int, extra string) string {
 		}
 		b.WriteString(strconv.FormatFloat(f, 'g', -1, 32))
 	}
+	if minSim > 0 {
+		extra = ", distance_threshold:" + strconv.FormatFloat(1-minSim, 'f', -1, 64) + extra
+	}
 	fmt.Fprintf(&b, "], k:%d, flat_search_cutoff:%d%s)", k, ix.cfg.FlatSearchCutoff, extra)
 	return b.String()
 }
@@ -648,7 +651,7 @@ func (ix *Index) vectorQuery(v []float32, k int, extra string) string {
 func (ix *Index) vector(q search.Query, n int) spec {
 	p := ix.base(ix.filter(q, true))
 	p.Q = ptr("*")
-	p.VectorQuery = ptr(ix.vectorQuery(q.Vector, n, ""))
+	p.VectorQuery = ptr(ix.vectorQuery(q.Vector, n, q.MinSimilarity, ""))
 	p.SortBy = ptr("_vector_distance:asc,pid:asc")
 	return spec{params: p, score: func(h rawHit) float64 {
 		if h.VectorDistance == nil {
@@ -662,7 +665,7 @@ func (ix *Index) nativeHybrid(q search.Query, n int) spec {
 	p := ix.base(ix.filter(q, true))
 	ix.keywordParams(&p, q.Text, n)
 	extra := ", alpha:" + strconv.FormatFloat(ix.cfg.HybridAlpha, 'f', -1, 64)
-	p.VectorQuery = ptr(ix.vectorQuery(q.Vector, n, extra))
+	p.VectorQuery = ptr(ix.vectorQuery(q.Vector, n, q.MinSimilarity, extra))
 	p.RerankHybridMatches = ptr(ix.nativeRerank)
 	return spec{params: p, score: func(h rawHit) float64 {
 		if h.Hybrid != nil {

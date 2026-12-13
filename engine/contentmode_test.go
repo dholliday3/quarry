@@ -6,9 +6,11 @@ import (
 
 	"github.com/dholliday3/quarry/acl"
 	"github.com/dholliday3/quarry/connector"
+	"github.com/dholliday3/quarry/embed"
 	"github.com/dholliday3/quarry/engine"
 	"github.com/dholliday3/quarry/internal/testenv"
 	"github.com/dholliday3/quarry/model"
+	"github.com/dholliday3/quarry/search"
 	"github.com/dholliday3/quarry/store"
 )
 
@@ -91,5 +93,21 @@ func TestFullModeKeepsTheBody(t *testing.T) {
 	d, err := e.Fetch(ctx, testenv.Tenant, acl.Anonymous(), model.DocumentID(src.ID, "1"))
 	if err != nil || d.Body != "stored text" {
 		t.Fatalf("%q %v", d.Body, err)
+	}
+}
+
+func TestMinSimilarityDropsWeakVectorMatches(t *testing.T) {
+	e := testenv.Engine(t)
+	ctx := context.Background()
+	src := testenv.Source(t, e, "push", "docs")
+	e.Apply(ctx, store.Fence{}, testenv.Tenant, src.ID, []connector.Event{
+		connector.Upsert{Doc: connector.Document{ExternalID: "1", Title: "Parking", Text: "Visitors park on level two.", ACL: []string{acl.Public}}},
+	})
+	e.Embedder = embed.Hash{Dims: 64, MinSim: 0.99}
+	if rs, err := e.Search(ctx, testenv.Tenant, acl.Anonymous(), engine.Request{Query: "parking", Mode: search.Vector}); err != nil || len(rs) != 0 {
+		t.Fatalf("weak vector match should be dropped: %v %v", titles(rs), err)
+	}
+	if rs, _ := e.Search(ctx, testenv.Tenant, acl.Anonymous(), engine.Request{Query: "parking", Mode: search.Hybrid}); titles(rs) != "Parking" {
+		t.Fatalf("keyword side should still find it: %v", titles(rs))
 	}
 }

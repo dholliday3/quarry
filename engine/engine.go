@@ -225,6 +225,7 @@ func (e *Engine) upsert(ctx context.Context, f store.Fence, src model.Source, do
 		}
 	}
 	next := 0
+	var writes []store.DocumentWrite
 	for _, p := range preps {
 		switch p.state {
 		case "same":
@@ -245,12 +246,21 @@ func (e *Engine) upsert(ctx context.Context, f store.Fence, src model.Source, do
 				passages[i] = model.Passage{Text: c, Embedding: vectors[next]}
 				next++
 			}
-			if err := e.Store.PutDocument(ctx, f, p.doc, passages, e.Embedder.Model()); err != nil {
-				return upserted, unchanged, err
-			}
-			upserted++
+			writes = append(writes, store.DocumentWrite{Doc: p.doc, Passages: passages})
 		}
 	}
+	if bw, ok := e.Store.(store.BatchWriter); ok {
+		if err := bw.PutDocuments(ctx, f, writes, e.Embedder.Model()); err != nil {
+			return upserted, unchanged, err
+		}
+	} else {
+		for _, w := range writes {
+			if err := e.Store.PutDocument(ctx, f, w.Doc, w.Passages, e.Embedder.Model()); err != nil {
+				return upserted, unchanged, err
+			}
+		}
+	}
+	upserted += len(writes)
 	return upserted, unchanged, nil
 }
 
@@ -313,6 +323,9 @@ func (e *Engine) Search(ctx context.Context, tenantID string, p acl.Principal, r
 		return nil, fmt.Errorf("mode must be hybrid, keyword or vector")
 	}
 	q := search.Query{TenantID: tenantID, Text: r.Query, Tokens: p.Tokens, SourceIDs: r.SourceIDs, Mode: r.Mode, Model: e.Embedder.Model()}
+	if m, ok := e.Embedder.(embed.MinSimilarity); ok {
+		q.MinSimilarity = m.MinSimilarity()
+	}
 	if strings.TrimSpace(r.Query) == "" {
 		return []Result{}, nil
 	}

@@ -27,6 +27,9 @@ type Query struct {
 	// Passages embedded by another model are not compared with it.
 	Vector []float32
 	Model  string
+	// MinSimilarity drops vector matches less similar than this (cosine),
+	// so a query with no real match does not pull in noise. Zero keeps all.
+	MinSimilarity float64
 	// Tokens are the caller's ACL tokens; a passage is visible when its ACL
 	// holds one of them. Never empty: an empty list would see nothing.
 	Tokens []string

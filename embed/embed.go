@@ -46,6 +46,12 @@ type Embedder interface {
 	EmbedQuery(ctx context.Context, text string) ([]float32, error)
 }
 
+// MinSimilarity is implemented by embedders that know how similar a real
+// match is; vector results below it are dropped.
+type MinSimilarity interface {
+	MinSimilarity() float64
+}
+
 // Normalize scales v to unit length in place.
 func Normalize(v []float32) {
 	var sum float64
@@ -63,7 +69,14 @@ func Normalize(v []float32) {
 
 // Hash is a model-free embedder: feature hashing of words and word pairs.
 // It finds shared words, not meaning; use it for tests and demos.
-type Hash struct{ Dims int }
+type Hash struct {
+	Dims   int
+	MinSim float64
+}
+
+// MinSimilarity drops weak matches when MinSim is set; about 0.15 suits
+// hash vectors, whose unrelated texts still overlap a little.
+func (h Hash) MinSimilarity() float64 { return h.MinSim }
 
 func (h Hash) Model() string { return "quarry-hash-v1:" + strconv.Itoa(h.Dims) }
 
@@ -118,10 +131,15 @@ type OpenAI struct {
 	// them, such as "query: " and "passage: " for E5.
 	QueryPrefix   string
 	PassagePrefix string
-	HTTP          *http.Client
+	// MinSim drops vector matches below this cosine similarity; zero keeps
+	// all. Good values depend on the model.
+	MinSim float64
+	HTTP   *http.Client
 }
 
 func (o *OpenAI) Model() string { return o.Name }
+
+func (o *OpenAI) MinSimilarity() float64 { return o.MinSim }
 
 func (o *OpenAI) EmbedQuery(ctx context.Context, text string) ([]float32, error) {
 	// Someone is waiting: no retries, so the search can fall back to keywords.
