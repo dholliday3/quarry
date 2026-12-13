@@ -286,3 +286,70 @@ async fn slack_token_from_an_encrypted_secret() {
         .unwrap();
     assert!(!String::from_utf8_lossy(&sealed).contains("xoxb"));
 }
+
+#[tokio::test]
+async fn slack_change_events_start_a_sync() {
+    let (api_base, _fake) = fake_slack().await;
+    let s = common::start().await;
+    let source = s
+        .engine
+        .store
+        .create_source(
+            &s.tenant,
+            "slack",
+            "slack",
+            &json!({ "token": "xoxb-test", "api_base": api_base, "signing_secret": "shh" }),
+        )
+        .unwrap();
+    let url = format!("{}/v1/webhooks/slack/{}", s.base, source.id);
+    let post = |body: String, signed: bool| {
+        let ts = chrono::Utc::now().timestamp().to_string();
+        let mut req = s
+            .http
+            .post(&url)
+            .header("content-type", "application/json")
+            .body(body.clone());
+        if signed {
+            req = req.header("x-slack-request-timestamp", &ts).header(
+                "x-slack-signature",
+                quarry::api::webhooks::sign_slack("shh", &ts, &body),
+            );
+        }
+        req.send()
+    };
+
+    let r = post(
+        json!({ "type": "url_verification", "challenge": "c-123" }).to_string(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status(), 401);
+    let r: Value = post(
+        json!({ "type": "url_verification", "challenge": "c-123" }).to_string(),
+        true,
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(r["challenge"], "c-123");
+
+    assert_eq!(s.engine.store.count_documents(&s.tenant, None).unwrap(), 0);
+    let r = post(
+        json!({ "type": "event_callback", "event": { "type": "message", "channel": "C_GEN" } })
+            .to_string(),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status(), 200);
+    for _ in 0..50 {
+        if s.engine.store.count_documents(&s.tenant, None).unwrap() >= 2 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("the change event did not start a sync");
+}

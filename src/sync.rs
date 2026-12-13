@@ -148,6 +148,44 @@ pub fn spawn_sync(engine: Arc<Engine>, source: Source) -> bool {
     true
 }
 
+/// Start a sync now, or, if one is running, run once more when it ends so
+/// changes that arrived mid-run are not missed. For change notifications.
+pub fn request_sync(engine: Arc<Engine>, source: Source) {
+    if engine
+        .running_syncs
+        .lock()
+        .expect("running syncs")
+        .contains(&source.id)
+    {
+        engine
+            .rerun_syncs
+            .lock()
+            .expect("rerun syncs")
+            .insert(source.id.clone());
+        return;
+    }
+    tokio::spawn(async move {
+        loop {
+            match sync_source(&engine, &source).await {
+                Ok(r) => {
+                    tracing::info!(source = %source.name, indexed = r.indexed, "sync after change notice finished")
+                }
+                Err(e) => {
+                    tracing::warn!(source = %source.name, error = %format!("{e:#}"), "sync after change notice failed")
+                }
+            }
+            if !engine
+                .rerun_syncs
+                .lock()
+                .expect("rerun syncs")
+                .remove(&source.id)
+            {
+                break;
+            }
+        }
+    });
+}
+
 /// Every minute, start a sync for each source whose last one is older than
 /// the sync interval. Push sources are never pulled.
 pub async fn scheduler(engine: Arc<Engine>) {

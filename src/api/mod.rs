@@ -4,6 +4,7 @@
 pub mod http;
 pub mod mcp;
 pub mod ocmemory;
+pub mod webhooks;
 
 use axum::Router;
 use axum::http::{HeaderMap, StatusCode};
@@ -157,6 +158,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/principals/{email}", put(http::put_principal))
         .route("/v1/partitions/{partition}", put(http::put_partition))
         .route("/v1/secrets", get(http::list_secrets))
+        .route("/v1/webhooks/slack/{source_id}", post(webhooks::slack))
         .route("/v1/secrets/{name}", put(http::put_secret))
         .route(
             "/mcp",

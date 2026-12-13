@@ -101,6 +101,8 @@ pub struct Engine {
     /// Serialises writes per tenant so two syncs never interleave a commit.
     write_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) running_syncs: Mutex<HashSet<String>>,
+    /// Sources that were asked to sync while already syncing.
+    pub(crate) rerun_syncs: Mutex<HashSet<String>>,
     pub sync_interval: Duration,
 }
 
@@ -208,6 +210,7 @@ impl Engine {
             tenants: RwLock::new(HashMap::new()),
             write_locks: Mutex::new(HashMap::new()),
             running_syncs: Mutex::new(HashSet::new()),
+            rerun_syncs: Mutex::new(HashSet::new()),
             sync_interval: options.sync_interval,
         })
     }

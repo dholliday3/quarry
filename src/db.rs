@@ -352,6 +352,15 @@ impl Store {
             .optional()?)
     }
 
+    /// A source by id alone, for webhooks that authenticate by signature.
+    pub fn get_source_by_id(&self, id: &str) -> Result<Option<Source>> {
+        let sql = format!("SELECT {} FROM sources WHERE id = ?1", Self::SOURCE_COLS);
+        Ok(self
+            .conn()
+            .query_row(&sql, params![id], Self::source_from_row)
+            .optional()?)
+    }
+
     pub fn list_sources(&self, tenant_id: &str) -> Result<Vec<Source>> {
         let sql = format!(
             "SELECT {} FROM sources WHERE tenant_id = ?1 ORDER BY created_at",
