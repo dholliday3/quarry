@@ -8,6 +8,9 @@ pub struct Config {
     /// sync state and the search index); otherwise SQLite and a local index
     /// live in `data_dir`.
     pub database_url: Option<String>,
+    /// The admin token of the first workspace, created on first start; a
+    /// random one is printed when unset. For automated setups.
+    pub admin_token: Option<String>,
     /// Postgres connections per process.
     pub database_pool_size: usize,
     pub data_dir: PathBuf,
@@ -35,6 +38,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             database_url: None,
+            admin_token: None,
             database_pool_size: 16,
             data_dir: PathBuf::from("./data"),
             addr: "127.0.0.1:7700".into(),
@@ -59,6 +63,7 @@ impl Config {
         let d = Config::default();
         Config {
             database_url: var("QUARRY_DATABASE_URL"),
+            admin_token: var("QUARRY_ADMIN_TOKEN"),
             database_pool_size: var("QUARRY_DATABASE_POOL_SIZE")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(d.database_pool_size),

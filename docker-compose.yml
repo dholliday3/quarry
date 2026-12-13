@@ -1,0 +1,54 @@
+# Postgres with pgvector, Quarry, and sample data, for trying Quarry locally.
+#
+#   docker compose up --build
+#
+# The seed container prints a service token and who finds what. Quarry then
+# answers on http://localhost:7700 (HTTP API, /mcp and /oc/memory). Set
+# QUARRY_EMBEDDINGS_URL and QUARRY_EMBEDDINGS_KEY to use real embeddings;
+# without them Quarry uses its offline hashing embedder.
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: quarry
+      POSTGRES_PASSWORD: quarry
+      POSTGRES_DB: quarry
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U quarry"]
+      interval: 2s
+      retries: 30
+
+  quarry:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      QUARRY_DATABASE_URL: postgres://quarry:quarry@db:5432/quarry?sslmode=disable
+      QUARRY_ADDR: 0.0.0.0:7700
+      # For local trials only; use a long random value anywhere else.
+      QUARRY_ADMIN_TOKEN: ${QUARRY_ADMIN_TOKEN:-qry_local_admin_token_change_me}
+      QUARRY_EMBEDDINGS_URL: ${QUARRY_EMBEDDINGS_URL:-}
+      QUARRY_EMBEDDINGS_KEY: ${QUARRY_EMBEDDINGS_KEY:-}
+      QUARRY_SYNC_INTERVAL_SECS: "300"
+    volumes:
+      - ./examples/seed/docs:/seed/docs:ro
+    ports:
+      - "7700:7700"
+
+  seed:
+    image: python:3.12-alpine
+    depends_on:
+      - quarry
+    environment:
+      QUARRY_URL: http://quarry:7700
+      QUARRY_ADMIN_TOKEN: ${QUARRY_ADMIN_TOKEN:-qry_local_admin_token_change_me}
+      SEED_DOCS_PATH: /seed/docs
+    volumes:
+      - ./examples/seed/seed.py:/seed.py:ro
+    command: ["python3", "/seed.py"]
+
+volumes:
+  pgdata:

@@ -8,7 +8,7 @@ use deadpool_postgres::Pool;
 use std::time::Duration;
 use tokio_postgres::Row;
 
-use super::{Store, new_token};
+use super::Store;
 use crate::model::{
     ChunkRow, DocumentRecord, IndexedPassage, NewChunk, Source, Tenant, TokenKind, TokenRecord,
 };
@@ -259,18 +259,14 @@ impl Store for PgStore {
             }))
     }
 
-    async fn create_token(
+    async fn insert_token(
         &self,
         tenant_id: &str,
+        hash: &str,
         kind: TokenKind,
         principal: Option<&str>,
         label: Option<&str>,
-    ) -> Result<String> {
-        if kind == TokenKind::User && principal.is_none() {
-            return Err(anyhow!("a user token needs the person's email"));
-        }
-        let (plain, hash) = new_token();
-        let principal = principal.map(|p| p.trim().to_lowercase());
+    ) -> Result<()> {
         self.client()
             .await?
             .execute(
@@ -278,7 +274,7 @@ impl Store for PgStore {
                 &[&hash, &tenant_id, &kind.as_str(), &principal, &label],
             )
             .await?;
-        Ok(plain)
+        Ok(())
     }
 
     async fn lookup_token(&self, plain: &str) -> Result<Option<TokenRecord>> {

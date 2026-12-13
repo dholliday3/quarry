@@ -158,6 +158,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/sources/{id}/sync", post(http::sync_source))
         .route("/v1/sources/{id}/documents", post(http::push_documents))
         .route("/v1/principals/{email}", put(http::put_principal))
+        .route("/v1/tokens", post(http::create_token))
         .route("/v1/partitions/{partition}", put(http::put_partition))
         .route("/v1/secrets", get(http::list_secrets))
         .route("/v1/webhooks/slack/{source_id}", post(webhooks::slack))

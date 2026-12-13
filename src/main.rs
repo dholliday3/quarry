@@ -82,6 +82,42 @@ async fn tenant_id(engine: &Engine, id_or_name: &str) -> Result<String> {
         .id)
 }
 
+/// Create the first workspace and its admin token on an empty store. When
+/// several processes start at once, one creates it and the rest find it.
+async fn first_start(engine: &Engine, admin_token: Option<&str>) -> Result<()> {
+    if !engine.store.list_tenants().await?.is_empty() {
+        return Ok(());
+    }
+    let t = match engine.store.create_tenant("default").await {
+        Ok(t) => t,
+        Err(_) if engine.store.find_tenant("default").await?.is_some() => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    match admin_token {
+        Some(token) => {
+            engine
+                .store
+                .import_token(
+                    &t.id,
+                    token,
+                    TokenKind::Admin,
+                    None,
+                    Some("QUARRY_ADMIN_TOKEN"),
+                )
+                .await?;
+            println!("Created workspace \"default\" with the admin token from QUARRY_ADMIN_TOKEN.");
+        }
+        None => {
+            let token = engine
+                .store
+                .create_token(&t.id, TokenKind::Admin, None, Some("first start"))
+                .await?;
+            println!("Created workspace \"default\". Admin token (shown once): {token}");
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -101,14 +137,7 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Command::Serve { .. } => {
-            if engine.store.list_tenants().await?.is_empty() {
-                let t = engine.store.create_tenant("default").await?;
-                let token = engine
-                    .store
-                    .create_token(&t.id, TokenKind::Admin, None, Some("first start"))
-                    .await?;
-                println!("Created workspace \"default\". Admin token (shown once): {token}");
-            }
+            first_start(&engine, config.admin_token.as_deref()).await?;
             tokio::spawn(sync::scheduler(Arc::clone(&engine)));
             api::serve(engine, &config.addr).await?;
         }

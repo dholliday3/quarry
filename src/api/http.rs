@@ -348,3 +348,46 @@ pub async fn list_secrets(
         json!({ "secrets": state.engine.store.secret_names(&caller.tenant_id).await? }),
     ))
 }
+
+#[derive(Deserialize)]
+pub struct TokenBody {
+    kind: String,
+    #[serde(default)]
+    principal: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
+}
+
+/// Mint a token: `service` for a platform that names the person per
+/// request, `user` bound to one person, or another `admin`.
+pub async fn create_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<TokenBody>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let caller = authenticate(&state, &headers).await?;
+    caller.require_admin()?;
+    let kind = crate::model::TokenKind::parse(&body.kind)
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    if kind == crate::model::TokenKind::User
+        && !body.principal.as_deref().is_some_and(|p| p.contains('@'))
+    {
+        return Err(ApiError::bad_request(
+            "a user token needs principal, an email",
+        ));
+    }
+    let token = state
+        .engine
+        .store
+        .create_token(
+            &caller.tenant_id,
+            kind.clone(),
+            body.principal.as_deref(),
+            body.label.as_deref(),
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "token": token, "kind": kind.as_str(), "principal": body.principal })),
+    ))
+}

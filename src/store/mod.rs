@@ -17,13 +17,6 @@ use crate::model::{
 };
 use crate::util::{random_hex, sha256_hex};
 
-/// A new API token's plain value and the hash that is stored.
-pub(crate) fn new_token() -> (String, String) {
-    let plain = format!("qry_{}", random_hex(32));
-    let hash = sha256_hex(&plain);
-    (plain, hash)
-}
-
 #[async_trait]
 pub trait Store: Send + Sync {
     // ---- tenants ----
@@ -33,15 +26,57 @@ pub trait Store: Send + Sync {
     async fn find_tenant(&self, id_or_name: &str) -> Result<Option<Tenant>>;
 
     // ---- tokens ----
-    /// Create a token and return its plain value, which is never stored.
+    /// Store a token by its hash; the plain value is never stored.
+    async fn insert_token(
+        &self,
+        tenant_id: &str,
+        hash: &str,
+        kind: TokenKind,
+        principal: Option<&str>,
+        label: Option<&str>,
+    ) -> Result<()>;
+    async fn lookup_token(&self, plain: &str) -> Result<Option<TokenRecord>>;
+
+    /// Create a random token and return its plain value, shown once.
     async fn create_token(
         &self,
         tenant_id: &str,
         kind: TokenKind,
         principal: Option<&str>,
         label: Option<&str>,
-    ) -> Result<String>;
-    async fn lookup_token(&self, plain: &str) -> Result<Option<TokenRecord>>;
+    ) -> Result<String> {
+        let plain = format!("qry_{}", random_hex(32));
+        self.import_token(tenant_id, &plain, kind, principal, label)
+            .await?;
+        Ok(plain)
+    }
+
+    /// Store a token whose plain value the caller chose, such as one set in
+    /// the environment for the first start.
+    async fn import_token(
+        &self,
+        tenant_id: &str,
+        plain: &str,
+        kind: TokenKind,
+        principal: Option<&str>,
+        label: Option<&str>,
+    ) -> Result<()> {
+        if kind == TokenKind::User && principal.is_none() {
+            anyhow::bail!("a user token needs the person's email");
+        }
+        if plain.len() < 24 {
+            anyhow::bail!("a token needs at least 24 characters");
+        }
+        let principal = principal.map(|p| p.trim().to_lowercase());
+        self.insert_token(
+            tenant_id,
+            &sha256_hex(plain),
+            kind,
+            principal.as_deref(),
+            label,
+        )
+        .await
+    }
 
     // ---- sources ----
     async fn create_source(

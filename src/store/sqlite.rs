@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-use super::{Store, new_token};
+use super::Store;
 use crate::model::{
     ChunkRow, DocumentRecord, IndexedPassage, NewChunk, Source, Tenant, TokenKind, TokenRecord,
 };
@@ -274,22 +274,19 @@ impl Store for SqliteStore {
             .optional()?)
     }
 
-    async fn create_token(
+    async fn insert_token(
         &self,
         tenant_id: &str,
+        hash: &str,
         kind: TokenKind,
         principal: Option<&str>,
         label: Option<&str>,
-    ) -> Result<String> {
-        if kind == TokenKind::User && principal.is_none() {
-            return Err(anyhow!("a user token needs the person's email"));
-        }
-        let (plain, hash) = new_token();
+    ) -> Result<()> {
         self.conn().execute(
             "INSERT INTO api_tokens (hash, tenant_id, kind, principal, label, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![hash, tenant_id, kind.as_str(), principal.map(|p| p.trim().to_lowercase()), label, now_rfc3339()],
+            params![hash, tenant_id, kind.as_str(), principal, label, now_rfc3339()],
         )?;
-        Ok(plain)
+        Ok(())
     }
 
     async fn lookup_token(&self, plain: &str) -> Result<Option<TokenRecord>> {
