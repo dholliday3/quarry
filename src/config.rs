@@ -4,6 +4,12 @@ use std::time::Duration;
 /// Runtime settings, read from `QUARRY_*` environment variables.
 #[derive(Clone, Debug)]
 pub struct Config {
+    /// Postgres connection URL. When set, Postgres holds everything (records,
+    /// sync state and the search index); otherwise SQLite and a local index
+    /// live in `data_dir`.
+    pub database_url: Option<String>,
+    /// Postgres connections per process.
+    pub database_pool_size: usize,
     pub data_dir: PathBuf,
     pub addr: String,
     /// How often each source is synced.
@@ -28,6 +34,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
+            database_url: None,
+            database_pool_size: 16,
             data_dir: PathBuf::from("./data"),
             addr: "127.0.0.1:7700".into(),
             sync_interval: Duration::from_secs(900),
@@ -40,7 +48,7 @@ impl Default for Config {
             rerank_model: None,
             rerank_key: None,
             master_key: None,
-            hnsw_threshold: crate::index::vector::DEFAULT_HNSW_THRESHOLD,
+            hnsw_threshold: crate::index::local::vector::DEFAULT_HNSW_THRESHOLD,
         }
     }
 }
@@ -50,6 +58,10 @@ impl Config {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
         let d = Config::default();
         Config {
+            database_url: var("QUARRY_DATABASE_URL"),
+            database_pool_size: var("QUARRY_DATABASE_POOL_SIZE")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(d.database_pool_size),
             data_dir: var("QUARRY_DATA").map(PathBuf::from).unwrap_or(d.data_dir),
             addr: var("QUARRY_ADDR").unwrap_or(d.addr),
             sync_interval: var("QUARRY_SYNC_INTERVAL_SECS")

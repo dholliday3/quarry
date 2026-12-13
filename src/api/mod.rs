@@ -14,8 +14,8 @@ use serde_json::json;
 use std::sync::Arc;
 
 use crate::acl::Principal;
-use crate::db::TokenKind;
 use crate::engine::Engine;
+use crate::model::TokenKind;
 
 /// The header a service token uses to name the person it acts for.
 pub const PRINCIPAL_HEADER: &str = "x-quarry-principal";
@@ -100,7 +100,7 @@ impl IntoResponse for ApiError {
 /// A `user` token is bound to one person and ignores the principal header. A
 /// `service` or `admin` token acts for the person the header names, or for
 /// nobody (workspace-wide documents only) without it.
-pub fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Caller, ApiError> {
+pub async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Caller, ApiError> {
     let unauthorized = || {
         ApiError::new(
             StatusCode::UNAUTHORIZED,
@@ -120,7 +120,8 @@ pub fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Caller, Api
     let record = state
         .engine
         .store
-        .lookup_token(token)?
+        .lookup_token(token)
+        .await?
         .ok_or_else(unauthorized)?;
     let email = match record.kind {
         TokenKind::User => record.principal.clone(),
@@ -132,7 +133,8 @@ pub fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Caller, Api
     };
     let principal = state
         .engine
-        .principal(&record.tenant_id, email.as_deref())?;
+        .principal(&record.tenant_id, email.as_deref())
+        .await?;
     Ok(Caller {
         tenant_id: record.tenant_id,
         kind: record.kind,

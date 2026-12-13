@@ -52,18 +52,19 @@ fn doc(id: &str, title: &str, text: &str) -> IncomingDocument {
 
 async fn search_with(provider: Provider, url: Option<String>) -> Vec<String> {
     let reranker = ApiReranker::new(provider, url, None, "key".into()).unwrap();
-    let engine = quarry::Engine::in_memory_with(
+    let engine = common::engine_with(
         Arc::new(HashEmbedder::new(256)),
         EngineOptions {
             reranker: Some(Arc::new(reranker)),
             ..Default::default()
         },
     )
-    .unwrap();
-    let tenant = engine.store.create_tenant("acme").unwrap().id;
+    .await;
+    let tenant = engine.store.create_tenant("acme").await.unwrap().id;
     let source = engine
         .store
         .create_source(&tenant, "push", "wiki", &json!({}))
+        .await
         .unwrap();
     engine
         .upsert_documents(
@@ -79,7 +80,7 @@ async fn search_with(provider: Provider, url: Option<String>) -> Vec<String> {
         )
         .await
         .unwrap();
-    let anyone = engine.principal(&tenant, None).unwrap();
+    let anyone = engine.principal(&tenant, None).await.unwrap();
     engine
         .search(
             &tenant,

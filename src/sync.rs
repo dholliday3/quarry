@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::connectors::{self, Connector, Event};
-use crate::db::Source;
 use crate::engine::{Engine, IngestStats};
+use crate::model::Source;
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct SyncReport {
@@ -39,69 +39,75 @@ impl SyncReport {
     }
 }
 
-/// Marks a source as syncing for as long as it lives.
-struct RunGuard<'a> {
-    engine: &'a Engine,
-    id: String,
+/// How long a sync's lease lasts without renewal; renewed after every batch.
+/// A process that dies mid-sync loses the source for at most this long.
+pub const LEASE: Duration = Duration::from_secs(300);
+
+/// What happened when a sync was asked to start.
+#[derive(Debug)]
+pub enum SyncOutcome {
+    Done(SyncReport),
+    /// Another sync (here or on another process) holds the source's lease.
+    AlreadyRunning,
 }
 
-impl Drop for RunGuard<'_> {
-    fn drop(&mut self) {
-        self.engine
-            .running_syncs
-            .lock()
-            .expect("running syncs")
-            .remove(&self.id);
-    }
-}
-
-/// Sync one source to the end of its current changes.
+/// Sync one source to the end of its current changes, unless another sync
+/// holds it; then run again if someone asked for a sync meanwhile.
 pub async fn sync_source(engine: &Engine, source: &Source) -> Result<SyncReport> {
-    let built = engine
-        .resolve_source(source)
-        .and_then(|s| connectors::build(&s));
-    match built {
-        Ok(connector) => sync_with(engine, source, connector.as_ref()).await,
-        Err(e) => {
-            engine
-                .store
-                .finish_sync(&source.id, Some(&format!("{e:#}")))?;
-            Err(e)
-        }
+    match sync_once(engine, source, None).await? {
+        SyncOutcome::Done(r) => Ok(r),
+        SyncOutcome::AlreadyRunning => Err(anyhow!("source {} is already syncing", source.name)),
     }
 }
 
-/// Sync one source with a given connector: batch by batch from the saved
-/// cursor, saving it after each batch. This is what `sync_source` runs, and
-/// what a connector built outside `connectors::build` (or a test) can call.
+/// Sync one source with a given connector instead of the one its kind names;
+/// for connectors built outside `connectors::build`, and tests.
 pub async fn sync_with(
     engine: &Engine,
     source: &Source,
     connector: &dyn Connector,
 ) -> Result<SyncReport> {
-    {
-        let mut running = engine.running_syncs.lock().expect("running syncs");
-        if !running.insert(source.id.clone()) {
-            return Err(anyhow!("source {} is already syncing", source.name));
+    match sync_once(engine, source, Some(connector)).await? {
+        SyncOutcome::Done(r) => Ok(r),
+        SyncOutcome::AlreadyRunning => Err(anyhow!("source {} is already syncing", source.name)),
+    }
+}
+
+async fn sync_once(
+    engine: &Engine,
+    source: &Source,
+    connector: Option<&dyn Connector>,
+) -> Result<SyncOutcome> {
+    let owner = engine.node_id.as_str();
+    if !engine.store.begin_sync(&source.id, owner, LEASE).await? {
+        return Ok(SyncOutcome::AlreadyRunning);
+    }
+    let result = async {
+        // Re-read: the cursor may have moved since the caller loaded the source.
+        let current = engine
+            .store
+            .get_source_by_id(&source.id)
+            .await?
+            .ok_or_else(|| anyhow!("source {} was removed", source.id))?;
+        match connector {
+            Some(c) => run(engine, &current, c).await,
+            None => {
+                let built = connectors::build(&engine.resolve_source(&current).await?)?;
+                run(engine, &current, built.as_ref()).await
+            }
         }
     }
-    let _guard = RunGuard {
-        engine,
-        id: source.id.clone(),
-    };
-    let result = run(engine, source, connector).await;
-    engine.store.finish_sync(
-        &source.id,
-        result.as_ref().err().map(|e| format!("{e:#}")).as_deref(),
-    )?;
-    result
+    .await;
+    let error = result.as_ref().err().map(|e| format!("{e:#}"));
+    engine
+        .store
+        .end_sync(&source.id, owner, error.as_deref())
+        .await?;
+    result.map(SyncOutcome::Done)
 }
 
 async fn run(engine: &Engine, source: &Source, connector: &dyn Connector) -> Result<SyncReport> {
-    let mut cursor = engine
-        .store
-        .get_source(&source.tenant_id, &source.id)?
-        .and_then(|s| s.cursor);
+    let mut cursor = source.cursor.clone();
     let mut report = SyncReport::default();
     // Guard against a connector that never says it is done.
     for _ in 0..10_000 {
@@ -110,8 +116,20 @@ async fn run(engine: &Engine, source: &Source, connector: &dyn Connector) -> Res
         report.merge(apply_events(engine, source, batch.events).await?);
         engine
             .store
-            .save_cursor(&source.id, batch.cursor.as_deref())?;
+            .save_cursor(&source.id, batch.cursor.as_deref())
+            .await?;
         cursor = batch.cursor;
+        if batch.more
+            && !engine
+                .store
+                .renew_sync(&source.id, &engine.node_id, LEASE)
+                .await?
+        {
+            return Err(anyhow!(
+                "source {} lost its sync lease; another process took over",
+                source.name
+            ));
+        }
         if !batch.more {
             return Ok(report);
         }
@@ -143,18 +161,17 @@ pub async fn apply_events(
                 ranges.push((from, to, keep.into_iter().collect::<HashSet<_>>()))
             }
             Event::Group { group, members } => {
-                engine.store.replace_group_members(
-                    &source.tenant_id,
-                    &group,
-                    &members,
-                    &source.id,
-                )?;
+                engine
+                    .store
+                    .replace_group_members(&source.tenant_id, &group, &members, &source.id)
+                    .await?;
                 report.groups += 1;
             }
             Event::Person { email, name } => {
                 engine
                     .store
-                    .upsert_principal(&source.tenant_id, &email, name.as_deref())?
+                    .upsert_principal(&source.tenant_id, &email, name.as_deref())
+                    .await?
             }
         }
     }
@@ -176,94 +193,62 @@ pub async fn apply_events(
     Ok(report)
 }
 
-/// Start a sync in the background unless one is already running.
-pub fn spawn_sync(engine: Arc<Engine>, source: Source) -> bool {
-    if engine
-        .running_syncs
-        .lock()
-        .expect("running syncs")
-        .contains(&source.id)
-    {
-        return false;
-    }
+/// Start a sync in the background. If another sync holds the source, this
+/// does nothing; ask with `request_sync` instead to be sure a run follows.
+pub fn spawn_sync(engine: Arc<Engine>, source: Source) {
     tokio::spawn(async move {
-        match sync_source(&engine, &source).await {
-            Ok(r) => {
+        run_logged(&engine, &source).await;
+    });
+}
+
+/// Run until nobody has asked for another sync of this source.
+async fn run_logged(engine: &Engine, source: &Source) {
+    // A request that arrives during a run sets the flag again; honour a few.
+    for _ in 0..3 {
+        match sync_once(engine, source, None).await {
+            Ok(SyncOutcome::Done(r)) => {
                 tracing::info!(source = %source.name, indexed = r.indexed, deleted = r.deleted, "sync finished")
             }
+            Ok(SyncOutcome::AlreadyRunning) => return,
             Err(e) => {
-                tracing::warn!(source = %source.name, error = %format!("{e:#}"), "sync failed")
+                tracing::warn!(source = %source.name, error = %format!("{e:#}"), "sync failed");
             }
         }
-    });
-    true
-}
-
-/// Start a sync now, or, if one is running, run once more when it ends so
-/// changes that arrived mid-run are not missed. For change notifications.
-pub fn request_sync(engine: Arc<Engine>, source: Source) {
-    if engine
-        .running_syncs
-        .lock()
-        .expect("running syncs")
-        .contains(&source.id)
-    {
-        engine
-            .rerun_syncs
-            .lock()
-            .expect("rerun syncs")
-            .insert(source.id.clone());
-        return;
+        match engine.store.get_source_by_id(&source.id).await {
+            Ok(Some(s)) if s.sync_requested => continue,
+            _ => return,
+        }
     }
-    tokio::spawn(async move {
-        loop {
-            match sync_source(&engine, &source).await {
-                Ok(r) => {
-                    tracing::info!(source = %source.name, indexed = r.indexed, "sync after change notice finished")
-                }
-                Err(e) => {
-                    tracing::warn!(source = %source.name, error = %format!("{e:#}"), "sync after change notice failed")
-                }
-            }
-            if !engine
-                .rerun_syncs
-                .lock()
-                .expect("rerun syncs")
-                .remove(&source.id)
-            {
-                break;
-            }
-        }
-    });
 }
 
-/// Every minute, start a sync for each source whose last one is older than
-/// the sync interval. Push sources are never pulled.
+/// Ask for a sync as soon as possible (a webhook, the API). The request is
+/// recorded in the store, so it is honoured even if this process is busy or
+/// another process holds the source: the holder runs again when it ends, or
+/// the scheduler picks it up.
+pub async fn request_sync(engine: Arc<Engine>, source: Source) -> Result<()> {
+    engine.store.request_sync(&source.id).await?;
+    spawn_sync(engine, source);
+    Ok(())
+}
+
+/// How often the scheduler looks for due sources.
+const TICK: Duration = Duration::from_secs(30);
+
+/// Start syncs for sources that are due or were asked for, and catch the
+/// index up with the store, on every process. Leases keep a source to one
+/// process at a time.
 pub async fn scheduler(engine: Arc<Engine>) {
-    let mut tick = tokio::time::interval(Duration::from_secs(60));
+    let mut tick = tokio::time::interval(TICK);
     loop {
         tick.tick().await;
-        let sources = match engine.store.all_sources() {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(error = %e, "scheduler could not list sources");
-                continue;
+        match engine.store.due_sources(engine.sync_interval).await {
+            Ok(sources) => {
+                for s in sources {
+                    spawn_sync(engine.clone(), s);
+                }
             }
-        };
-        let now = chrono::Utc::now();
-        for s in sources.into_iter().filter(|s| s.kind != "push") {
-            let due = s
-                .last_sync_at
-                .as_deref()
-                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-                .is_none_or(|t| {
-                    (now - t.with_timezone(&chrono::Utc))
-                        .to_std()
-                        .unwrap_or_default()
-                        >= engine.sync_interval
-                });
-            if due {
-                spawn_sync(engine.clone(), s);
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "scheduler could not list due sources")
             }
         }
     }

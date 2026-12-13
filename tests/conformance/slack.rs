@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use crate::common::TestServer;
 use crate::model::*;
 use crate::{Adapter, Synced};
-use quarry::db::Source;
+use quarry::model::Source;
 
 #[derive(Default)]
 pub struct Slack {
@@ -109,6 +109,7 @@ impl Adapter for Slack {
                     "slack",
                     &json!({ "token": "xoxb-test", "api_base": api_base, "include_private": true }),
                 )
+                .await
                 .unwrap(),
         );
     }

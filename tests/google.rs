@@ -266,12 +266,12 @@ async fn fake_google() -> (String, Shared) {
 #[tokio::test]
 async fn drive_and_groups_with_permissions_and_changes() {
     let (base, w) = fake_google().await;
-    let engine = common::engine();
-    let tenant = engine.store.create_tenant("acme").unwrap().id;
+    let engine = common::engine().await;
+    let tenant = engine.store.create_tenant("acme").await.unwrap().id;
     let sa = common::service_account(&format!("{base}/token"));
     let drive = engine
         .store
-        .create_source(&tenant, "google_drive", "drive", &json!({ "service_account": sa, "users": ["ana@acme.com", "ben@acme.com"], "api_base": base }))
+        .create_source(&tenant, "google_drive", "drive", &json!({ "service_account": sa, "users": ["ana@acme.com", "ben@acme.com"], "api_base": base })).await
         .unwrap();
     let groups = engine
         .store
@@ -281,12 +281,13 @@ async fn drive_and_groups_with_permissions_and_changes() {
             "groups",
             &json!({ "service_account": sa, "admin": "admin@acme.com", "api_base": base }),
         )
+        .await
         .unwrap();
 
     let report = sync_source(&engine, &drive).await.unwrap();
     assert_eq!(report.batches, 2, "one batch per user: {report:?}");
     assert_eq!(
-        engine.store.count_documents(&tenant, None).unwrap(),
+        engine.store.count_documents(&tenant, None).await.unwrap(),
         4,
         "the folder is skipped"
     );
@@ -298,13 +299,19 @@ async fn drive_and_groups_with_permissions_and_changes() {
     let titles = |hits: Vec<quarry::search::SearchHit>| {
         hits.into_iter().map(|h| h.title).collect::<Vec<_>>()
     };
-    let who = |e: &str| engine.principal(&tenant, Some(e)).unwrap();
 
     // Text comes from Docs export, PDF parsing and Word parsing.
     assert_eq!(
         titles(
             engine
-                .search(&tenant, &who("ana@acme.com"), &q("hybrid search Q1"))
+                .search(
+                    &tenant,
+                    &engine
+                        .principal(&tenant, Some("ana@acme.com"))
+                        .await
+                        .unwrap(),
+                    &q("hybrid search Q1")
+                )
                 .await
                 .unwrap()
         ),
@@ -313,7 +320,14 @@ async fn drive_and_groups_with_permissions_and_changes() {
     assert_eq!(
         titles(
             engine
-                .search(&tenant, &who("erin@acme.com"), &q("enterprise plan seat"))
+                .search(
+                    &tenant,
+                    &engine
+                        .principal(&tenant, Some("erin@acme.com"))
+                        .await
+                        .unwrap(),
+                    &q("enterprise plan seat")
+                )
                 .await
                 .unwrap()
         ),
@@ -321,22 +335,47 @@ async fn drive_and_groups_with_permissions_and_changes() {
     );
     assert!(
         engine
-            .search(&tenant, &who("erin@other.com"), &q("enterprise plan seat"))
+            .search(
+                &tenant,
+                &engine
+                    .principal(&tenant, Some("erin@other.com"))
+                    .await
+                    .unwrap(),
+                &q("enterprise plan seat")
+            )
             .await
             .unwrap()
             .is_empty()
     );
+    // Ana cannot see Ben's budget; a stemming index may still match "cost"
+    // in the pricing PDF she can see, so check for the budget itself.
     assert!(
-        engine
-            .search(&tenant, &who("ana@acme.com"), &q("laptops cost"))
-            .await
-            .unwrap()
-            .is_empty()
+        !titles(
+            engine
+                .search(
+                    &tenant,
+                    &engine
+                        .principal(&tenant, Some("ana@acme.com"))
+                        .await
+                        .unwrap(),
+                    &q("laptops cost")
+                )
+                .await
+                .unwrap()
+        )
+        .contains(&"Budget".to_string())
     );
     assert_eq!(
         titles(
             engine
-                .search(&tenant, &who("ben@acme.com"), &q("laptops cost"))
+                .search(
+                    &tenant,
+                    &engine
+                        .principal(&tenant, Some("ben@acme.com"))
+                        .await
+                        .unwrap(),
+                    &q("laptops cost")
+                )
                 .await
                 .unwrap()
         ),
@@ -346,14 +385,28 @@ async fn drive_and_groups_with_permissions_and_changes() {
     // Group grants resolve only once the groups source has synced.
     assert!(
         engine
-            .search(&tenant, &who("carol@acme.com"), &q("roadmap"))
+            .search(
+                &tenant,
+                &engine
+                    .principal(&tenant, Some("carol@acme.com"))
+                    .await
+                    .unwrap(),
+                &q("roadmap")
+            )
             .await
             .unwrap()
             .is_empty()
     );
     assert!(
         engine
-            .search(&tenant, &who("dan@acme.com"), &q("acquisition budget"))
+            .search(
+                &tenant,
+                &engine
+                    .principal(&tenant, Some("dan@acme.com"))
+                    .await
+                    .unwrap(),
+                &q("acquisition budget")
+            )
             .await
             .unwrap()
             .is_empty()
@@ -362,7 +415,14 @@ async fn drive_and_groups_with_permissions_and_changes() {
     assert_eq!(
         titles(
             engine
-                .search(&tenant, &who("carol@acme.com"), &q("roadmap"))
+                .search(
+                    &tenant,
+                    &engine
+                        .principal(&tenant, Some("carol@acme.com"))
+                        .await
+                        .unwrap(),
+                    &q("roadmap")
+                )
                 .await
                 .unwrap()
         ),
@@ -371,7 +431,14 @@ async fn drive_and_groups_with_permissions_and_changes() {
     assert_eq!(
         titles(
             engine
-                .search(&tenant, &who("dan@acme.com"), &q("acquisition budget"))
+                .search(
+                    &tenant,
+                    &engine
+                        .principal(&tenant, Some("dan@acme.com"))
+                        .await
+                        .unwrap(),
+                    &q("acquisition budget")
+                )
                 .await
                 .unwrap()
         ),
@@ -380,7 +447,14 @@ async fn drive_and_groups_with_permissions_and_changes() {
     );
     assert!(
         engine
-            .search(&tenant, &who("gone@acme.com"), &q("roadmap"))
+            .search(
+                &tenant,
+                &engine
+                    .principal(&tenant, Some("gone@acme.com"))
+                    .await
+                    .unwrap(),
+                &q("roadmap")
+            )
             .await
             .unwrap()
             .is_empty(),
@@ -426,13 +500,27 @@ async fn drive_and_groups_with_permissions_and_changes() {
     let report = sync_source(&engine, &drive).await.unwrap();
     assert_eq!((report.indexed, report.deleted), (1, 2), "{report:?}");
     let hits = engine
-        .search(&tenant, &who("ana@acme.com"), &q("hybrid search"))
+        .search(
+            &tenant,
+            &engine
+                .principal(&tenant, Some("ana@acme.com"))
+                .await
+                .unwrap(),
+            &q("hybrid search"),
+        )
         .await
         .unwrap();
     assert!(hits[0].snippet.contains("Q2"));
     assert!(
         engine
-            .search(&tenant, &who("ben@acme.com"), &q("laptops cost"))
+            .search(
+                &tenant,
+                &engine
+                    .principal(&tenant, Some("ben@acme.com"))
+                    .await
+                    .unwrap(),
+                &q("laptops cost")
+            )
             .await
             .unwrap()
             .is_empty()
@@ -440,7 +528,14 @@ async fn drive_and_groups_with_permissions_and_changes() {
     assert_eq!(
         titles(
             engine
-                .search(&tenant, &who("ben@acme.com"), &q("enterprise plan"))
+                .search(
+                    &tenant,
+                    &engine
+                        .principal(&tenant, Some("ben@acme.com"))
+                        .await
+                        .unwrap(),
+                    &q("enterprise plan")
+                )
                 .await
                 .unwrap()
         ),
@@ -448,7 +543,14 @@ async fn drive_and_groups_with_permissions_and_changes() {
     );
     assert!(
         engine
-            .search(&tenant, &who("dan@acme.com"), &q("acquisition budget"))
+            .search(
+                &tenant,
+                &engine
+                    .principal(&tenant, Some("dan@acme.com"))
+                    .await
+                    .unwrap(),
+                &q("acquisition budget")
+            )
             .await
             .unwrap()
             .is_empty()

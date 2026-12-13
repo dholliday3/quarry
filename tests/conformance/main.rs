@@ -56,6 +56,7 @@ async fn who_finds(server: &TestServer, word: &str) -> Vec<String> {
         let principal = server
             .engine
             .principal(&server.tenant, Some(person))
+            .await
             .unwrap();
         let hits = server
             .engine
@@ -91,11 +92,12 @@ async fn expect(server: &TestServer, step: &str, word: &str, who: &[&str]) {
     );
 }
 
-fn count(server: &TestServer) -> i64 {
+async fn count(server: &TestServer) -> i64 {
     server
         .engine
         .store
         .count_documents(&server.tenant, None)
+        .await
         .unwrap()
 }
 
@@ -135,7 +137,7 @@ pub async fn run(mut adapter: impl Adapter) {
     // 1. Full sync.
     let s = adapter.sync(&server, &model).await;
     assert_eq!(s.indexed, 4, "full sync indexes every document: {s:?}");
-    assert_eq!(count(&server), 4);
+    assert_eq!(count(&server).await, 4);
     let step = "the full sync";
     expect(&server, step, "falcon", &[ALICE, BOB, CAROL, DAVE]).await;
     expect(&server, step, "heron", &[ALICE]).await;
@@ -145,6 +147,7 @@ pub async fn run(mut adapter: impl Adapter) {
     let alice = server
         .engine
         .principal(&server.tenant, Some(ALICE))
+        .await
         .unwrap();
     let hit = server
         .engine
@@ -164,6 +167,7 @@ pub async fn run(mut adapter: impl Adapter) {
     let doc = server
         .engine
         .fetch(&server.tenant, &alice, &hit.document_id)
+        .await
         .unwrap()
         .expect("alice can fetch what she found");
     assert!(doc.text.contains("Compensation bands for the heron level."));
@@ -175,7 +179,7 @@ pub async fn run(mut adapter: impl Adapter) {
         (0, 0),
         "a sync with no changes indexes and deletes nothing: {s:?}"
     );
-    assert_eq!(count(&server), 4);
+    assert_eq!(count(&server).await, 4);
 
     // 3. An edit and a new document.
     {
@@ -193,7 +197,7 @@ pub async fn run(mut adapter: impl Adapter) {
     }
     adapter.sync(&server, &model).await;
     let step = "an edit and a new document";
-    assert_eq!(count(&server), 5);
+    assert_eq!(count(&server).await, 5);
     expect(&server, step, "kestrel", &[ALICE, BOB, CAROL, DAVE]).await;
     expect(&server, step, "falcon", &[]).await;
     expect(&server, step, "egret", &[ALICE, BOB, CAROL, DAVE]).await;
@@ -212,7 +216,7 @@ pub async fn run(mut adapter: impl Adapter) {
     model.lock().unwrap().remove("retro");
     let s = adapter.sync(&server, &model).await;
     assert!(s.deleted >= 1, "the deletion is reported: {s:?}");
-    assert_eq!(count(&server), 4);
+    assert_eq!(count(&server).await, 4);
     expect(&server, "a deletion", "pelican", &[]).await;
     // Everything else is as it was.
     let step = "all steps";

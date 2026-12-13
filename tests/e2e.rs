@@ -25,15 +25,19 @@ struct Quarry {
     admin: Option<String>,
 }
 
-async fn serve(data: &std::path::Path) -> Quarry {
+async fn serve(data: &std::path::Path, db: Option<&str>) -> Quarry {
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap()
         .port();
-    let mut child = Command::new(BIN)
-        .arg("serve")
-        .env("QUARRY_DATA", data)
+    let mut cmd = Command::new(BIN);
+    cmd.arg("serve").env("QUARRY_DATA", data);
+    match db {
+        Some(url) => cmd.env("QUARRY_DATABASE_URL", url),
+        None => cmd.env_remove("QUARRY_DATABASE_URL"),
+    };
+    let mut child = cmd
         .env("QUARRY_ADDR", format!("127.0.0.1:{port}"))
         .env_remove("QUARRY_EMBEDDINGS_URL")
         .env_remove("QUARRY_RERANK_PROVIDER")
@@ -71,13 +75,14 @@ async fn serve(data: &std::path::Path) -> Quarry {
     panic!("quarry serve did not answer on {base}");
 }
 
-async fn cli(data: &std::path::Path, args: &[&str]) -> String {
-    let out = Command::new(BIN)
-        .args(args)
-        .env("QUARRY_DATA", data)
-        .output()
-        .await
-        .unwrap();
+async fn cli(data: &std::path::Path, db: Option<&str>, args: &[&str]) -> String {
+    let mut cmd = Command::new(BIN);
+    cmd.args(args).env("QUARRY_DATA", data);
+    match db {
+        Some(url) => cmd.env("QUARRY_DATABASE_URL", url),
+        None => cmd.env_remove("QUARRY_DATABASE_URL"),
+    };
+    let out = cmd.output().await.unwrap();
     assert!(
         out.status.success(),
         "quarry {args:?}: {}",
@@ -273,7 +278,10 @@ async fn agent_platform_end_to_end() {
     let data = tempfile::tempdir().unwrap();
     let docs = tempfile::tempdir().unwrap();
     corpus(docs.path());
-    let q = serve(data.path()).await;
+    // Postgres when QUARRY_TEST_DATABASE_URL is set, SQLite in the data folder otherwise.
+    let db = common::fresh_database_url().await;
+    let db = db.as_deref();
+    let q = serve(data.path(), db).await;
     let admin = q
         .admin
         .clone()
@@ -281,9 +289,10 @@ async fn agent_platform_end_to_end() {
     let http = reqwest::Client::new();
 
     // An agent platform gets a service token; Hana gets a token of her own.
-    let service = cli(data.path(), &["token-create", "--tenant", "default"]).await;
+    let service = cli(data.path(), db, &["token-create", "--tenant", "default"]).await;
     let hana_token = cli(
         data.path(),
+        db,
         &[
             "token-create",
             "--tenant",
@@ -487,7 +496,7 @@ async fn agent_platform_end_to_end() {
     drop(agent);
     let mut old = q;
     old.child.kill().await.unwrap();
-    let q = serve(data.path()).await;
+    let q = serve(data.path(), db).await;
     assert!(q.admin.is_none(), "no new admin token on a restart");
     let agent = Agent {
         q: &q,

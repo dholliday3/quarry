@@ -15,7 +15,7 @@ pub async fn search(
     headers: HeaderMap,
     Json(req): Json<SearchRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let caller = authenticate(&state, &headers)?;
+    let caller = authenticate(&state, &headers).await?;
     let hits = state
         .engine
         .search(&caller.tenant_id, &caller.principal, &req)
@@ -28,12 +28,13 @@ pub async fn get_document(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let caller = authenticate(&state, &headers)?;
+    let caller = authenticate(&state, &headers).await?;
     // Not found and not permitted look the same, so a caller learns nothing
     // about documents they cannot open.
     let doc = state
         .engine
-        .fetch(&caller.tenant_id, &caller.principal, &id)?
+        .fetch(&caller.tenant_id, &caller.principal, &id)
+        .await?
         .ok_or_else(|| ApiError::not_found("document"))?;
     Ok(Json(
         serde_json::to_value(doc).map_err(anyhow::Error::from)?,
@@ -44,18 +45,19 @@ pub async fn list_sources(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let caller = authenticate(&state, &headers)?;
+    let caller = authenticate(&state, &headers).await?;
     let admin = caller.require_admin().is_ok();
     let mut out = Vec::new();
-    for s in state.engine.store.list_sources(&caller.tenant_id)? {
+    for s in state.engine.store.list_sources(&caller.tenant_id).await? {
         let count = state
             .engine
             .store
-            .count_documents(&caller.tenant_id, Some(&s.id))?;
+            .count_documents(&caller.tenant_id, Some(&s.id))
+            .await?;
         let mut v = json!({
             "id": s.id, "kind": s.kind, "name": s.name, "documents": count,
             "last_sync_at": s.last_sync_at, "last_error": s.last_error,
-            "syncing": state.engine.running_syncs.lock().expect("running syncs").contains(&s.id),
+            "syncing": s.syncing, "sync_requested": s.sync_requested,
         });
         if admin {
             v["config"] = s.config;
@@ -78,14 +80,14 @@ pub async fn create_source(
     headers: HeaderMap,
     Json(body): Json<CreateSource>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let caller = authenticate(&state, &headers)?;
+    let caller = authenticate(&state, &headers).await?;
     caller.require_admin()?;
     let config = if body.config.is_null() {
         json!({})
     } else {
         body.config
     };
-    let probe = crate::db::Source {
+    let probe = crate::model::Source {
         id: String::new(),
         tenant_id: caller.tenant_id.clone(),
         kind: body.kind.clone(),
@@ -94,12 +96,15 @@ pub async fn create_source(
         cursor: None,
         last_sync_at: None,
         last_error: None,
+        syncing: false,
+        sync_requested: false,
     };
     crate::connectors::build(&probe).map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
     if state
         .engine
         .store
-        .get_source(&caller.tenant_id, &body.name)?
+        .get_source(&caller.tenant_id, &body.name)
+        .await?
         .is_some()
     {
         return Err(ApiError::new(
@@ -108,11 +113,11 @@ pub async fn create_source(
             "a source with that name exists",
         ));
     }
-    let source =
-        state
-            .engine
-            .store
-            .create_source(&caller.tenant_id, &body.kind, &body.name, &config)?;
+    let source = state
+        .engine
+        .store
+        .create_source(&caller.tenant_id, &body.kind, &body.name, &config)
+        .await?;
     Ok((
         StatusCode::CREATED,
         Json(json!({ "id": source.id, "kind": source.kind, "name": source.name })),
@@ -124,15 +129,17 @@ pub async fn sync_source(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let caller = authenticate(&state, &headers)?;
+    let caller = authenticate(&state, &headers).await?;
     caller.require_admin()?;
     let source = state
         .engine
         .store
-        .get_source(&caller.tenant_id, &id)?
+        .get_source(&caller.tenant_id, &id)
+        .await?
         .ok_or_else(|| ApiError::not_found("source"))?;
-    let started = crate::sync::spawn_sync(state.engine.clone(), source);
-    Ok((StatusCode::ACCEPTED, Json(json!({ "started": started }))))
+    // Recorded in the store, so the sync runs even if one is already going.
+    crate::sync::request_sync(state.engine.clone(), source).await?;
+    Ok((StatusCode::ACCEPTED, Json(json!({ "requested": true }))))
 }
 
 /// The push API carries the same events a built-in connector produces, so a
@@ -185,12 +192,13 @@ pub async fn push_documents(
     Json(body): Json<PushBody>,
 ) -> Result<Json<Value>, ApiError> {
     use crate::connectors::Event;
-    let caller = authenticate(&state, &headers)?;
+    let caller = authenticate(&state, &headers).await?;
     caller.require_admin()?;
     let source = state
         .engine
         .store
-        .get_source(&caller.tenant_id, &id)?
+        .get_source(&caller.tenant_id, &id)
+        .await?
         .ok_or_else(|| ApiError::not_found("source"))?;
     if body.upsert.iter().any(|d| d.external_id.trim().is_empty()) {
         return Err(ApiError::bad_request("every document needs an external_id"));
@@ -223,7 +231,7 @@ pub async fn push_documents(
         events.push(Event::Retain(keep));
     }
     let report = crate::sync::apply_events(&state.engine, &source, events).await?;
-    state.engine.store.finish_sync(&source.id, None)?;
+    state.engine.store.record_push(&source.id).await?;
     Ok(Json(json!({
         "indexed": report.indexed,
         "unchanged": report.unchanged,
@@ -247,7 +255,7 @@ pub async fn put_principal(
     Path(email): Path<String>,
     Json(body): Json<PrincipalBody>,
 ) -> Result<Json<Value>, ApiError> {
-    let caller = authenticate(&state, &headers)?;
+    let caller = authenticate(&state, &headers).await?;
     caller.require_admin()?;
     if !email.contains('@') {
         return Err(ApiError::bad_request("expected an email address"));
@@ -255,11 +263,13 @@ pub async fn put_principal(
     state
         .engine
         .store
-        .upsert_principal(&caller.tenant_id, &email, body.name.as_deref())?;
+        .upsert_principal(&caller.tenant_id, &email, body.name.as_deref())
+        .await?;
     state
         .engine
         .store
-        .set_manual_groups(&caller.tenant_id, &email, &body.groups)?;
+        .set_manual_groups(&caller.tenant_id, &email, &body.groups)
+        .await?;
     Ok(Json(
         json!({ "email": email.to_lowercase(), "groups": body.groups }),
     ))
@@ -282,7 +292,7 @@ pub async fn put_partition(
     Path(partition): Path<String>,
     Json(body): Json<PartitionBody>,
 ) -> Result<Json<Value>, ApiError> {
-    let caller = authenticate(&state, &headers)?;
+    let caller = authenticate(&state, &headers).await?;
     caller.require_admin()?;
     if !matches!(body.access.as_str(), "read" | "read-write") {
         return Err(ApiError::bad_request("access must be read or read-write"));
@@ -290,7 +300,8 @@ pub async fn put_partition(
     state
         .engine
         .store
-        .bind_partition(&caller.tenant_id, &partition, &body.email, &body.access)?;
+        .bind_partition(&caller.tenant_id, &partition, &body.email, &body.access)
+        .await?;
     Ok(Json(
         json!({ "partition": partition, "email": body.email.to_lowercase(), "access": body.access }),
     ))
@@ -308,7 +319,7 @@ pub async fn put_secret(
     Path(name): Path<String>,
     Json(body): Json<SecretBody>,
 ) -> Result<StatusCode, ApiError> {
-    let caller = authenticate(&state, &headers)?;
+    let caller = authenticate(&state, &headers).await?;
     caller.require_admin()?;
     if name.is_empty()
         || !name
@@ -322,6 +333,7 @@ pub async fn put_secret(
     state
         .engine
         .put_secret(&caller.tenant_id, &name, &body.value)
+        .await
         .map_err(|e| ApiError::new(StatusCode::CONFLICT, "secrets_disabled", format!("{e:#}")))?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -330,9 +342,9 @@ pub async fn list_secrets(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let caller = authenticate(&state, &headers)?;
+    let caller = authenticate(&state, &headers).await?;
     caller.require_admin()?;
     Ok(Json(
-        json!({ "secrets": state.engine.store.secret_names(&caller.tenant_id)? }),
+        json!({ "secrets": state.engine.store.secret_names(&caller.tenant_id).await? }),
     ))
 }

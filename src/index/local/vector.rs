@@ -11,7 +11,7 @@ use hnsw_rs::prelude::{DistDot, Hnsw};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::Filter;
+use crate::index::Filter;
 
 /// Passages per workspace above which the HNSW graph is built.
 pub const DEFAULT_HNSW_THRESHOLD: usize = 20_000;
@@ -29,18 +29,6 @@ pub struct VectorEntry {
     pub updated_at: Option<i64>,
     pub acl: Arc<[String]>,
     pub vector: Vec<f32>,
-}
-
-pub trait VectorIndex: Send + Sync {
-    fn replace_document(&mut self, document_id: &str, entries: Vec<VectorEntry>);
-    fn delete_document(&mut self, document_id: &str);
-    fn set_acl(&mut self, document_id: &str, acl: &[String]);
-    /// Top passages by cosine similarity that pass the filter: (chunk id, score).
-    fn search(&self, query: &[f32], filter: &Filter, limit: usize) -> Vec<(i64, f32)>;
-    fn len(&self) -> usize;
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
 }
 
 pub struct TieredIndex {
@@ -76,6 +64,10 @@ fn passes(e: &VectorEntry, filter: &Filter) -> bool {
 }
 
 impl TieredIndex {
+    pub fn is_empty(&self) -> bool {
+        self.live == 0
+    }
+
     /// An index that switches to HNSW above `threshold` passages.
     pub fn new(threshold: usize) -> Self {
         TieredIndex {
@@ -173,8 +165,8 @@ fn top_k(scored: &mut Vec<(i64, f32)>, k: usize) {
     scored.sort_by(|a, b| b.1.total_cmp(&a.1));
 }
 
-impl VectorIndex for TieredIndex {
-    fn replace_document(&mut self, document_id: &str, entries: Vec<VectorEntry>) {
+impl TieredIndex {
+    pub fn replace_document(&mut self, document_id: &str, entries: Vec<VectorEntry>) {
         self.remove_slots(document_id);
         let mut slots = Vec::with_capacity(entries.len());
         for e in entries {
@@ -192,12 +184,12 @@ impl VectorIndex for TieredIndex {
         self.maybe_rebuild();
     }
 
-    fn delete_document(&mut self, document_id: &str) {
+    pub fn delete_document(&mut self, document_id: &str) {
         self.remove_slots(document_id);
         self.maybe_rebuild();
     }
 
-    fn set_acl(&mut self, document_id: &str, acl: &[String]) {
+    pub fn set_acl(&mut self, document_id: &str, acl: &[String]) {
         let shared: Arc<[String]> = acl.to_vec().into();
         if let Some(slots) = self.by_document.get(document_id) {
             for &s in slots {
@@ -208,7 +200,7 @@ impl VectorIndex for TieredIndex {
         }
     }
 
-    fn search(&self, query: &[f32], filter: &Filter, limit: usize) -> Vec<(i64, f32)> {
+    pub fn search(&self, query: &[f32], filter: &Filter, limit: usize) -> Vec<(i64, f32)> {
         if filter.acl_tokens.is_empty() || limit == 0 || self.live == 0 {
             return Vec::new();
         }
@@ -243,7 +235,8 @@ impl VectorIndex for TieredIndex {
             .collect()
     }
 
-    fn len(&self) -> usize {
+    /// Live passages.
+    pub fn len(&self) -> usize {
         self.live
     }
 }

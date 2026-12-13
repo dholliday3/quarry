@@ -3,7 +3,7 @@ use clap::{Parser, Subcommand};
 use std::sync::Arc;
 
 use quarry::config::Config;
-use quarry::db::TokenKind;
+use quarry::model::TokenKind;
 use quarry::search::SearchRequest;
 use quarry::{Engine, api, sync};
 
@@ -73,10 +73,11 @@ enum Command {
     },
 }
 
-fn tenant_id(engine: &Engine, id_or_name: &str) -> Result<String> {
+async fn tenant_id(engine: &Engine, id_or_name: &str) -> Result<String> {
     Ok(engine
         .store
-        .find_tenant(id_or_name)?
+        .find_tenant(id_or_name)
+        .await?
         .ok_or_else(|| anyhow!("no workspace {id_or_name}"))?
         .id)
 }
@@ -96,31 +97,27 @@ async fn main() -> Result<()> {
     if let Command::Serve { addr: Some(a) } = &cli.command {
         config.addr = a.clone();
     }
-    let engine = Engine::open(&config)?;
+    let engine = Engine::open(&config).await?;
 
     match cli.command {
         Command::Serve { .. } => {
-            if engine.store.list_tenants()?.is_empty() {
-                let t = engine.store.create_tenant("default")?;
-                let token = engine.store.create_token(
-                    &t.id,
-                    TokenKind::Admin,
-                    None,
-                    Some("first start"),
-                )?;
+            if engine.store.list_tenants().await?.is_empty() {
+                let t = engine.store.create_tenant("default").await?;
+                let token = engine
+                    .store
+                    .create_token(&t.id, TokenKind::Admin, None, Some("first start"))
+                    .await?;
                 println!("Created workspace \"default\". Admin token (shown once): {token}");
             }
             tokio::spawn(sync::scheduler(Arc::clone(&engine)));
             api::serve(engine, &config.addr).await?;
         }
         Command::TenantCreate { name } => {
-            let t = engine.store.create_tenant(&name)?;
-            let token = engine.store.create_token(
-                &t.id,
-                TokenKind::Admin,
-                None,
-                Some("created with tenant"),
-            )?;
+            let t = engine.store.create_tenant(&name).await?;
+            let token = engine
+                .store
+                .create_token(&t.id, TokenKind::Admin, None, Some("created with tenant"))
+                .await?;
             println!(
                 "workspace: {} ({})\nadmin token (shown once): {token}",
                 t.name, t.id
@@ -132,13 +129,16 @@ async fn main() -> Result<()> {
             principal,
             label,
         } => {
-            let tid = tenant_id(&engine, &tenant)?;
-            let token = engine.store.create_token(
-                &tid,
-                TokenKind::parse(&kind)?,
-                principal.as_deref(),
-                label.as_deref(),
-            )?;
+            let tid = tenant_id(&engine, &tenant).await?;
+            let token = engine
+                .store
+                .create_token(
+                    &tid,
+                    TokenKind::parse(&kind)?,
+                    principal.as_deref(),
+                    label.as_deref(),
+                )
+                .await?;
             println!("{token}");
         }
         Command::SourceAdd {
@@ -147,18 +147,22 @@ async fn main() -> Result<()> {
             name,
             config,
         } => {
-            let tid = tenant_id(&engine, &tenant)?;
+            let tid = tenant_id(&engine, &tenant).await?;
             let config: serde_json::Value =
                 serde_json::from_str(&config).context("--config must be JSON")?;
-            let s = engine.store.create_source(&tid, &kind, &name, &config)?;
+            let s = engine
+                .store
+                .create_source(&tid, &kind, &name, &config)
+                .await?;
             quarry::connectors::build(&s)?;
             println!("source: {} ({})", s.name, s.id);
         }
         Command::Sync { tenant, source } => {
-            let tid = tenant_id(&engine, &tenant)?;
+            let tid = tenant_id(&engine, &tenant).await?;
             let s = engine
                 .store
-                .get_source(&tid, &source)?
+                .get_source(&tid, &source)
+                .await?
                 .ok_or_else(|| anyhow!("no source {source}"))?;
             let report = sync::sync_source(&engine, &s).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -169,8 +173,8 @@ async fn main() -> Result<()> {
             limit,
             query,
         } => {
-            let tid = tenant_id(&engine, &tenant)?;
-            let principal = engine.principal(&tid, as_email.as_deref())?;
+            let tid = tenant_id(&engine, &tenant).await?;
+            let principal = engine.principal(&tid, as_email.as_deref()).await?;
             let hits = engine
                 .search(
                     &tid,

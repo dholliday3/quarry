@@ -3,8 +3,11 @@
 use std::sync::Arc;
 
 use quarry::Engine;
-use quarry::db::TokenKind;
-use quarry::embed::HashEmbedder;
+use quarry::embed::{Embedder, HashEmbedder};
+use quarry::engine::EngineOptions;
+use quarry::index::postgres::PgIndex;
+use quarry::model::TokenKind;
+use quarry::store::postgres::PgStore;
 
 pub struct TestServer {
     pub base: String,
@@ -15,20 +18,80 @@ pub struct TestServer {
     pub http: reqwest::Client,
 }
 
-pub fn engine() -> Arc<Engine> {
-    Engine::in_memory(Arc::new(HashEmbedder::new(256))).unwrap()
+/// Which backend the tests run on: Postgres when `QUARRY_TEST_DATABASE_URL`
+/// is set (each test gets a schema of its own), otherwise SQLite in memory.
+pub fn backend() -> &'static str {
+    if test_database_url().is_some() {
+        "postgres"
+    } else {
+        "sqlite"
+    }
+}
+
+fn test_database_url() -> Option<String> {
+    std::env::var("QUARRY_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+}
+
+/// A database URL whose connections see only a new, empty schema; `None`
+/// when the tests run on SQLite.
+pub async fn fresh_database_url() -> Option<String> {
+    let base = test_database_url()?;
+    let schema = format!("t_{}", quarry::util::random_hex(6));
+    let (client, conn) = tokio_postgres::connect(&base, tokio_postgres::NoTls)
+        .await
+        .expect("connect to the test database");
+    tokio::spawn(conn);
+    // The vector extension lives in `public`, shared by every test schema.
+    client
+        .batch_execute(&format!(
+            "SELECT pg_advisory_lock(7); CREATE EXTENSION IF NOT EXISTS vector SCHEMA public;
+             SELECT pg_advisory_unlock(7); CREATE SCHEMA {schema};"
+        ))
+        .await
+        .expect("prepare a test schema");
+    let sep = if base.contains('?') { '&' } else { '?' };
+    Some(format!(
+        "{base}{sep}options=-c%20search_path%3D{schema}%2Cpublic"
+    ))
+}
+
+pub async fn engine() -> Arc<Engine> {
+    engine_with(Arc::new(HashEmbedder::new(256)), EngineOptions::default()).await
+}
+
+pub async fn engine_with(embedder: Arc<dyn Embedder>, options: EngineOptions) -> Arc<Engine> {
+    match fresh_database_url().await {
+        Some(url) => {
+            let pool = quarry::pg::connect(&url, 4).unwrap();
+            Engine::new(
+                Arc::new(PgStore::new(pool.clone()).await.unwrap()),
+                Arc::new(PgIndex::new(pool).await.unwrap()),
+                embedder,
+                options,
+            )
+            .unwrap()
+        }
+        None => Engine::in_memory(embedder, options).unwrap(),
+    }
 }
 
 pub async fn start() -> TestServer {
-    let engine = engine();
-    let tenant = engine.store.create_tenant("acme").unwrap().id;
+    serve(engine().await).await
+}
+
+pub async fn serve(engine: Arc<Engine>) -> TestServer {
+    let tenant = engine.store.create_tenant("acme").await.unwrap().id;
     let admin = engine
         .store
         .create_token(&tenant, TokenKind::Admin, None, None)
+        .await
         .unwrap();
     let service = engine
         .store
         .create_token(&tenant, TokenKind::Service, None, None)
+        .await
         .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());

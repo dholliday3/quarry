@@ -1,6 +1,6 @@
 mod common;
 
-use quarry::db::TokenKind;
+use quarry::model::TokenKind;
 use serde_json::{Value, json};
 
 async fn seed(s: &common::TestServer) -> String {
@@ -129,6 +129,7 @@ async fn http_api_enforces_tokens_and_permissions() {
         .engine
         .store
         .create_token(&s.tenant, TokenKind::User, Some("dev@acme.com"), None)
+        .await
         .unwrap();
     assert_eq!(
         search(&s, &dev, Some("cfo@acme.com"), "restructuring").await,

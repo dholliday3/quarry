@@ -17,8 +17,8 @@ pub mod slack;
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 
-use crate::db::Source;
 use crate::engine::IncomingDocument;
+use crate::model::Source;
 
 #[derive(Clone, Debug)]
 pub enum Event {

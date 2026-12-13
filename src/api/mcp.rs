@@ -140,6 +140,7 @@ pub async fn call_tool(
                 .ok_or("id is required")?;
             let doc = engine
                 .fetch(&caller.tenant_id, &caller.principal, id)
+                .await
                 .map_err(|e| format!("fetch failed: {e}"))?
                 .ok_or_else(|| format!("No document {id} that the current person can open."))?;
             let text = format!(
@@ -160,12 +161,14 @@ pub async fn call_tool(
             let sources = engine
                 .store
                 .list_sources(&caller.tenant_id)
+                .await
                 .map_err(|e| e.to_string())?;
             let mut rows = Vec::new();
             for s in sources {
                 let n = engine
                     .store
                     .count_documents(&caller.tenant_id, Some(&s.id))
+                    .await
                     .map_err(|e| e.to_string())?;
                 rows.push(json!({ "name": s.name, "kind": s.kind, "documents": n, "last_sync_at": s.last_sync_at, "last_error": s.last_error }));
             }
@@ -264,7 +267,7 @@ async fn dispatch(state: &AppState, caller: &Caller, msg: &Value) -> Option<Valu
 }
 
 pub async fn handle(State(state): State<AppState>, headers: HeaderMap, body: String) -> Response {
-    let caller = match authenticate(&state, &headers) {
+    let caller = match authenticate(&state, &headers).await {
         Ok(c) => c,
         Err(e) => return e.into_response(),
     };

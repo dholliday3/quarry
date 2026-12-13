@@ -2,8 +2,10 @@ mod common;
 
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use quarry::embed::Embedder;
 use quarry::search::SearchRequest;
 use quarry::sync::sync_source;
 
@@ -50,8 +52,8 @@ async fn files_sync_search_permissions_and_changes() {
     );
     write(root, "notes.bin", "binary-ish", 500);
 
-    let engine = common::engine();
-    let tenant = engine.store.create_tenant("acme").unwrap().id;
+    let engine = common::engine().await;
+    let tenant = engine.store.create_tenant("acme").await.unwrap().id;
     let source = engine
         .store
         .create_source(
@@ -60,6 +62,7 @@ async fn files_sync_search_permissions_and_changes() {
             "handbook",
             &serde_json::json!({ "path": root, "url_prefix": "https://git.example/docs" }),
         )
+        .await
         .unwrap();
 
     let report = sync_source(&engine, &source).await.unwrap();
@@ -69,7 +72,7 @@ async fn files_sync_search_permissions_and_changes() {
         query: s.into(),
         ..Default::default()
     };
-    let anyone = engine.principal(&tenant, None).unwrap();
+    let anyone = engine.principal(&tenant, None).await.unwrap();
     let hits = engine.search(&tenant, &anyone, &q("refund")).await.unwrap();
     assert_eq!(titles(&hits), vec!["Refund policy"]);
     assert_eq!(
@@ -77,7 +80,10 @@ async fn files_sync_search_permissions_and_changes() {
         Some("https://git.example/docs/handbook/refunds.md")
     );
 
-    let ceo = engine.principal(&tenant, Some("CEO@acme.com")).unwrap();
+    let ceo = engine
+        .principal(&tenant, Some("CEO@acme.com"))
+        .await
+        .unwrap();
     let hits = engine.search(&tenant, &ceo, &q("refund")).await.unwrap();
     assert!(titles(&hits).contains(&"Compensation bands 2027".to_string()));
 
@@ -86,7 +92,10 @@ async fn files_sync_search_permissions_and_changes() {
         engine
             .search(
                 &tenant,
-                &engine.principal(&tenant, Some("bob@acme.com")).unwrap(),
+                &engine
+                    .principal(&tenant, Some("bob@acme.com"))
+                    .await
+                    .unwrap(),
                 &q("compensation")
             )
             .await
@@ -96,8 +105,12 @@ async fn files_sync_search_permissions_and_changes() {
     engine
         .store
         .set_manual_groups(&tenant, "bob@acme.com", &["group:files:leaders".into()])
+        .await
         .unwrap();
-    let bob = engine.principal(&tenant, Some("bob@acme.com")).unwrap();
+    let bob = engine
+        .principal(&tenant, Some("bob@acme.com"))
+        .await
+        .unwrap();
     assert_eq!(
         titles(
             &engine
@@ -160,8 +173,8 @@ async fn long_documents_round_trip_through_fetch() {
         &format!("# Long one\n\n{}", body.join(" ")),
         10,
     );
-    let engine = common::engine();
-    let tenant = engine.store.create_tenant("acme").unwrap().id;
+    let engine = common::engine().await;
+    let tenant = engine.store.create_tenant("acme").await.unwrap().id;
     let source = engine
         .store
         .create_source(
@@ -170,10 +183,11 @@ async fn long_documents_round_trip_through_fetch() {
             "docs",
             &serde_json::json!({ "path": dir.path() }),
         )
+        .await
         .unwrap();
     sync_source(&engine, &source).await.unwrap();
 
-    let anyone = engine.principal(&tenant, None).unwrap();
+    let anyone = engine.principal(&tenant, None).await.unwrap();
     let hits = engine
         .search(
             &tenant,
@@ -188,6 +202,7 @@ async fn long_documents_round_trip_through_fetch() {
     assert_eq!(hits.len(), 1, "one hit per document");
     let doc = engine
         .fetch(&tenant, &anyone, &hits[0].document_id)
+        .await
         .unwrap()
         .unwrap();
     assert_eq!(doc.text, format!("# Long one {}", body.join(" ")));
@@ -195,6 +210,7 @@ async fn long_documents_round_trip_through_fetch() {
         engine
             .store
             .chunks_for_document(&hits[0].document_id)
+            .await
             .unwrap()
             .len()
             >= 3
@@ -202,7 +218,7 @@ async fn long_documents_round_trip_through_fetch() {
 }
 
 #[tokio::test]
-async fn keyword_index_rebuilds_from_sqlite() {
+async fn local_keyword_index_rebuilds_from_the_store() {
     let docs = tempfile::tempdir().unwrap();
     write(
         docs.path(),
@@ -218,8 +234,8 @@ async fn keyword_index_rebuilds_from_sqlite() {
 
     let tenant;
     {
-        let engine = quarry::Engine::open(&config).unwrap();
-        tenant = engine.store.create_tenant("acme").unwrap().id;
+        let engine = quarry::Engine::open(&config).await.unwrap();
+        tenant = engine.store.create_tenant("acme").await.unwrap().id;
         let source = engine
             .store
             .create_source(
@@ -228,13 +244,14 @@ async fn keyword_index_rebuilds_from_sqlite() {
                 "docs",
                 &serde_json::json!({ "path": docs.path() }),
             )
+            .await
             .unwrap();
         sync_source(&engine, &source).await.unwrap();
     }
     // Lose the keyword index, then reopen.
     fs::remove_dir_all(data.path().join("tenants").join(&tenant).join("keyword")).unwrap();
-    let engine = quarry::Engine::open(&config).unwrap();
-    let anyone = engine.principal(&tenant, None).unwrap();
+    let engine = quarry::Engine::open(&config).await.unwrap();
+    let anyone = engine.principal(&tenant, None).await.unwrap();
     let hits = engine
         .search(
             &tenant,
@@ -247,4 +264,90 @@ async fn keyword_index_rebuilds_from_sqlite() {
         .await
         .unwrap();
     assert_eq!(titles(&hits), vec!["Expense policy"]);
+}
+
+/// A crash between writing the store and the index leaves the document
+/// marked unindexed; the next engine to open the tenant indexes it.
+#[tokio::test]
+async fn documents_the_index_missed_are_indexed_on_start() {
+    use quarry::model::{DocumentRecord, NewChunk};
+    let engine = common::engine().await;
+    let tenant = engine.store.create_tenant("acme").await.unwrap().id;
+    let source = engine
+        .store
+        .create_source(&tenant, "push", "wiki", &serde_json::json!({}))
+        .await
+        .unwrap();
+    // Write straight to the store, as if the process died before indexing.
+    let doc = DocumentRecord {
+        id: quarry::model::document_id(&source.id, "x"),
+        tenant_id: tenant.clone(),
+        source_id: source.id.clone(),
+        external_id: "x".into(),
+        title: "Parking".into(),
+        url: None,
+        author: None,
+        updated_at: None,
+        content_hash: "h".into(),
+        acl: vec!["public".into()],
+        indexed: false,
+    };
+    let text = "Parking\nVisitors park in the north garage.".to_string();
+    let embedding = quarry::embed::HashEmbedder::new(256)
+        .embed(&[format!("Parking\n{text}")])
+        .await
+        .unwrap()
+        .remove(0);
+    engine
+        .store
+        .replace_document(
+            &doc,
+            &[NewChunk {
+                ordinal: 0,
+                text,
+                embedding,
+            }],
+            "quarry-hash-v1",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        engine
+            .store
+            .unindexed_documents(&tenant)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // A new process over the same store and index.
+    let restarted = quarry::Engine::new(
+        engine.store.clone(),
+        engine.index.clone(),
+        Arc::new(quarry::embed::HashEmbedder::new(256)),
+        Default::default(),
+    )
+    .unwrap();
+    let anyone = restarted.principal(&tenant, None).await.unwrap();
+    let hits = restarted
+        .search(
+            &tenant,
+            &anyone,
+            &SearchRequest {
+                query: "garage".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(titles(&hits), vec!["Parking"]);
+    assert!(
+        engine
+            .store
+            .unindexed_documents(&tenant)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

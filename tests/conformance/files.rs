@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 use crate::common::TestServer;
 use crate::model::*;
 use crate::{Adapter, Synced};
-use quarry::db::Source;
+use quarry::model::Source;
 
 #[derive(Default)]
 pub struct Files {
@@ -55,6 +55,7 @@ impl Adapter for Files {
                 "shared-drive",
                 &serde_json::json!({ "path": dir.path() }),
             )
+            .await
             .unwrap();
         self.dir = Some(dir);
         self.source = Some(source);
@@ -63,7 +64,7 @@ impl Adapter for Files {
     async fn sync(&mut self, server: &TestServer, model: &Shared) -> Synced {
         let root: PathBuf = self.dir.as_ref().unwrap().path().to_path_buf();
         let source = self.source.clone().unwrap();
-        {
+        let teams = {
             let m = model.lock().unwrap();
             for d in m.docs.values() {
                 let folder = root.join(&d.key);
@@ -82,7 +83,10 @@ impl Adapter for Files {
                     std::fs::remove_dir_all(entry.path()).unwrap();
                 }
             }
-            for (team, members) in &m.teams {
+            m.teams.clone()
+        };
+        {
+            for (team, members) in &teams {
                 server
                     .engine
                     .store
@@ -92,6 +96,7 @@ impl Adapter for Files {
                         members,
                         "directory",
                     )
+                    .await
                     .unwrap();
             }
         }

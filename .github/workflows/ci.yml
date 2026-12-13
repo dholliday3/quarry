@@ -10,6 +10,17 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: quarry
+          POSTGRES_PASSWORD: quarry
+          POSTGRES_DB: quarry
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U quarry" --health-interval 5s
+          --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -18,4 +29,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
+      - name: Tests on SQLite and the local index
+        run: cargo test --locked
+      - name: Tests on Postgres (store and pgvector index)
+        run: cargo test --locked
+        env:
+          QUARRY_TEST_DATABASE_URL: postgres://quarry:quarry@localhost:5432/quarry?sslmode=disable

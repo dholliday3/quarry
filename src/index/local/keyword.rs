@@ -12,7 +12,8 @@ use tantivy::schema::{
 };
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term, doc};
 
-use super::{Filter, PassageEntry};
+use crate::index::Filter;
+use crate::model::IndexedPassage;
 
 pub struct KeywordIndex {
     index: Index,
@@ -76,7 +77,7 @@ impl KeywordIndex {
     }
 
     /// Replace every passage of a document. Call `commit` to make it visible.
-    pub fn replace_document(&self, document_id: &str, passages: &[PassageEntry]) -> Result<()> {
+    pub fn replace_document(&self, document_id: &str, passages: &[IndexedPassage]) -> Result<()> {
         let writer = self.writer.lock().expect("tantivy writer poisoned");
         writer.delete_term(Term::from_field_text(self.f_doc, document_id));
         for p in passages {
@@ -102,8 +103,8 @@ impl KeywordIndex {
     }
 
     /// Add passages without deleting anything first; for rebuilds.
-    pub fn add_passages(&self, passages: &[PassageEntry]) -> Result<()> {
-        let mut by_doc: std::collections::HashMap<&str, Vec<PassageEntry>> =
+    pub fn add_passages(&self, passages: &[IndexedPassage]) -> Result<()> {
+        let mut by_doc: std::collections::HashMap<&str, Vec<IndexedPassage>> =
             std::collections::HashMap::new();
         for p in passages {
             by_doc
@@ -192,8 +193,8 @@ impl KeywordIndex {
 mod tests {
     use super::*;
 
-    fn entry(id: i64, doc: &str, text: &str, acl: &[&str]) -> PassageEntry {
-        PassageEntry {
+    fn entry(id: i64, doc: &str, text: &str, acl: &[&str]) -> IndexedPassage {
+        IndexedPassage {
             chunk_id: id,
             document_id: doc.into(),
             source_id: "src_a".into(),
@@ -201,6 +202,7 @@ mod tests {
             text: text.into(),
             updated_at: Some(100 * id),
             acl: acl.iter().map(|s| s.to_string()).collect(),
+            embedding: Vec::new(),
         }
     }
 

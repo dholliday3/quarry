@@ -12,8 +12,8 @@ use crate::common::TestServer;
 use crate::model::*;
 use crate::{Adapter, Synced};
 use quarry::connectors::{Batch, Connector, Event};
-use quarry::db::Source;
 use quarry::engine::IncomingDocument;
+use quarry::model::Source;
 
 // ---- the connector --------------------------------------------------------
 
@@ -132,6 +132,7 @@ impl Adapter for Notes {
                 .engine
                 .store
                 .create_source(&server.tenant, "notes", "notes", &serde_json::json!({}))
+                .await
                 .unwrap(),
         );
     }
@@ -187,6 +188,7 @@ async fn a_failed_sync_resumes_from_the_last_batch() {
         .engine
         .store
         .create_source(&server.tenant, "notes", "notes", &serde_json::json!({}))
+        .await
         .unwrap();
     let connector = FailOnce {
         inner: NotesConnector {
@@ -200,12 +202,21 @@ async fn a_failed_sync_resumes_from_the_last_batch() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("went away"));
-    let count = |s: &TestServer| s.engine.store.count_documents(&s.tenant, None).unwrap();
-    assert_eq!(count(&server), 2, "the first batch was kept");
+    assert_eq!(
+        server
+            .engine
+            .store
+            .count_documents(&server.tenant, None)
+            .await
+            .unwrap(),
+        2,
+        "the first batch was kept"
+    );
     let stored = server
         .engine
         .store
         .get_source(&server.tenant, &source.id)
+        .await
         .unwrap()
         .unwrap();
     assert!(stored.last_error.is_some(), "the failure is recorded");
@@ -217,5 +228,13 @@ async fn a_failed_sync_resumes_from_the_last_batch() {
         report.indexed, 4,
         "the rerun picks up after the first batch"
     );
-    assert_eq!(count(&server), 6);
+    assert_eq!(
+        server
+            .engine
+            .store
+            .count_documents(&server.tenant, None)
+            .await
+            .unwrap(),
+        6
+    );
 }

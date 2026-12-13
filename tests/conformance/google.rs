@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use crate::common::TestServer;
 use crate::model::*;
 use crate::{Adapter, Synced};
-use quarry::db::Source;
+use quarry::model::Source;
 
 const OWNER: &str = "admin@acme.com";
 
@@ -217,6 +217,7 @@ impl Adapter for Google {
                     "drive",
                     &json!({ "service_account": sa, "users": PEOPLE, "api_base": base }),
                 )
+                .await
                 .unwrap(),
         );
         self.groups = Some(
@@ -227,6 +228,7 @@ impl Adapter for Google {
                     "groups",
                     &json!({ "service_account": sa, "admin": OWNER, "api_base": base }),
                 )
+                .await
                 .unwrap(),
         );
     }

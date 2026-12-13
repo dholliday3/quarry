@@ -105,8 +105,8 @@ async fn fake_slack() -> (String, Fake) {
 #[tokio::test]
 async fn slack_threads_channels_and_permissions() {
     let (api_base, fake) = fake_slack().await;
-    let engine = common::engine();
-    let tenant = engine.store.create_tenant("acme").unwrap().id;
+    let engine = common::engine().await;
+    let tenant = engine.store.create_tenant("acme").await.unwrap().id;
     let source = engine
         .store
         .create_source(
@@ -115,6 +115,7 @@ async fn slack_threads_channels_and_permissions() {
             "slack",
             &json!({ "token": "xoxb-test", "api_base": api_base, "include_private": true }),
         )
+        .await
         .unwrap();
 
     let report = sync_source(&engine, &source).await.unwrap();
@@ -131,10 +132,17 @@ async fn slack_threads_channels_and_permissions() {
         query: s.into(),
         ..Default::default()
     };
-    let ana = engine.principal(&tenant, Some("ana@acme.com")).unwrap();
-    let ben = engine.principal(&tenant, Some("ben@acme.com")).unwrap();
+    let ana = engine
+        .principal(&tenant, Some("ana@acme.com"))
+        .await
+        .unwrap();
+    let ben = engine
+        .principal(&tenant, Some("ben@acme.com"))
+        .await
+        .unwrap();
     let guest = engine
         .principal(&tenant, Some("guest@partner.com"))
+        .await
         .unwrap();
 
     // The thread is one document with its reply and a rendered mention.
@@ -157,6 +165,7 @@ async fn slack_threads_channels_and_permissions() {
     );
     let doc = engine
         .fetch(&tenant, &ana, &hits[0].document_id)
+        .await
         .unwrap()
         .unwrap();
     assert!(
@@ -194,7 +203,7 @@ async fn slack_threads_channels_and_permissions() {
         engine
             .search(
                 &tenant,
-                &engine.principal(&tenant, None).unwrap(),
+                &engine.principal(&tenant, None).await.unwrap(),
                 &q("lunch roof")
             )
             .await
@@ -224,7 +233,12 @@ async fn slack_threads_channels_and_permissions() {
             .len(),
         1
     );
-    let saved = engine.store.get_source(&tenant, "slack").unwrap().unwrap();
+    let saved = engine
+        .store
+        .get_source(&tenant, "slack")
+        .await
+        .unwrap()
+        .unwrap();
     assert!(saved.last_error.is_none());
     assert!(saved.cursor.unwrap().contains("C_GEN"));
 }
@@ -232,8 +246,8 @@ async fn slack_threads_channels_and_permissions() {
 #[tokio::test]
 async fn slack_errors_are_recorded_on_the_source() {
     let (api_base, _fake) = fake_slack().await;
-    let engine = common::engine();
-    let tenant = engine.store.create_tenant("acme").unwrap().id;
+    let engine = common::engine().await;
+    let tenant = engine.store.create_tenant("acme").await.unwrap().id;
     let source = engine
         .store
         .create_source(
@@ -242,25 +256,31 @@ async fn slack_errors_are_recorded_on_the_source() {
             "slack",
             &json!({ "token": "xoxb-wrong", "api_base": api_base }),
         )
+        .await
         .unwrap();
     let err = sync_source(&engine, &source).await.unwrap_err();
     assert!(format!("{err:#}").contains("invalid_auth"));
-    let saved = engine.store.get_source(&tenant, "slack").unwrap().unwrap();
+    let saved = engine
+        .store
+        .get_source(&tenant, "slack")
+        .await
+        .unwrap()
+        .unwrap();
     assert!(saved.last_error.unwrap().contains("invalid_auth"));
 }
 
 #[tokio::test]
 async fn slack_token_from_an_encrypted_secret() {
     let (api_base, _fake) = fake_slack().await;
-    let engine = quarry::Engine::in_memory_with(
+    let engine = common::engine_with(
         std::sync::Arc::new(quarry::embed::HashEmbedder::new(256)),
         quarry::engine::EngineOptions {
             master_key: Some("11".repeat(32)),
             ..Default::default()
         },
     )
-    .unwrap();
-    let tenant = engine.store.create_tenant("acme").unwrap().id;
+    .await;
+    let tenant = engine.store.create_tenant("acme").await.unwrap().id;
     let source = engine
         .store
         .create_source(
@@ -269,12 +289,14 @@ async fn slack_token_from_an_encrypted_secret() {
             "slack",
             &json!({ "token": "secret:slack_bot", "api_base": api_base }),
         )
+        .await
         .unwrap();
     // Missing secret: the sync fails and says why.
     let err = sync_source(&engine, &source).await.unwrap_err();
     assert!(format!("{err:#}").contains("no stored secret named slack_bot"));
     engine
         .put_secret(&tenant, "slack_bot", "xoxb-test")
+        .await
         .unwrap();
     let report = sync_source(&engine, &source).await.unwrap();
     assert!(report.indexed >= 1, "{report:?}");
@@ -282,6 +304,7 @@ async fn slack_token_from_an_encrypted_secret() {
     let sealed = engine
         .store
         .get_secret(&tenant, "slack_bot")
+        .await
         .unwrap()
         .unwrap();
     assert!(!String::from_utf8_lossy(&sealed).contains("xoxb"));
@@ -300,6 +323,7 @@ async fn slack_change_events_start_a_sync() {
             "slack",
             &json!({ "token": "xoxb-test", "api_base": api_base, "signing_secret": "shh" }),
         )
+        .await
         .unwrap();
     let url = format!("{}/v1/webhooks/slack/{}", s.base, source.id);
     let post = |body: String, signed: bool| {
@@ -336,7 +360,14 @@ async fn slack_change_events_start_a_sync() {
     .unwrap();
     assert_eq!(r["challenge"], "c-123");
 
-    assert_eq!(s.engine.store.count_documents(&s.tenant, None).unwrap(), 0);
+    assert_eq!(
+        s.engine
+            .store
+            .count_documents(&s.tenant, None)
+            .await
+            .unwrap(),
+        0
+    );
     let r = post(
         json!({ "type": "event_callback", "event": { "type": "message", "channel": "C_GEN" } })
             .to_string(),
@@ -346,7 +377,13 @@ async fn slack_change_events_start_a_sync() {
     .unwrap();
     assert_eq!(r.status(), 200);
     for _ in 0..50 {
-        if s.engine.store.count_documents(&s.tenant, None).unwrap() >= 2 {
+        if s.engine
+            .store
+            .count_documents(&s.tenant, None)
+            .await
+            .unwrap()
+            >= 2
+        {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;

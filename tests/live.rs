@@ -16,7 +16,6 @@ mod common;
 
 use std::sync::Arc;
 
-use quarry::Engine;
 use quarry::embed::OpenAiEmbedder;
 use quarry::engine::{EngineOptions, IncomingDocument};
 use quarry::rerank::{ApiReranker, Provider, Reranker};
@@ -52,11 +51,12 @@ async fn live_embeddings_find_meaning_without_shared_words() {
         0.25,
     )
     .unwrap();
-    let engine = Engine::in_memory_with(Arc::new(embedder), EngineOptions::default()).unwrap();
-    let tenant = engine.store.create_tenant("live").unwrap().id;
+    let engine = common::engine_with(Arc::new(embedder), EngineOptions::default()).await;
+    let tenant = engine.store.create_tenant("live").await.unwrap().id;
     let source = engine
         .store
         .create_source(&tenant, "push", "wiki", &serde_json::json!({}))
+        .await
         .unwrap();
     engine
         .upsert_documents(
@@ -84,7 +84,10 @@ async fn live_embeddings_find_meaning_without_shared_words() {
     let hits = engine
         .search(
             &tenant,
-            &engine.principal(&tenant, Some("someone@acme.com")).unwrap(),
+            &engine
+                .principal(&tenant, Some("someone@acme.com"))
+                .await
+                .unwrap(),
             &SearchRequest {
                 query: "how much can I spend on a hotel on a business trip".into(),
                 limit: Some(3),
@@ -118,8 +121,8 @@ async fn live_rerank_puts_the_answer_first() {
 #[tokio::test]
 #[ignore = "needs a Slack bot token"]
 async fn live_slack_syncs() {
-    let engine = common::engine();
-    let tenant = engine.store.create_tenant("live").unwrap().id;
+    let engine = common::engine().await;
+    let tenant = engine.store.create_tenant("live").await.unwrap().id;
     let source = engine
         .store
         .create_source(
@@ -127,7 +130,7 @@ async fn live_slack_syncs() {
             "slack",
             "slack",
             &serde_json::json!({ "token": "env:QUARRY_LIVE_SLACK_TOKEN", "include_private": true, "lookback_days": 1, "max_history_days": 30 }),
-        )
+        ).await
         .unwrap();
     var("QUARRY_LIVE_SLACK_TOKEN");
     let first = sync_source(&engine, &source).await.unwrap();
@@ -143,8 +146,8 @@ async fn live_google_drive_and_groups_sync() {
         &std::fs::read_to_string(var("QUARRY_LIVE_GOOGLE_SERVICE_ACCOUNT")).unwrap(),
     )
     .unwrap();
-    let engine = common::engine();
-    let tenant = engine.store.create_tenant("live").unwrap().id;
+    let engine = common::engine().await;
+    let tenant = engine.store.create_tenant("live").await.unwrap().id;
     let groups = engine
         .store
         .create_source(
@@ -152,7 +155,7 @@ async fn live_google_drive_and_groups_sync() {
             "google_groups",
             "groups",
             &serde_json::json!({ "service_account": key, "admin": var("QUARRY_LIVE_GOOGLE_ADMIN") }),
-        )
+        ).await
         .unwrap();
     let drive = engine
         .store
@@ -161,7 +164,7 @@ async fn live_google_drive_and_groups_sync() {
             "google_drive",
             "drive",
             &serde_json::json!({ "service_account": key, "users": [var("QUARRY_LIVE_GOOGLE_USER")] }),
-        )
+        ).await
         .unwrap();
     sync_source(&engine, &groups).await.unwrap();
     let first = sync_source(&engine, &drive).await.unwrap();

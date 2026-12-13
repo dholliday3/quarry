@@ -62,13 +62,14 @@ pub async fn slack(
     body: String,
 ) -> Response {
     let engine = &state.engine;
-    let source = match engine.store.get_source_by_id(&source_id) {
+    let source = match engine.store.get_source_by_id(&source_id).await {
         Ok(Some(s)) if s.kind == "slack" => s,
         Ok(_) => return refuse(StatusCode::NOT_FOUND, "no such Slack source"),
         Err(e) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
     let secret = match engine
         .resolve_source(&source)
+        .await
         .ok()
         .and_then(|s| {
             s.config
@@ -110,10 +111,14 @@ pub async fn slack(
             Json(json!({ "challenge": event.get("challenge").cloned().unwrap_or(Value::Null) }))
                 .into_response()
         }
-        Some("event_callback") => {
-            crate::sync::request_sync(engine.clone(), source);
-            StatusCode::OK.into_response()
-        }
+        Some("event_callback") => match crate::sync::request_sync(engine.clone(), source).await {
+            Ok(()) => StatusCode::OK.into_response(),
+            // Slack retries a delivery that does not get a 2xx.
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "could not record a Slack change notice");
+                StatusCode::SERVICE_UNAVAILABLE.into_response()
+            }
+        },
         _ => StatusCode::OK.into_response(),
     }
 }

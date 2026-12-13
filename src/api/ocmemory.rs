@@ -66,7 +66,7 @@ fn error(status: StatusCode, code: &str, message: &str) -> Response {
 }
 
 pub async fn handle(State(state): State<AppState>, headers: HeaderMap, body: String) -> Response {
-    let service = match authenticate(&state, &headers) {
+    let service = match authenticate(&state, &headers).await {
         Ok(c) => c,
         Err(e) => return error(e.status, e.code, &e.message),
     };
@@ -104,6 +104,7 @@ pub async fn handle(State(state): State<AppState>, headers: HeaderMap, body: Str
         .engine
         .store
         .partition_email(&service.tenant_id, &req.partition)
+        .await
     {
         Ok(e) => e,
         Err(e) => {
@@ -114,7 +115,11 @@ pub async fn handle(State(state): State<AppState>, headers: HeaderMap, body: Str
             );
         }
     };
-    let principal = match state.engine.principal(&service.tenant_id, email.as_deref()) {
+    let principal = match state
+        .engine
+        .principal(&service.tenant_id, email.as_deref())
+        .await
+    {
         Ok(p) => p,
         Err(e) => {
             return error(
