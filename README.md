@@ -74,7 +74,7 @@ Every request carries `Authorization: Bearer <token>`. Token kinds:
 | `admin` | Manage its tenant: sources, tokens, secrets, principals, partitions. |
 | `service` | An agent platform: search and fetch as the person named in `X-Quarry-Principal` (public documents only without it); use memory partitions. |
 | `user` | Search and fetch as its own person only. |
-| `connector` | Push events to one push source, nothing else. |
+| `connector` | Push events to one push source, and members of `group:<that source's name>:…`, nothing else. |
 
 | Route | |
 | --- | --- |

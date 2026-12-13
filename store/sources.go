@@ -119,15 +119,22 @@ func (s *Store) RequestSync(ctx context.Context, tenantID, id string) error {
 	return err
 }
 
+// RetryAfter is how long a failed source first waits before its next
+// scheduled run. The wait doubles with each failure, up to the interval.
+const RetryAfter = 5 * time.Second
+
 // DueSources lists sources to sync now: requested, or not synced within
-// interval. Push sources are never due; they receive events instead.
+// interval and not waiting after a failure. Push sources are never due; they
+// receive events instead.
 func (s *Store) DueSources(ctx context.Context, interval time.Duration) ([]model.Source, error) {
 	rows, err := s.Pool.Query(ctx, `
 		SELECT `+sourceCols+` FROM sources
 		WHERE kind <> 'push'
 		  AND (lease_until IS NULL OR lease_until < now())
-		  AND (sync_requested_at IS NOT NULL OR last_sync_at IS NULL OR last_sync_at < now() - $1::interval)
-		ORDER BY sync_requested_at NULLS LAST, last_sync_at NULLS FIRST`, interval.String())
+		  AND (sync_requested_at IS NOT NULL
+		    OR ((last_sync_at IS NULL OR last_sync_at < now() - $1::interval)
+		      AND (failures = 0 OR failed_at < now() - LEAST($1::interval, $2::interval * power(2, LEAST(failures, 30) - 1)))))
+		ORDER BY sync_requested_at NULLS LAST, last_sync_at NULLS FIRST`, interval.String(), RetryAfter.String())
 	if err != nil {
 		return nil, err
 	}
@@ -186,7 +193,9 @@ func (s *Store) EndSync(ctx context.Context, f Fence, runErr error) error {
 		msg = runErr.Error()
 	}
 	_, err := s.Pool.Exec(ctx, `UPDATE sources SET lease_until = NULL, lease_holder = '',
-			last_sync_at = CASE WHEN $3 = '' THEN now() ELSE last_sync_at END, last_error = $3
+			last_sync_at = CASE WHEN $3 = '' THEN now() ELSE last_sync_at END, last_error = $3,
+			failures = CASE WHEN $3 = '' THEN 0 ELSE failures + 1 END,
+			failed_at = CASE WHEN $3 = '' THEN NULL ELSE now() END
 		WHERE id = $1 AND lease_run = $2`, f.SourceID, f.Run, msg)
 	return err
 }

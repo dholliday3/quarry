@@ -80,7 +80,7 @@ func (r *Runner) Fetcher(ctx context.Context, src model.Source) (connector.Fetch
 type Report struct {
 	Stats   engine.Stats  `json:"stats"`
 	Batches int           `json:"batches"`
-	Took    time.Duration `json:"took_ms"`
+	Took    time.Duration `json:"took_ns"`
 }
 
 // SyncOnce runs the source now. store.ErrFenced means another run holds it.
@@ -149,11 +149,14 @@ func (r *Runner) heartbeat(ctx context.Context, cancel context.CancelCauseFunc, 
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			if err := r.Engine.Store.RenewSync(ctx, f, r.Lease); err != nil {
-				if ctx.Err() == nil {
-					cancel(err)
-				}
+			err := r.Engine.Store.RenewSync(ctx, f, r.Lease)
+			if errors.Is(err, store.ErrFenced) {
+				cancel(err)
 				return
+			}
+			if err != nil && ctx.Err() == nil {
+				// It may pass; if not, the lease lapses and writes are refused.
+				r.Engine.Log.Warn("could not renew a sync lease; will try again", "source", f.SourceID, "error", err)
 			}
 		}
 	}
@@ -163,7 +166,7 @@ func (r *Runner) heartbeat(ctx context.Context, cancel context.CancelCauseFunc, 
 func (r *Runner) Run(ctx context.Context) {
 	r.defaults()
 	sem := make(chan struct{}, r.Workers)
-	tick := time.NewTicker(5 * time.Second)
+	tick := time.NewTicker(store.RetryAfter)
 	defer tick.Stop()
 	for {
 		due, err := r.Engine.Store.DueSources(ctx, r.Interval)

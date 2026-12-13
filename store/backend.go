@@ -75,5 +75,5 @@ type BatchWriter interface {
 var (
 	_ Backend     = (*Store)(nil)
 	_ BatchWriter = (*Store)(nil)
-	_ Outbox  = (*Store)(nil)
+	_ Outbox      = (*Store)(nil)
 )
