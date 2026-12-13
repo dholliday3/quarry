@@ -43,7 +43,7 @@ func (b searchBody) request() (engine.Request, error) {
 
 func (s *server) search(w http.ResponseWriter, r *http.Request, c *caller) error {
 	var body searchBody
-	if err := decode(r, &body, false); err != nil {
+	if err := decode(r, &body, true); err != nil {
 		return err
 	}
 	req, err := body.request()
@@ -146,7 +146,7 @@ type createSourceBody struct {
 
 func (s *server) createSource(w http.ResponseWriter, r *http.Request, c *caller) error {
 	var body createSourceBody
-	if err := decode(r, &body, false); err != nil {
+	if err := decode(r, &body, true); err != nil {
 		return err
 	}
 	body.Kind = strings.TrimSpace(body.Kind)
@@ -385,7 +385,7 @@ func (s *server) putPrincipal(w http.ResponseWriter, r *http.Request, c *caller)
 		return badRequest("expected an email address")
 	}
 	var body principalBody
-	if err := decode(r, &body, false); err != nil {
+	if err := decode(r, &body, true); err != nil {
 		return err
 	}
 	if err := s.Engine.Store.SetPerson(r.Context(), c.tenant, email, strings.TrimSpace(body.Name)); err != nil {
@@ -405,7 +405,7 @@ func (s *server) putPartition(w http.ResponseWriter, r *http.Request, c *caller)
 		return badRequest("partition is required, up to 512 bytes")
 	}
 	var body partitionBody
-	if err := decode(r, &body, false); err != nil {
+	if err := decode(r, &body, true); err != nil {
 		return err
 	}
 	email := acl.NormalizeEmail(body.Email)
@@ -447,7 +447,7 @@ type createdToken struct {
 
 func (s *server) createToken(w http.ResponseWriter, r *http.Request, c *caller) error {
 	var body tokenBody
-	if err := decode(r, &body, false); err != nil {
+	if err := decode(r, &body, true); err != nil {
 		return err
 	}
 	kind, err := model.ParseTokenKind(strings.TrimSpace(body.Kind))
@@ -543,7 +543,7 @@ func (s *server) putSecret(w http.ResponseWriter, r *http.Request, c *caller) er
 		return badRequest("secret names use letters, digits, - and _, up to 100")
 	}
 	var body secretBody
-	if err := decode(r, &body, false); err != nil {
+	if err := decode(r, &body, true); err != nil {
 		return err
 	}
 	if body.Value == "" {

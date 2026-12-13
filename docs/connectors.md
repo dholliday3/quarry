@@ -27,7 +27,7 @@ Every built-in connector passes the same conformance suite
 | `public` | Everyone in the tenant. |
 | `user:<email>` | That person. |
 | `domain:<example.com>` | Everyone whose email is at that domain. |
-| `group:<namespace>:<id>` | The members the source reports for that group. Use your own namespace (`group:slack:…`, `group:google:…`). |
+| `group:<namespace>:<id>` | The members any source reports for that group. Use your own namespace (`group:slack:…`, `group:google:…`); a connector token may only report groups named after its source. |
 
 A connector maps the source's own permissions to these tokens, from the
 source's authoritative data, and never widens them. When it cannot read a

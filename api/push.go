@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -184,6 +185,20 @@ func (e pushEvent) event() (connector.Event, error) {
 	return nil, badRequest("unknown event type %q; expected upsert, delete, retain, retain_range, group or person", e.Type)
 }
 
+// onlyOwnGroups refuses membership of groups outside group:<source name>:.
+// Membership counts whichever source reports it, so without this a connector
+// token could let anyone read another source's documents.
+func onlyOwnGroups(src model.Source, events []connector.Event) error {
+	own := acl.Group(src.Name, "")
+	for _, ev := range events {
+		if g, ok := ev.(connector.Group); ok && !strings.HasPrefix(g.Group, own) {
+			return newError(http.StatusForbidden, "forbidden", fmt.Sprintf(
+				"a connector token may only set members of its own source's groups (%s...), not %q", own, g.Group))
+		}
+	}
+	return nil
+}
+
 func (s *server) push(w http.ResponseWriter, r *http.Request, c *caller) error {
 	id := r.PathValue("id")
 	if c.kind == model.Connector && c.token.SourceID != id {
@@ -203,6 +218,11 @@ func (s *server) push(w http.ResponseWriter, r *http.Request, c *caller) error {
 	events, err := body.events()
 	if err != nil {
 		return err
+	}
+	if c.kind == model.Connector {
+		if err := onlyOwnGroups(src, events); err != nil {
+			return err
+		}
 	}
 
 	ctx := r.Context()
@@ -263,10 +283,9 @@ func (s *server) renewLease(ctx context.Context, cancel context.CancelCauseFunc,
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			if err := s.Engine.Store.RenewSync(ctx, f, pushLease); err != nil {
-				if ctx.Err() == nil {
-					cancel(store.ErrFenced)
-				}
+			// Any other error may pass; if not, the lease lapses and writes are refused.
+			if err := s.Engine.Store.RenewSync(ctx, f, pushLease); errors.Is(err, store.ErrFenced) {
+				cancel(err)
 				return
 			}
 		}
