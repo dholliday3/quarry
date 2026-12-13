@@ -41,7 +41,9 @@ jobs:
     env:
       QUARRY_BENCH_DATABASE_URL: postgres://quarry:quarry@localhost:5432/quarry?sslmode=disable
       TS: -typesense-url http://localhost:8108 -typesense-key quarry
-      EMBED: -embedder openai -embed-url http://localhost:8080/v1 -embed-model BAAI/bge-small-en-v1.5 -query-prefix "Represent this sentence for searching relevant passages: "
+      EMBED: -embedder openai -embed-url http://localhost:8080/v1 -embed-model BAAI/bge-small-en-v1.5
+      # bge models expect this before queries, not passages.
+      QUERY_PREFIX: "Represent this sentence for searching relevant passages: "
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -60,7 +62,7 @@ jobs:
       - name: BEIR SciFact, NFCorpus and FiQA
         run: |
           for d in scifact nfcorpus fiqa; do
-            ./quarry-bench run -backend ${{ matrix.backend }} $TS $EMBED -dataset bench/data/$d \
+            ./quarry-bench run -backend ${{ matrix.backend }} $TS $EMBED -query-prefix "$QUERY_PREFIX" -dataset bench/data/$d \
               -out results-$d-${{ matrix.backend }}.json -md results-$d-${{ matrix.backend }}.md || status=1
           done
           exit ${status:-0}
