@@ -61,7 +61,17 @@ type Source struct {
 	Syncing bool `json:"syncing"`
 	// SyncRequested: someone asked for a run that has not started yet.
 	SyncRequested bool `json:"sync_requested"`
+	// ContentMode is Full (keep each document's text) or IndexOnly (keep
+	// only passages and metadata; fetch reads the source live).
+	ContentMode ContentMode `json:"content_mode"`
 }
+
+type ContentMode string
+
+const (
+	Full      ContentMode = "full"
+	IndexOnly ContentMode = "index_only"
+)
 
 // Document is one searchable item from a source.
 type Document struct {

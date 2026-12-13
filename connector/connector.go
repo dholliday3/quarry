@@ -9,6 +9,7 @@ package connector
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -85,6 +86,18 @@ type Batch struct {
 type Connector interface {
 	NextBatch(ctx context.Context, cursor string) (Batch, error)
 }
+
+// Fetcher is implemented by connectors that can read one item live. Sources
+// in index-only mode keep no full text in Quarry; fetching a document reads
+// it from the source through this method. The returned document carries the
+// item's current ACL, which Quarry checks along with the stored one.
+// ErrGone means the item no longer exists.
+type Fetcher interface {
+	Fetch(ctx context.Context, externalID string) (Document, error)
+}
+
+// ErrGone is returned by Fetch for an item the source no longer has.
+var ErrGone = errors.New("item no longer exists at the source")
 
 // Env is what the server gives every connector.
 type Env struct {
