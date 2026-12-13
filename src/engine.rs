@@ -35,6 +35,34 @@ pub struct IncomingDocument {
     pub updated_at: Option<i64>,
     /// Permission tokens; see [`crate::acl`].
     pub acl: Vec<String>,
+    /// A file to extract text from when `text` is empty, such as a PDF.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<IncomingFile>,
+}
+
+/// A file pushed in whole; its extension picks the extractor.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct IncomingFile {
+    pub name: String,
+    pub content_base64: String,
+}
+
+impl IncomingDocument {
+    /// The text to index: `text`, or the text extracted from `file`.
+    pub fn resolved_text(&self) -> Result<String> {
+        if !self.text.trim().is_empty() {
+            return Ok(self.text.clone());
+        }
+        let Some(file) = &self.file else {
+            return Ok(String::new());
+        };
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(file.content_base64.trim())
+            .with_context(|| format!("{}: content_base64 is not valid base64", file.name))?;
+        crate::parse::extract(&file.name, &bytes)?
+            .ok_or_else(|| anyhow!("{}: no extractor reads this file type", file.name))
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
@@ -225,7 +253,8 @@ impl Engine {
         }
         let mut pending: Vec<Pending> = Vec::new();
 
-        for d in docs {
+        for mut d in docs {
+            d.text = d.resolved_text()?;
             let id = document_id(&source.id, &d.external_id);
             let acl = acl::normalize(&d.acl);
             if acl.is_empty() {

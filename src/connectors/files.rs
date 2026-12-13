@@ -1,4 +1,5 @@
-//! A folder of Markdown and text files.
+//! A folder of documents: Markdown and text, PDF, Word, PowerPoint,
+//! spreadsheets and HTML (see [`crate::parse`]).
 //!
 //! Permissions come from `.quarry-acl` files: one token per line, applying to
 //! the folder it sits in and everything below, until a deeper `.quarry-acl`
@@ -16,9 +17,7 @@ use std::time::UNIX_EPOCH;
 use super::{Batch, Connector, Event};
 use crate::engine::IncomingDocument;
 
-const EXTENSIONS: &[&str] = &["md", "markdown", "mdx", "txt", "text", "rst"];
 const ACL_FILE: &str = ".quarry-acl";
-const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Deserialize)]
 struct FilesConfig {
@@ -79,10 +78,17 @@ impl FilesConnector {
     }
 
     fn title(rel: &str, text: &str) -> String {
+        let name = rel.rsplit('/').next().unwrap_or(rel);
+        if !matches!(
+            crate::parse::extension(name).as_str(),
+            "md" | "markdown" | "mdx"
+        ) {
+            return name.to_string();
+        }
         text.lines()
             .find_map(|l| l.trim().strip_prefix("# ").map(|t| t.trim().to_string()))
             .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| rel.to_string())
+            .unwrap_or_else(|| name.to_string())
     }
 }
 
@@ -126,12 +132,9 @@ impl Connector for FilesConnector {
             if rel.split('/').any(|part| part.starts_with('.')) {
                 continue;
             }
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_lowercase();
-            if !EXTENSIONS.contains(&ext.as_str()) || entry.metadata()?.len() > MAX_FILE_BYTES {
+            if !crate::parse::supported(&rel)
+                || entry.metadata()?.len() > crate::parse::MAX_FILE_BYTES as u64
+            {
                 continue;
             }
             present.push(rel.clone());
@@ -141,8 +144,17 @@ impl Connector for FilesConnector {
             if m <= since && !under_changed_acl {
                 continue;
             }
-            let text = std::fs::read_to_string(path)
-                .with_context(|| format!("read {}", path.display()))?;
+            let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+            let text = match crate::parse::extract(&rel, &bytes) {
+                Ok(Some(t)) => t,
+                Ok(None) => continue,
+                Err(e) => {
+                    // One unreadable file must not stop the source; it stays
+                    // listed as present so an older copy is not deleted.
+                    tracing::warn!(file = %rel, error = %format!("{e:#}"), "skipping a file that could not be read");
+                    continue;
+                }
+            };
             let dir = path.parent().unwrap_or(&self.root);
             events.push(Event::Upsert(IncomingDocument {
                 title: Self::title(&rel, &text),
@@ -155,6 +167,7 @@ impl Connector for FilesConnector {
                 acl: self.acl_for(dir, &mut acl_cache),
                 external_id: rel,
                 text,
+                file: None,
             }));
         }
         events.push(Event::Retain(present));

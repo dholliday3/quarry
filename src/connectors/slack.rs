@@ -443,6 +443,7 @@ impl SlackConnector {
                     .cloned(),
                 updated_at: ts_secs(&last_ts),
                 acl: acl_tokens.clone(),
+                file: None,
             }));
         }
         if let Some(n) = newest {
