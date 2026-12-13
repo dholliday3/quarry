@@ -1,0 +1,411 @@
+package google
+
+import (
+	"archive/zip"
+	"bytes"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/dholliday3/quarry/connector"
+)
+
+// A fake Google Drive and Directory API serving a world, for tests.
+
+const saEmail = "quarry-test@example.iam.gserviceaccount.com"
+
+var (
+	keyOnce sync.Once
+	testKey *rsa.PrivateKey
+)
+
+// key is a throwaway RSA key made for this test run.
+func key(t *testing.T) *rsa.PrivateKey {
+	keyOnce.Do(func() {
+		k, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			t.Fatal(err)
+		}
+		testKey = k
+	})
+	return testKey
+}
+
+func serviceAccount(t *testing.T, tokenURI string) map[string]any {
+	der, err := x509.MarshalPKCS8PrivateKey(key(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return map[string]any{
+		"type":           "service_account",
+		"client_email":   saEmail,
+		"private_key_id": "test-key",
+		"private_key":    string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})),
+		"token_uri":      tokenURI,
+	}
+}
+
+type gFile struct {
+	ID, Name, Mime string
+	Owner          string // email
+	Perms          []map[string]any
+	// Unlisted perms are left out of files.list, as for shared drive items.
+	Unlisted  bool
+	VisibleTo []string
+	Content   []byte
+	Trashed   bool
+}
+
+type gChange struct {
+	Seq     uint64
+	FileID  string
+	Subject string // "" for everyone
+}
+
+type gMember struct{ Email, Type, Status string }
+
+type gWorld struct {
+	Files   []*gFile
+	Changes []gChange
+	Seq     uint64
+	Groups  []string // group emails, in order
+	Members map[string][]gMember
+	Users   []map[string]any // directory users
+	Admin   string
+	// OwnerOnlyPerms: only a file's owner sees its permissions, in a listing
+	// or from the permissions endpoint (others get 403).
+	OwnerOnlyPerms bool
+}
+
+func (w *gWorld) file(id string) *gFile {
+	for _, f := range w.Files {
+		if f.ID == id {
+			return f
+		}
+	}
+	return nil
+}
+
+func (f *gFile) visible(who string) bool {
+	if who == f.Owner {
+		return true
+	}
+	for _, v := range f.VisibleTo {
+		if v == who {
+			return true
+		}
+	}
+	return false
+}
+
+type fakeGoogle struct {
+	mu          sync.Mutex
+	world       func() *gWorld
+	srv         *httptest.Server
+	tokens      atomic.Int64
+	staticToken string // access-token mode: this token acts as staticUser
+	staticUser  string
+}
+
+func newFakeGoogle(t *testing.T, w func() *gWorld) *fakeGoogle {
+	f := &fakeGoogle{world: w}
+	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+// config is a source config against the fake.
+func (f *fakeGoogle) config(t *testing.T, extra map[string]any) json.RawMessage {
+	cfg := map[string]any{"service_account": serviceAccount(t, f.srv.URL+"/token"), "api_base": f.srv.URL}
+	for k, v := range extra {
+		cfg[k] = v
+	}
+	raw, _ := json.Marshal(cfg)
+	return raw
+}
+
+func (f *fakeGoogle) env() connector.Env {
+	return connector.Env{HTTP: f.srv.Client(), AllowCustomEndpoints: true}
+}
+
+func (f *fakeGoogle) drive(t *testing.T, extra map[string]any) *Drive {
+	t.Helper()
+	c, err := NewDrive(f.config(t, extra), f.env())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c.(*Drive)
+}
+
+func (f *fakeGoogle) groups(t *testing.T, extra map[string]any) *Groups {
+	t.Helper()
+	c, err := NewGroups(f.config(t, extra), f.env())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c.(*Groups)
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func apiError(w http.ResponseWriter, code int) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": code, "message": http.StatusText(code)}})
+}
+
+// verifyJWT checks the assertion's signature with the test key and
+// returns its claims.
+func verifyJWT(assertion string) (map[string]any, error) {
+	parts := strings.Split(assertion, ".")
+	if len(parts) != 3 {
+		return nil, fmt.Errorf("not a JWT")
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
+	if err := rsa.VerifyPKCS1v15(&testKey.PublicKey, crypto.SHA256, sum[:], sig); err != nil {
+		return nil, err
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return nil, err
+	}
+	var claims map[string]any
+	return claims, json.Unmarshal(payload, &claims)
+}
+
+func (f *fakeGoogle) meta(w *gWorld, file *gFile, who string, listing bool) map[string]any {
+	v := map[string]any{
+		"id": file.ID, "name": file.Name, "mimeType": file.Mime, "modifiedTime": "2026-12-01T10:00:00Z",
+		"webViewLink": "https://drive.example/" + file.ID, "trashed": file.Trashed,
+		"owners": []map[string]any{{"emailAddress": file.Owner, "displayName": strings.ToUpper(file.Owner[:1]) + file.Owner[1:strings.IndexByte(file.Owner, '@')]}},
+		"size":   strconv.Itoa(len(file.Content)),
+	}
+	show := true
+	if w.OwnerOnlyPerms {
+		show = who == file.Owner
+	} else if listing && file.Unlisted {
+		show = false
+	}
+	if show {
+		v["permissions"] = file.Perms
+	}
+	return v
+}
+
+// page serves items n at a time; tokens are offsets.
+func page[T any](items []T, token string, n int) ([]T, string) {
+	start, _ := strconv.Atoi(token)
+	start = min(start, len(items))
+	end := min(start+n, len(items))
+	if end < len(items) {
+		return items[start:end], strconv.Itoa(end)
+	}
+	return items[start:end], ""
+}
+
+func (f *fakeGoogle) serve(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/token" {
+		_ = r.ParseForm()
+		if r.FormValue("grant_type") != "urn:ietf:params:oauth:grant-type:jwt-bearer" {
+			apiError(w, http.StatusBadRequest)
+			return
+		}
+		claims, err := verifyJWT(r.FormValue("assertion"))
+		if err != nil || claims["iss"] != saEmail || claims["aud"] != f.srv.URL+"/token" {
+			http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
+			return
+		}
+		sub, _ := claims["sub"].(string)
+		if strings.HasSuffix(sub, "@other.com") {
+			// Outside the domain the service account may act for.
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"unauthorized_client"}`))
+			return
+		}
+		f.tokens.Add(1)
+		writeJSON(w, map[string]any{"access_token": "tok-" + sub, "token_type": "Bearer", "expires_in": 3600})
+		return
+	}
+	bearer := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	who := strings.TrimPrefix(bearer, "tok-")
+	if f.staticToken != "" && bearer == f.staticToken {
+		who = f.staticUser
+	} else if !strings.HasPrefix(bearer, "tok-") {
+		apiError(w, http.StatusUnauthorized)
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	wd := f.world()
+	q := r.URL.Query()
+	p := strings.TrimPrefix(r.URL.Path, "/")
+	switch {
+	case p == "drive/v3/about":
+		writeJSON(w, map[string]any{"user": map[string]any{"emailAddress": who}})
+	case p == "drive/v3/changes/startPageToken":
+		writeJSON(w, map[string]any{"startPageToken": strconv.FormatUint(wd.Seq, 10)})
+	case p == "drive/v3/changes":
+		from, off, _ := strings.Cut(q.Get("pageToken"), ":")
+		seq, err := strconv.ParseUint(from, 10, 64)
+		if err != nil {
+			apiError(w, http.StatusBadRequest)
+			return
+		}
+		var out []map[string]any
+		for _, c := range wd.Changes {
+			if c.Seq < seq || (c.Subject != "" && c.Subject != who) {
+				continue
+			}
+			file := wd.file(c.FileID)
+			if file != nil && file.visible(who) {
+				out = append(out, map[string]any{"fileId": c.FileID, "removed": false, "file": f.meta(wd, file, who, true)})
+			} else {
+				out = append(out, map[string]any{"fileId": c.FileID, "removed": true})
+			}
+		}
+		items, next := page(out, off, 2)
+		resp := map[string]any{"changes": items}
+		if next != "" {
+			resp["nextPageToken"] = from + ":" + next
+		} else {
+			resp["newStartPageToken"] = strconv.FormatUint(wd.Seq, 10)
+		}
+		writeJSON(w, resp)
+	case p == "drive/v3/files":
+		var out []map[string]any
+		for _, file := range wd.Files {
+			if !file.Trashed && file.visible(who) {
+				out = append(out, f.meta(wd, file, who, true))
+			}
+		}
+		items, next := page(out, q.Get("pageToken"), 2)
+		writeJSON(w, map[string]any{"files": items, "nextPageToken": next})
+	case strings.HasPrefix(p, "drive/v3/files/"):
+		rest := strings.TrimPrefix(p, "drive/v3/files/")
+		id, sub, _ := strings.Cut(rest, "/")
+		file := wd.file(id)
+		if file == nil || !file.visible(who) {
+			apiError(w, http.StatusNotFound)
+			return
+		}
+		switch sub {
+		case "":
+			if q.Get("alt") == "media" {
+				_, _ = w.Write(file.Content)
+				return
+			}
+			writeJSON(w, f.meta(wd, file, who, false))
+		case "export":
+			if q.Get("mimeType") == "" {
+				apiError(w, http.StatusBadRequest)
+				return
+			}
+			_, _ = w.Write(file.Content)
+		case "permissions":
+			if wd.OwnerOnlyPerms && who != file.Owner {
+				apiError(w, http.StatusForbidden)
+				return
+			}
+			items, next := page(file.Perms, q.Get("pageToken"), 1)
+			writeJSON(w, map[string]any{"permissions": items, "nextPageToken": next})
+		default:
+			apiError(w, http.StatusNotFound)
+		}
+	case p == "admin/directory/v1/users":
+		if who != wd.Admin {
+			apiError(w, http.StatusForbidden)
+			return
+		}
+		items, next := page(wd.Users, q.Get("pageToken"), 2)
+		writeJSON(w, map[string]any{"users": items, "nextPageToken": next})
+	case p == "admin/directory/v1/groups":
+		if who != wd.Admin {
+			apiError(w, http.StatusForbidden)
+			return
+		}
+		var out []map[string]any
+		for _, g := range wd.Groups {
+			out = append(out, map[string]any{"email": g})
+		}
+		items, next := page(out, q.Get("pageToken"), 2)
+		writeJSON(w, map[string]any{"groups": items, "nextPageToken": next})
+	case strings.HasPrefix(p, "admin/directory/v1/groups/") && strings.HasSuffix(p, "/members"):
+		if who != wd.Admin {
+			apiError(w, http.StatusForbidden)
+			return
+		}
+		group := strings.TrimSuffix(strings.TrimPrefix(p, "admin/directory/v1/groups/"), "/members")
+		var out []map[string]any
+		for _, m := range wd.Members[group] {
+			v := map[string]any{"email": m.Email, "type": m.Type}
+			if m.Status != "" {
+				v["status"] = m.Status
+			}
+			out = append(out, v)
+		}
+		items, next := page(out, q.Get("pageToken"), 2)
+		writeJSON(w, map[string]any{"members": items, "nextPageToken": next})
+	default:
+		apiError(w, http.StatusNotFound)
+	}
+}
+
+func docx(paragraphs ...string) []byte {
+	var body strings.Builder
+	for _, p := range paragraphs {
+		fmt.Fprintf(&body, `<w:p><w:r><w:t xml:space="preserve">%s</w:t></w:r></w:p>`, p)
+	}
+	var buf bytes.Buffer
+	z := zip.NewWriter(&buf)
+	fw, _ := z.Create("word/document.xml")
+	fmt.Fprintf(fw, `<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>%s</w:body></w:document>`, body.String())
+	_ = z.Close()
+	return buf.Bytes()
+}
+
+// pdf builds a one-page PDF holding text.
+func pdf(text string) []byte {
+	content := fmt.Sprintf("BT /F1 12 Tf 72 700 Td (%s) Tj ET", text)
+	objects := []string{
+		"<< /Type /Catalog /Pages 2 0 R >>",
+		"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+		"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+		"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+		fmt.Sprintf("<< /Length %d >>\nstream\n%s\nendstream", len(content), content),
+	}
+	var b bytes.Buffer
+	b.WriteString("%PDF-1.4\n")
+	offsets := make([]int, len(objects))
+	for i, o := range objects {
+		offsets[i] = b.Len()
+		fmt.Fprintf(&b, "%d 0 obj\n%s\nendobj\n", i+1, o)
+	}
+	xref := b.Len()
+	fmt.Fprintf(&b, "xref\n0 %d\n0000000000 65535 f \n", len(objects)+1)
+	for _, off := range offsets {
+		fmt.Fprintf(&b, "%010d 00000 n \n", off)
+	}
+	fmt.Fprintf(&b, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objects)+1, xref)
+	return b.Bytes()
+}

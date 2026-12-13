@@ -121,7 +121,7 @@ func (s *Store) Retain(ctx context.Context, f Fence, tenantID, sourceID string, 
 		var err error
 		n, err = s.deleteReturning(ctx, tx, `
 			DELETE FROM documents WHERE tenant_id = $1 AND source_id = $2
-			  AND external_id >= $3 AND ($4 = '' OR external_id < $4)
+			  AND external_id COLLATE "C" >= $3 AND ($4 = '' OR external_id COLLATE "C" < $4)
 			  AND NOT (external_id = ANY($5)) RETURNING id`, tenantID, sourceID, from, to, keep)
 		return err
 	})
@@ -235,7 +235,7 @@ func (s *Store) PassagesOf(ctx context.Context, docIDs []string) ([]IndexPassage
 
 // ExternalIDs lists a source's documents by their ids at the source.
 func (s *Store) ExternalIDs(ctx context.Context, sourceID string) ([]string, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT external_id FROM documents WHERE source_id = $1 ORDER BY external_id`, sourceID)
+	rows, err := s.Pool.Query(ctx, `SELECT external_id FROM documents WHERE source_id = $1 ORDER BY external_id COLLATE "C"`, sourceID)
 	if err != nil {
 		return nil, err
 	}

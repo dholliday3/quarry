@@ -26,7 +26,7 @@ import (
 )
 
 type Engine struct {
-	Store    *store.Store
+	Store    store.Backend
 	Index    search.Index
 	Embedder embed.Embedder
 	// Reranker, when set, reorders the best passages of each search.
@@ -390,7 +390,19 @@ func (e *Engine) Fetch(ctx context.Context, tenantID string, p acl.Principal, id
 	return d, nil
 }
 
-// RunMirror copies changed documents into a search index outside Postgres
+// ErrNoOutbox is returned when a mirror is used with a backend that cannot
+// feed one.
+var ErrNoOutbox = errors.New("this storage backend cannot feed an external search index")
+
+func (e *Engine) outbox() (store.Outbox, error) {
+	ob, ok := e.Store.(store.Outbox)
+	if !ok {
+		return nil, ErrNoOutbox
+	}
+	return ob, nil
+}
+
+// RunMirror copies changed documents into a search index outside the store
 // until ctx ends.
 func (e *Engine) RunMirror(ctx context.Context, m search.Mirror) {
 	for ctx.Err() == nil {
@@ -409,7 +421,11 @@ func (e *Engine) RunMirror(ctx context.Context, m search.Mirror) {
 
 // DrainMirror copies one batch; it returns how many documents it copied.
 func (e *Engine) DrainMirror(ctx context.Context, m search.Mirror) (int, error) {
-	return e.Store.DrainOutbox(ctx, 500, func(ctx context.Context, docIDs []string) error {
+	ob, err := e.outbox()
+	if err != nil {
+		return 0, err
+	}
+	return ob.DrainOutbox(ctx, 500, func(ctx context.Context, docIDs []string) error {
 		passages, err := e.Store.PassagesOf(ctx, docIDs)
 		if err != nil {
 			return err
@@ -420,20 +436,27 @@ func (e *Engine) DrainMirror(ctx context.Context, m search.Mirror) (int, error) 
 
 // SyncMirror drains the outbox completely; for tests and rebuilds.
 func (e *Engine) SyncMirror(ctx context.Context, m search.Mirror) error {
+	ob, err := e.outbox()
+	if err != nil {
+		return err
+	}
 	for {
 		n, err := e.DrainMirror(ctx, m)
-		if err != nil || n == 0 {
-			if err == nil {
-				left, lerr := e.Store.OutboxLen(ctx)
-				if lerr != nil {
-					return lerr
-				}
-				if left > 0 {
-					time.Sleep(50 * time.Millisecond)
-					continue
-				}
-			}
+		if err != nil {
 			return err
+		}
+		if n > 0 {
+			continue
+		}
+		left, err := ob.OutboxLen(ctx)
+		if err != nil || left == 0 {
+			return err
+		}
+		// Another server holds the drain; wait for it.
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
 		}
 	}
 }
