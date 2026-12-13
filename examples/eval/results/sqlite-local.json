@@ -1,0 +1,22 @@
+{
+  "label": "sqlite-local",
+  "note": "release build; SQLite + Tantivy + in-memory vectors (HNSW above 20,000 passages); offline hashing embedder (384 dims), no embeddings API",
+  "dataset": "sample+20000 distractors",
+  "documents": 20036,
+  "queries": 14,
+  "source_id": "src_20cbbc309607c1a0",
+  "push_seconds": 33.72,
+  "docs_per_second": 594.1,
+  "recall@10": 0.5357,
+  "recall@50": 0.8214,
+  "mrr@10": 0.3508,
+  "ndcg@10": 0.3844,
+  "permission_checks": 70,
+  "permission_leaks": 0,
+  "leak_examples": [],
+  "permitted_recall@10": 0.8125,
+  "search_ms_p50": 37.7,
+  "search_ms_p95": 60.4,
+  "search_ms_max": 62.4,
+  "searches": 84
+}

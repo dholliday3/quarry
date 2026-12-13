@@ -1,0 +1,333 @@
+// Command quarry-bench measures Quarry's search in process: it loads a BEIR
+// dataset or a synthetic enterprise corpus into a fresh Quarry (Postgres or
+// Typesense search), runs every labelled query in keyword, vector and
+// hybrid modes, checks permissions, measures latency, indexing and resource
+// use, and checks the results against bench/gates.json. See bench/README.md.
+//
+//	quarry-bench run [flags]          measure (the default)
+//	quarry-bench compare a.json ...   put result files side by side
+//	quarry-bench gen [flags]          write a synthetic corpus in BEIR format
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/dholliday3/quarry/bench"
+	"github.com/dholliday3/quarry/embed"
+	"github.com/dholliday3/quarry/model"
+	"github.com/dholliday3/quarry/search"
+)
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	os.Exit(run(ctx, os.Args[1:], os.Stdout, os.Stderr))
+}
+
+// Exit codes.
+const (
+	exitOK         = 0
+	exitGateFailed = 1
+	exitError      = 2
+)
+
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	cmd := "run"
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		cmd, args = args[0], args[1:]
+	}
+	var err error
+	code := exitOK
+	switch cmd {
+	case "run":
+		code, err = runBench(ctx, args, stdout, stderr)
+	case "compare":
+		err = compare(args, stdout)
+	case "gen":
+		err = gen(args, stdout, stderr)
+	case "help", "-h", "--help":
+		fmt.Fprintln(stdout, "usage: quarry-bench [run|compare|gen] [flags]; see bench/README.md")
+		return exitOK
+	default:
+		err = fmt.Errorf("unknown command %q: expected run, compare or gen", cmd)
+	}
+	if err != nil {
+		if !errors.Is(err, flag.ErrHelp) {
+			fmt.Fprintln(stderr, "quarry-bench:", err)
+		}
+		return exitError
+	}
+	return code
+}
+
+func env(name, def string) string {
+	if v := os.Getenv(name); v != "" {
+		return v
+	}
+	return def
+}
+
+type runFlags struct {
+	dataset, name, split                   string
+	passages, seed                         string
+	queries, maxDocs                       int
+	backend, pgURL, isolate                string
+	requireBM25, keep, vacuum              bool
+	tsURL, tsKey, tsDataDir, tsHybrid      string
+	embedder                               string
+	hashDims                               int
+	embedURL, embedModel, embedKey         string
+	queryPrefix, passagePrefix             string
+	contentMode, modes                     string
+	k, concurrency, warmup, workers, batch int
+	permQueries, contentCompare            int
+	fetchDelay                             time.Duration
+	gates, out, md, label                  string
+	quiet                                  bool
+}
+
+func parseRun(args []string, stderr io.Writer) (*runFlags, *flag.FlagSet, error) {
+	f := &runFlags{}
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.StringVar(&f.dataset, "dataset", "synthetic", `"synthetic", or a BEIR dataset folder (corpus.jsonl, queries.jsonl, qrels/)`)
+	fs.StringVar(&f.name, "name", "", "dataset name for gates (default: the folder name, such as scifact)")
+	fs.StringVar(&f.split, "split", "test", "BEIR qrels split")
+	fs.StringVar(&f.passages, "passages", "10k", "synthetic: passages to generate (10k, 100k, 1m)")
+	fs.StringVar(&f.seed, "seed", "1", "synthetic: seed")
+	fs.IntVar(&f.queries, "queries", 0, "most labelled queries to run (synthetic default 300; BEIR default all)")
+	fs.IntVar(&f.maxDocs, "max-docs", 0, "BEIR: keep judged documents and fill up to this many (0: all)")
+	fs.StringVar(&f.backend, "backend", "postgres", "postgres or typesense")
+	fs.StringVar(&f.pgURL, "pg-url", env("QUARRY_BENCH_DATABASE_URL", ""), "Postgres server url (QUARRY_BENCH_DATABASE_URL)")
+	fs.StringVar(&f.isolate, "isolate", "db", "db: run in a new database; schema: a new schema; none: use the url as is")
+	fs.BoolVar(&f.requireBM25, "require-bm25", false, "fail when pg_search is not installed instead of using Postgres full-text search")
+	fs.BoolVar(&f.keep, "keep", false, "keep the database and Typesense collection afterwards")
+	fs.BoolVar(&f.vacuum, "vacuum", true, "VACUUM ANALYZE after loading (timed apart from indexing)")
+	fs.StringVar(&f.tsURL, "typesense-url", env("QUARRY_BENCH_TYPESENSE_URL", ""), "Typesense url (QUARRY_BENCH_TYPESENSE_URL)")
+	fs.StringVar(&f.tsKey, "typesense-key", env("QUARRY_BENCH_TYPESENSE_KEY", ""), "Typesense admin key (QUARRY_BENCH_TYPESENSE_KEY)")
+	fs.StringVar(&f.tsDataDir, "typesense-data-dir", "", "Typesense data folder to measure with du, when it is local")
+	fs.StringVar(&f.tsHybrid, "typesense-hybrid", "", "Typesense hybrid strategy: native (default) or fuse")
+	fs.StringVar(&f.embedder, "embedder", "hash", "hash (offline, word hashing) or openai (any OpenAI-compatible endpoint, such as Text Embeddings Inference)")
+	fs.IntVar(&f.hashDims, "hash-dims", 256, "hash embedder dimensions")
+	fs.StringVar(&f.embedURL, "embed-url", env("QUARRY_BENCH_EMBED_URL", ""), "embeddings base url; POST {url}/embeddings (QUARRY_BENCH_EMBED_URL)")
+	fs.StringVar(&f.embedModel, "embed-model", env("QUARRY_BENCH_EMBED_MODEL", ""), "embedding model name (QUARRY_BENCH_EMBED_MODEL)")
+	fs.StringVar(&f.embedKey, "embed-key", "", "embeddings API key (default QUARRY_BENCH_EMBED_KEY)")
+	fs.StringVar(&f.queryPrefix, "query-prefix", "", `prefix for queries, such as "query: " for E5 models`)
+	fs.StringVar(&f.passagePrefix, "passage-prefix", "", `prefix for passages, such as "passage: " for E5 models`)
+	fs.StringVar(&f.contentMode, "content-mode", "full", "full or index_only")
+	fs.StringVar(&f.modes, "modes", "keyword,vector,hybrid", "search modes to measure")
+	fs.IntVar(&f.k, "k", 10, "cut-off for nDCG, Recall and MRR")
+	fs.IntVar(&f.concurrency, "concurrency", 4, "concurrent searches")
+	fs.IntVar(&f.warmup, "warmup", 20, "unmeasured searches per mode before measuring")
+	fs.IntVar(&f.workers, "index-workers", 4, "concurrent indexing batches")
+	fs.IntVar(&f.batch, "index-batch", 128, "documents per indexing batch")
+	fs.IntVar(&f.permQueries, "perm-queries", 100, "synthetic: queries the permission check samples (0 skips it)")
+	fs.IntVar(&f.contentCompare, "content-compare", 500, "documents for the full vs index_only comparison (0 skips it)")
+	fs.DurationVar(&f.fetchDelay, "fetch-delay", 0, "simulated source latency for index-only live reads")
+	fs.StringVar(&f.gates, "gates", "bench/gates.json", "gates file; \"\" for none")
+	fs.StringVar(&f.out, "out", "", "results JSON file (default quarry-bench-<dataset>-<backend>.json)")
+	fs.StringVar(&f.md, "md", "", "also write the markdown report to this file")
+	fs.StringVar(&f.label, "label", "", "name for this run in reports")
+	fs.BoolVar(&f.quiet, "quiet", false, "no progress lines on stderr")
+	if err := fs.Parse(args); err != nil {
+		return nil, fs, err
+	}
+	if fs.NArg() > 0 {
+		return nil, fs, fmt.Errorf("unexpected arguments: %v", fs.Args())
+	}
+	if f.embedKey == "" {
+		f.embedKey = os.Getenv("QUARRY_BENCH_EMBED_KEY")
+	}
+	return f, fs, nil
+}
+
+// loadDataset builds the dataset a run or gen asks for.
+func loadDataset(f *runFlags) (*bench.Dataset, *bench.SynthStats, error) {
+	if f.dataset == "synthetic" {
+		n, err := bench.ParseCount(f.passages)
+		if err != nil {
+			return nil, nil, err
+		}
+		seed, err := bench.ParseCount(f.seed)
+		if err != nil {
+			return nil, nil, err
+		}
+		s := bench.Generate(bench.SynthConfig{Seed: uint64(seed), Passages: n, MaxQueries: f.queries})
+		ds, st := s.Dataset(), s.Stats()
+		if f.name != "" {
+			ds.Name = f.name
+		}
+		return ds, &st, nil
+	}
+	ds, err := bench.LoadBEIR(f.dataset, bench.BEIROptions{Split: f.split, MaxDocs: f.maxDocs, MaxQueries: f.queries})
+	if err != nil {
+		return nil, nil, err
+	}
+	if f.name != "" {
+		ds.Name = f.name
+	}
+	return ds, nil, nil
+}
+
+func (f *runFlags) embedderOf() (embed.Embedder, string, error) {
+	switch f.embedder {
+	case "hash":
+		if f.hashDims <= 0 {
+			return nil, "", errors.New("-hash-dims must be positive")
+		}
+		return embed.Hash{Dims: f.hashDims}, "hash", nil
+	case "openai":
+		if f.embedURL == "" || f.embedModel == "" {
+			return nil, "", errors.New("-embedder openai needs -embed-url and -embed-model")
+		}
+		return &embed.OpenAI{BaseURL: f.embedURL, Name: f.embedModel, APIKey: f.embedKey,
+			QueryPrefix: f.queryPrefix, PassagePrefix: f.passagePrefix}, "model", nil
+	}
+	return nil, "", fmt.Errorf("-embedder must be hash or openai, not %q", f.embedder)
+}
+
+func parseModes(s string) ([]search.Mode, error) {
+	var out []search.Mode
+	for _, m := range strings.Split(s, ",") {
+		switch mode := search.Mode(strings.TrimSpace(m)); mode {
+		case search.Keyword, search.Vector, search.Hybrid:
+			out = append(out, mode)
+		case "":
+		default:
+			return nil, fmt.Errorf("unknown mode %q: expected keyword, vector or hybrid", m)
+		}
+	}
+	if len(out) == 0 {
+		return nil, errors.New("no search modes")
+	}
+	return out, nil
+}
+
+func runBench(ctx context.Context, args []string, stdout, stderr io.Writer) (int, error) {
+	f, fs, err := parseRun(args, stderr)
+	if err != nil {
+		return exitError, err
+	}
+	gatesSet := false
+	fs.Visit(func(fl *flag.Flag) { gatesSet = gatesSet || fl.Name == "gates" })
+	var gates []bench.Gate
+	if f.gates != "" {
+		if _, err := os.Stat(f.gates); err == nil || gatesSet {
+			if gates, err = bench.LoadGates(f.gates); err != nil {
+				return exitError, err
+			}
+		} else {
+			fmt.Fprintf(stderr, "quarry-bench: no %s here; running without gates\n", f.gates)
+		}
+	}
+	emb, kind, err := f.embedderOf()
+	if err != nil {
+		return exitError, err
+	}
+	modes, err := parseModes(f.modes)
+	if err != nil {
+		return exitError, err
+	}
+	cm := model.ContentMode(f.contentMode)
+	if cm != model.Full && cm != model.IndexOnly {
+		return exitError, fmt.Errorf("-content-mode must be full or index_only")
+	}
+	if f.pgURL == "" {
+		return exitError, errors.New("set -pg-url or QUARRY_BENCH_DATABASE_URL")
+	}
+	ds, synth, err := loadDataset(f)
+	if err != nil {
+		return exitError, err
+	}
+	cfg := bench.Config{
+		Label: f.label, Dataset: ds, Synth: synth,
+		Backend: f.backend, PGURL: f.pgURL, Isolate: f.isolate, RequireBM25: f.requireBM25, Keep: f.keep,
+		TypesenseURL: f.tsURL, TypesenseKey: f.tsKey, TypesenseDataDir: f.tsDataDir, TypesenseHybrid: f.tsHybrid,
+		Embedder: emb, EmbedderKind: kind, ContentMode: cm, Modes: modes, K: f.k,
+		Concurrency: f.concurrency, Warmup: f.warmup, IndexWorkers: f.workers, IndexBatch: f.batch, Vacuum: f.vacuum,
+		PermQueries: f.permQueries, ContentCompare: f.contentCompare, FetchDelay: f.fetchDelay, Gates: gates,
+		Log: slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelWarn})),
+	}
+	if !f.quiet {
+		cfg.Progress = stderr
+	}
+	res, err := bench.Run(ctx, cfg)
+	if err != nil {
+		return exitError, err
+	}
+	md := res.Markdown()
+	fmt.Fprint(stdout, md)
+	out := f.out
+	if out == "" {
+		out = fmt.Sprintf("quarry-bench-%s-%s.json", ds.Name, f.backend)
+	}
+	if err := res.WriteJSON(out); err != nil {
+		return exitError, err
+	}
+	fmt.Fprintf(stderr, "quarry-bench: results in %s\n", out)
+	if f.md != "" {
+		if err := os.WriteFile(f.md, []byte(md), 0o644); err != nil {
+			return exitError, err
+		}
+	}
+	if n := bench.Failed(res.Gates); n > 0 {
+		fmt.Fprintf(stderr, "quarry-bench: %d gate(s) failed\n", n)
+		return exitGateFailed, nil
+	}
+	return exitOK, nil
+}
+
+func compare(files []string, stdout io.Writer) error {
+	if len(files) == 0 {
+		return errors.New("compare needs result files")
+	}
+	var runs []*bench.Results
+	for _, file := range files {
+		r, err := bench.ReadResults(file)
+		if err != nil {
+			return err
+		}
+		if r.Label == "" {
+			r.Label = strings.TrimSuffix(filepath.Base(file), ".json")
+		}
+		runs = append(runs, r)
+	}
+	fmt.Fprint(stdout, bench.CompareMarkdown(runs))
+	return nil
+}
+
+func gen(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("gen", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	f := &runFlags{dataset: "synthetic"}
+	fs.StringVar(&f.passages, "passages", "10k", "passages to generate (10k, 100k, 1m)")
+	fs.StringVar(&f.seed, "seed", "1", "seed")
+	fs.IntVar(&f.queries, "queries", 0, "most labelled queries (default 300)")
+	out := fs.String("out", "", "folder to write (required)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *out == "" {
+		return errors.New("gen needs -out")
+	}
+	ds, st, err := loadDataset(f)
+	if err != nil {
+		return err
+	}
+	if err := bench.WriteBEIR(ds, *out); err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "wrote %s: %d documents (%d passages), %d queries, %d people, %d groups\n",
+		*out, st.Docs, st.Passages, st.Queries, st.People, st.Groups)
+	return nil
+}

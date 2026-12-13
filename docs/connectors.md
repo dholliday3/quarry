@@ -1,0 +1,180 @@
+# Connectors
+
+A connector brings one source system's documents, and who may read them, into
+Quarry. Quarry's core knows nothing about Slack or Drive: it only applies the
+**events** below. A connector can be built in (Go, in `connectors/`) or
+run anywhere and send the same events over HTTP to a `push` source.
+
+Every built-in connector passes the same conformance suite
+(`connector/conformance`). Passing it is what "plugs into the core" means.
+
+## The model
+
+**A document** is one searchable thing in the source: a file, a thread, a page.
+
+| Field | Meaning |
+| --- | --- |
+| `external_id` | The source's own id. Stable for the document's life, unique within the source. |
+| `title` | Shown in results, and searched as the start of the text. |
+| `text` | Plain text. Or send `file` (`name`, `content_base64`) and Quarry extracts the text from PDF, Word, PowerPoint, Excel, HTML, Markdown or plain text. |
+| `url`, `author`, `updated_at` | Optional. `updated_at` is Unix seconds. |
+| `acl` | Who may read it: the full list of tokens, replacing the previous list. |
+
+**ACL tokens.** A person may read a document when they hold at least one of its tokens.
+
+| Token | Held by |
+| --- | --- |
+| `public` | Everyone in the tenant. |
+| `user:<email>` | That person. |
+| `domain:<example.com>` | Everyone whose email is at that domain. |
+| `group:<namespace>:<id>` | The members the source reports for that group. |
+
+A source may only report members of groups in namespaces it owns: built-in
+kinds own theirs (`slack`, `google`), every source owns the namespace named
+like the source, and an admin can grant more in the source's config
+(`"group_namespaces": ["files"]`). Otherwise one push source could add
+anyone to a private Slack channel's group. A connector token is stricter
+still: it may only report groups named after its own source. Documents may
+carry any group token.
+
+A connector maps the source's own permissions to these tokens, from the
+source's authoritative data, and never widens them. When it cannot read a
+document's permissions, the document is visible only to the people it knows
+can open it, never to everyone.
+
+## Events
+
+A connector returns **batches**. Each batch holds events, a cursor, and
+whether another batch follows in this run.
+
+| Event | Effect |
+| --- | --- |
+| `Upsert(document)` | Add or replace the document. Unchanged text and ACL is a no-op; a changed ACL alone is applied without re-embedding. |
+| `Delete(external_id)` | Remove one document. Unknown ids are ignored. |
+| `Retain(ids)` | These are all the documents the source has now; remove the rest of this source. |
+| `RetainRange { from, to, keep }` | These are all the documents with `from <= external_id < to`; remove the others in that range. For a connector that reads one slice at a time, such as one channel's last week. |
+| `Group { group, members }` | The full membership of a group token, as emails. Replaces what this source said before about that group. |
+| `Person { email, name }` | A display name. |
+
+How a batch is applied:
+
+1. Events are applied in the order the connector sent them.
+2. The cursor is saved only after the whole batch is applied. If a batch
+   fails, the run stops with the error recorded on the source, and the next
+   run starts from the last saved cursor.
+3. A batch may be applied more than once (a crash between applying and
+   saving). Events must be safe to repeat, which they are when each carries
+   full state: the whole ACL, the whole membership.
+
+A connector must report deletions in one of three ways: `Delete` when the
+source reports them (a changes feed), `Retain` after a full listing, or
+`RetainRange` after a full listing of a slice. It must only send `Retain` or
+`RetainRange` after reading the whole set or slice; on any error, return the
+error instead.
+
+## Writing a built-in connector
+
+1. Implement `connector.Connector` (`connector/connector.go`): one method,
+   `NextBatch(ctx, cursor)`, that returns a `Batch`. Keep what you need
+   between batches in the cursor (a JSON string is fine): a page token, a
+   changes token, a timestamp. A cursor you cannot parse is an error, not a
+   silent restart.
+2. Read secrets from the source config with `secret:NAME` (stored encrypted)
+   or `env:QUARRY_SOURCE_NAME` references; the sync runner resolves them
+   before your factory runs. Point API base urls through `Env.Endpoint`, so a
+   config can only aim elsewhere when the server allows custom endpoints.
+3. Optionally implement `connector.Fetcher` (`Fetch(ctx, externalID)`), which
+   reads one item live with its current permissions. Sources of a kind that
+   can fetch may run in `index_only` content mode, keeping passages but no
+   full text in Quarry.
+4. Register the kind in `connectors/all`.
+5. Run `conformance.Run` from your package's tests (below).
+
+## Content modes
+
+Each source has a `content_mode`:
+
+- `full` (default): Quarry keeps each document's full text; `GET
+  /v1/documents/{id}` and the MCP `fetch` tool return it from Postgres.
+- `index_only`: Quarry keeps the passages search needs, their embeddings,
+  ACLs and metadata, but not the whole document. Fetching reads the item
+  live from the source through `Fetch`, checks the source's current
+  permissions as well as the stored ones, and reuses the result for a minute.
+  Search behaves the same in both modes.
+
+## Writing a connector in another language: the push API
+
+Create a source of kind `push`, mint a connector token for it (`POST
+/v1/tokens` with `{"kind": "connector", "source_id": ...}`; it can push to
+that source and do nothing else), then send events in order:
+
+```
+POST /v1/sources/{source_id}/documents
+Authorization: Bearer <connector token>
+Content-Type: application/json
+
+{"events": [
+  {"type": "person", "email": "ana@acme.com", "name": "Ana Ruiz"},
+  {"type": "group", "group": "group:wiki:eng", "members": ["ana@acme.com"]},
+  {"type": "upsert", "document": {"external_id": "42", "title": "Roadmap", "text": "...",
+     "url": "https://wiki.example/42", "updated_at": 1765000000, "acl": ["group:wiki:eng"]}},
+  {"type": "delete", "external_id": "17"},
+  {"type": "retain_range", "from": "2026/", "to": "2027/", "keep": ["2026/a", "2026/b"]},
+  {"type": "retain", "keep": ["42", "43"]}
+]}
+```
+
+A keyed shorthand (`people`, `groups`, `upsert`, `delete`, `retain_range`,
+`retain`, applied in that order) is also accepted; send one form or the other.
+The whole request is validated before anything is applied, and the push holds
+the source's sync lease while it applies, so two pushes never interleave. The
+response counts what happened: `{"upserted", "unchanged", "deleted",
+"groups", "people"}`.
+
+Two ways to run a push connector:
+
+- **Full state** (simplest, for sources up to tens of thousands of
+  documents): on each run, send the groups, every document in pages, then
+  `retain` with every id. Quarry skips unchanged documents, so a run with no
+  changes costs one comparison per document.
+  `examples/push-connector/push_connector.py` does this with only
+  Python's standard library.
+- **Incremental**: keep your own cursor, send only changed documents and
+  `delete` for removed ones. Send a full-state run now and then to catch
+  anything missed.
+
+## The conformance suite
+
+`conformance.Run(t, conformance.Case{...})` (in `connector/conformance`)
+runs one scenario against a connector talking to a fake of its own system
+(a fake Slack Web API, a fake Google Drive and Directory API, a folder on
+disk), applying events in memory exactly as the engine does:
+
+1. A full sync of four documents: one for everyone, one for one person, one
+   for a team, one for two people.
+2. A sync with nothing changed changes nothing.
+3. An edit and a new document.
+4. A document is shared with someone else instead.
+5. The team's membership changes.
+6. A document is deleted.
+
+After each step it checks that the people who can see each document are
+exactly the people the source system lets open it. It also checks that every
+event is well formed and every ACL token normalized, that replaying a batch
+from the previous cursor (as after a crash) changes nothing, that a fresh full
+run ends in the same state as the incremental runs, and that `Fetch`, when
+implemented, matches what sync indexed and reports deletions as `ErrGone`.
+
+`Case.Start` serves the shared `Model` in your system's own terms and returns
+your connectors; the fake is a precise statement of how your connector maps
+that system's permissions.
+
+## Connectors today
+
+| Kind | Source | Permissions from | Deletions by | Near-instant |
+| --- | --- | --- | --- | --- |
+| `files` | A folder under `QUARRY_FILES_ROOT` | `.quarry-acl` files; group members from another source | `Retain` | No; scheduled |
+| `slack` | Slack public and private channels | Channel membership; guests excluded from public channels; a channel whose privacy changes is re-read | `RetainRange` per channel window; whole channels when left | Events API webhook |
+| `google_drive` | Google Drive, My Drive and shared drives | File permissions, read as the owner when needed | Changes feed | No; scheduled |
+| `google_groups` | Google Workspace groups | Directory membership, nested groups flattened | Full membership each run | No; scheduled |
+| `push` | Anything | Whatever the sender maps | Any | Whenever the sender sends |

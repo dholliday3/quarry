@@ -1,0 +1,261 @@
+// Package postgres searches the passages table in place: BM25 keyword
+// search through ParadeDB's pg_search extension when it is installed
+// (Postgres full-text ranking otherwise) and vector search through
+// pgvector's HNSW index, fused by reciprocal rank fusion.
+package postgres
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/pgvector/pgvector-go"
+
+	"github.com/dholliday3/quarry/search"
+)
+
+const setupLock = 0x5175617272790002
+
+type Index struct {
+	pool *pgxpool.Pool
+	// BM25 is true when pg_search is installed and used.
+	BM25 bool
+	// iterative is true when pgvector can keep scanning past filtered rows.
+	iterative bool
+	// halfvec is true when pgvector (0.7+) can index long embeddings at
+	// half precision; without it they are searched exactly.
+	halfvec bool
+	// EfSearch is pgvector's HNSW candidate list size.
+	EfSearch int
+
+	mu   sync.Mutex
+	dims map[int]bool
+}
+
+// Open prepares the indexes. With requireBM25, a server without pg_search
+// is an error rather than a fallback.
+func Open(ctx context.Context, pool *pgxpool.Pool, requireBM25 bool) (*Index, error) {
+	ix := &Index{pool: pool, EfSearch: 200, dims: map[int]bool{}}
+	err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, setupLock); err != nil {
+			return err
+		}
+		var available bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'pg_search')`).Scan(&available); err != nil {
+			return err
+		}
+		if available {
+			if _, err := tx.Exec(ctx, `CREATE EXTENSION IF NOT EXISTS pg_search`); err != nil {
+				return fmt.Errorf("pg_search: %w", err)
+			}
+			if _, err := tx.Exec(ctx, `CREATE INDEX IF NOT EXISTS passages_bm25 ON passages USING bm25 (
+				id,
+				(text::pdb.simple('stemmer=english')),
+				(tenant_id::pdb.literal),
+				(source_id::pdb.literal),
+				(acl::pdb.literal))`); err != nil {
+				return fmt.Errorf("bm25 index: %w", err)
+			}
+			ix.BM25 = true
+		} else if requireBM25 {
+			return fmt.Errorf("pg_search is not installed on this Postgres; use the paradedb/paradedb image or set QUARRY_SEARCH_REQUIRE_BM25=false")
+		} else if _, err := tx.Exec(ctx, `CREATE INDEX IF NOT EXISTS passages_fts ON passages
+				USING gin (to_tsvector('english', title || ' ' || text))`); err != nil {
+			return err
+		}
+		// Lets the planner see how few passages a narrow permission set
+		// covers and search those exactly: a filtered HNSW walk loses
+		// results when few passages pass the filter.
+		if _, err := tx.Exec(ctx, `CREATE INDEX IF NOT EXISTS passages_acl ON passages USING gin (acl)`); err != nil {
+			return err
+		}
+		var version string
+		if err := tx.QueryRow(ctx, `SELECT extversion FROM pg_extension WHERE extname = 'vector'`).Scan(&version); err != nil {
+			return err
+		}
+		ix.iterative = versionAtLeast(version, 0, 8)
+		ix.halfvec = versionAtLeast(version, 0, 7)
+		rows, err := tx.Query(ctx, `SELECT DISTINCT dims FROM passages WHERE dims > 0`)
+		if err != nil {
+			return err
+		}
+		dims, err := pgx.CollectRows(rows, pgx.RowTo[int])
+		if err != nil {
+			return err
+		}
+		for _, d := range dims {
+			if err := createVectorIndex(ctx, tx, d, ix.halfvec); err != nil {
+				return err
+			}
+			ix.dims[d] = true
+		}
+		return nil
+	})
+	return ix, err
+}
+
+func versionAtLeast(v string, major, minor int) bool {
+	var a, b int
+	fmt.Sscanf(v, "%d.%d", &a, &b)
+	return a > major || (a == major && b >= minor)
+}
+
+// pgvector's limits on what an HNSW index holds and how wide it searches.
+const (
+	maxVectorDims  = 2000
+	maxHalfvecDims = 4000
+	maxEfSearch    = 1000
+)
+
+// vectorType is the type embeddings of this size are indexed and compared
+// as: halfvec when they are too long for a vector index. It must be the same
+// in the index and the query, or Postgres will not use the index.
+func vectorType(dims int, halfvec bool) string {
+	if halfvec && dims > maxVectorDims && dims <= maxHalfvecDims {
+		return "halfvec"
+	}
+	return "vector"
+}
+
+func createVectorIndex(ctx context.Context, tx pgx.Tx, dims int, halfvec bool) error {
+	if dims > maxHalfvecDims || (dims > maxVectorDims && !halfvec) {
+		return nil // searched exactly
+	}
+	_, err := tx.Exec(ctx, fmt.Sprintf(`CREATE INDEX IF NOT EXISTS passages_hnsw_%[1]d ON passages
+		USING hnsw ((embedding::%[2]s(%[1]d)) %[2]s_cosine_ops) WHERE dims = %[1]d`, dims, vectorType(dims, halfvec)))
+	return err
+}
+
+// EnsureDims creates the vector index for a new embedding size.
+func (ix *Index) EnsureDims(ctx context.Context, dims int) error {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	if ix.dims[dims] || dims == 0 {
+		return nil
+	}
+	err := pgx.BeginFunc(ctx, ix.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, setupLock); err != nil {
+			return err
+		}
+		return createVectorIndex(ctx, tx, dims, ix.halfvec)
+	})
+	if err == nil {
+		ix.dims[dims] = true
+	}
+	return err
+}
+
+func (ix *Index) Name() string {
+	if ix.BM25 {
+		return "postgres (pg_search bm25 + pgvector)"
+	}
+	return "postgres (full-text + pgvector)"
+}
+
+func (ix *Index) Search(ctx context.Context, q search.Query) ([]search.Hit, error) {
+	if len(q.Tokens) == 0 || q.Limit <= 0 {
+		return nil, nil
+	}
+	n := search.Candidates(q.Limit)
+	var kw, vec []search.Hit
+	var err error
+	if q.Mode != search.Vector && strings.TrimSpace(q.Text) != "" {
+		if kw, err = ix.keyword(ctx, q, n); err != nil {
+			return nil, fmt.Errorf("keyword search: %w", err)
+		}
+	}
+	if q.Mode != search.Keyword && len(q.Vector) > 0 {
+		if vec, err = ix.vector(ctx, q, n); err != nil {
+			return nil, fmt.Errorf("vector search: %w", err)
+		}
+	}
+	var out []search.Hit
+	switch {
+	case q.Mode == search.Keyword:
+		out = kw
+	case q.Mode == search.Vector:
+		out = vec
+	default:
+		out = search.Fuse(kw, vec)
+	}
+	if len(out) > q.Limit {
+		out = out[:q.Limit]
+	}
+	return out, nil
+}
+
+func sources(q search.Query) []string {
+	if len(q.SourceIDs) == 0 {
+		return nil
+	}
+	return q.SourceIDs
+}
+
+func (ix *Index) keyword(ctx context.Context, q search.Query, n int) ([]search.Hit, error) {
+	args := []any{q.Text, q.TenantID, q.Tokens, n}
+	var sql string
+	if ix.BM25 {
+		filter := ""
+		if src := sources(q); src != nil {
+			args = append(args, src)
+			filter = "AND source_id === $5::text[]"
+		}
+		// A document's first passage starts with its title, so text alone
+		// finds titles; searching the title column too would count them twice.
+		sql = `SELECT id, document_id, pdb.score(id) FROM passages
+			WHERE text ||| $1::text AND tenant_id === $2::text AND acl === $3::text[] ` + filter + `
+			ORDER BY pdb.score(id) DESC LIMIT $4`
+	} else {
+		args = append(args, sources(q))
+		sql = `WITH q AS (SELECT replace(plainto_tsquery('english', $1)::text, '&', '|')::tsquery AS q)
+			SELECT id, document_id, ts_rank_cd(to_tsvector('english', title || ' ' || text), q.q)
+			FROM passages, q
+			WHERE to_tsvector('english', title || ' ' || text) @@ q.q
+			  AND tenant_id = $2 AND acl && $3
+			  AND ($5::text[] IS NULL OR source_id = ANY($5))
+			ORDER BY 3 DESC, id LIMIT $4`
+	}
+	return collect(ix.pool.Query(ctx, sql, args...))
+}
+
+func (ix *Index) vector(ctx context.Context, q search.Query, n int) ([]search.Hit, error) {
+	dims := len(q.Vector)
+	var hits []search.Hit
+	err := pgx.BeginFunc(ctx, ix.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, fmt.Sprintf(`SET LOCAL hnsw.ef_search = %d`, min(max(ix.EfSearch, n), maxEfSearch))); err != nil {
+			return err
+		}
+		if ix.iterative {
+			if _, err := tx.Exec(ctx, `SET LOCAL hnsw.iterative_scan = relaxed_order`); err != nil {
+				return err
+			}
+		}
+		sql := fmt.Sprintf(`SELECT id, document_id, 1 - distance FROM (
+				SELECT id, document_id, embedding::%[2]s(%[1]d) <=> $1::vector::%[2]s(%[1]d) AS distance
+				FROM passages
+				WHERE dims = %[1]d AND model = $2 AND tenant_id = $3 AND acl && $4
+				  AND ($5::text[] IS NULL OR source_id = ANY($5))
+				ORDER BY embedding::%[2]s(%[1]d) <=> $1::vector::%[2]s(%[1]d) LIMIT $6
+			) t WHERE 1 - distance >= $7 ORDER BY distance`, dims, vectorType(dims, ix.halfvec))
+		var err error
+		hits, err = collect(tx.Query(ctx, sql, pgvector.NewVector(q.Vector), q.Model, q.TenantID, q.Tokens, sources(q), n, q.MinSimilarity))
+		return err
+	})
+	return hits, err
+}
+
+func collect(rows pgx.Rows, err error) ([]search.Hit, error) {
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (search.Hit, error) {
+		var h search.Hit
+		var score float64
+		err := r.Scan(&h.PassageID, &h.DocumentID, &score)
+		h.Score = score
+		return h, err
+	})
+}

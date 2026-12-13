@@ -1,0 +1,230 @@
+// Package embed turns text into vectors. Quarry talks to any
+// OpenAI-compatible embeddings endpoint (OpenAI, Text Embeddings Inference,
+// Ollama, vLLM...); a hashing embedder needs no model and is for tests.
+package embed
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+)
+
+// Batch is how many texts go in one request.
+const Batch = 64
+
+// maxBatchBytes keeps a request under OpenAI's 300,000 tokens: a token is at
+// least one byte.
+const maxBatchBytes = 300_000
+
+// batchEnd is where the request that starts at start ends.
+func batchEnd(texts []string, start int) int {
+	size := 0
+	for i := start; i < len(texts); i++ {
+		size += len(texts[i])
+		if i > start && (i-start == Batch || size > maxBatchBytes) {
+			return i
+		}
+	}
+	return len(texts)
+}
+
+type Embedder interface {
+	// Model names the model; vectors from different models never mix.
+	Model() string
+	// EmbedPassages embeds document text.
+	EmbedPassages(ctx context.Context, texts []string) ([][]float32, error)
+	// EmbedQuery embeds a search query.
+	EmbedQuery(ctx context.Context, text string) ([]float32, error)
+}
+
+// MinSimilarity is implemented by embedders that know how similar a real
+// match is; vector results below it are dropped.
+type MinSimilarity interface {
+	MinSimilarity() float64
+}
+
+// Normalize scales v to unit length in place.
+func Normalize(v []float32) {
+	var sum float64
+	for _, x := range v {
+		sum += float64(x) * float64(x)
+	}
+	if sum == 0 {
+		return
+	}
+	n := float32(math.Sqrt(sum))
+	for i := range v {
+		v[i] /= n
+	}
+}
+
+// Hash is a model-free embedder: feature hashing of words and word pairs.
+// It finds shared words, not meaning; use it for tests and demos.
+type Hash struct {
+	Dims   int
+	MinSim float64
+}
+
+// MinSimilarity drops weak matches when MinSim is set; about 0.15 suits
+// hash vectors, whose unrelated texts still overlap a little.
+func (h Hash) MinSimilarity() float64 { return h.MinSim }
+
+func (h Hash) Model() string { return "quarry-hash-v1:" + strconv.Itoa(h.Dims) }
+
+func (h Hash) EmbedPassages(_ context.Context, texts []string) ([][]float32, error) {
+	out := make([][]float32, len(texts))
+	for i, t := range texts {
+		out[i] = h.One(t)
+	}
+	return out, nil
+}
+
+func (h Hash) EmbedQuery(_ context.Context, text string) ([]float32, error) { return h.One(text), nil }
+
+func fnv1a(s string) uint64 {
+	var x uint64 = 0xcbf29ce484222325
+	for i := 0; i < len(s); i++ {
+		x ^= uint64(s[i])
+		x *= 0x100000001b3
+	}
+	return x
+}
+
+func (h Hash) One(text string) []float32 {
+	words := strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	v := make([]float32, h.Dims)
+	add := func(f string, w float32) {
+		x := fnv1a(f)
+		sign := float32(1)
+		if x>>63 != 0 {
+			sign = -1
+		}
+		v[x%uint64(h.Dims)] += sign * w
+	}
+	for i, w := range words {
+		add(w, 1)
+		if i > 0 {
+			add(words[i-1]+" "+w, 0.5)
+		}
+	}
+	Normalize(v)
+	return v
+}
+
+// OpenAI calls POST {BaseURL}/embeddings.
+type OpenAI struct {
+	BaseURL string
+	Name    string
+	APIKey  string
+	// QueryPrefix and PassagePrefix are prepended for models that expect
+	// them, such as "query: " and "passage: " for E5.
+	QueryPrefix   string
+	PassagePrefix string
+	// MinSim drops vector matches below this cosine similarity; zero keeps
+	// all. Good values depend on the model.
+	MinSim float64
+	HTTP   *http.Client
+}
+
+func (o *OpenAI) Model() string { return o.Name }
+
+func (o *OpenAI) MinSimilarity() float64 { return o.MinSim }
+
+func (o *OpenAI) EmbedQuery(ctx context.Context, text string) ([]float32, error) {
+	// Someone is waiting: no retries, so the search can fall back to keywords.
+	v, err := o.embed(ctx, []string{o.QueryPrefix + text}, 0)
+	if err != nil {
+		return nil, err
+	}
+	return v[0], nil
+}
+
+func (o *OpenAI) EmbedPassages(ctx context.Context, texts []string) ([][]float32, error) {
+	out := make([][]float32, 0, len(texts))
+	for start, end := 0, 0; start < len(texts); start = end {
+		end = batchEnd(texts, start)
+		batch := texts[start:end]
+		if o.PassagePrefix != "" {
+			p := make([]string, len(batch))
+			for i, t := range batch {
+				p[i] = o.PassagePrefix + t
+			}
+			batch = p
+		}
+		v, err := o.embed(ctx, batch, 3)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, v...)
+	}
+	return out, nil
+}
+
+func (o *OpenAI) embed(ctx context.Context, texts []string, retries int) ([][]float32, error) {
+	client := o.HTTP
+	if client == nil {
+		client = &http.Client{Timeout: 60 * time.Second}
+	}
+	body, _ := json.Marshal(map[string]any{"model": o.Name, "input": texts})
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(o.BaseURL, "/")+"/embeddings", bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if o.APIKey != "" {
+			req.Header.Set("Authorization", "Bearer "+o.APIKey)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("embeddings request: %w", err)
+		}
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+		resp.Body.Close()
+		if (resp.StatusCode == 429 || resp.StatusCode >= 500) && attempt < retries {
+			wait := time.Duration(1<<(attempt+1)) * time.Second
+			if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil {
+				wait = time.Duration(min(s, 30)) * time.Second
+			}
+			select {
+			case <-time.After(wait):
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("embeddings endpoint returned %d: %.300s", resp.StatusCode, data)
+		}
+		var parsed struct {
+			Data []struct {
+				Index     int       `json:"index"`
+				Embedding []float32 `json:"embedding"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(data, &parsed); err != nil {
+			return nil, fmt.Errorf("embeddings response: %w", err)
+		}
+		if len(parsed.Data) != len(texts) {
+			return nil, fmt.Errorf("embeddings endpoint returned %d vectors for %d inputs", len(parsed.Data), len(texts))
+		}
+		sort.Slice(parsed.Data, func(i, j int) bool { return parsed.Data[i].Index < parsed.Data[j].Index })
+		out := make([][]float32, len(texts))
+		for i, d := range parsed.Data {
+			Normalize(d.Embedding)
+			out[i] = d.Embedding
+		}
+		return out, nil
+	}
+}

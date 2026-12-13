@@ -1,0 +1,79 @@
+package store
+
+import (
+	"context"
+	"time"
+
+	"github.com/dholliday3/quarry/model"
+)
+
+// Backend is every record operation the engine and API use. *Store
+// (Postgres) implements it, and so can other storage, such as the SQLite
+// tier. Errors use this package's sentinels: ErrNotFound, ErrFenced,
+// ErrConflict.
+type Backend interface {
+	// Documents and passages.
+	DocStates(ctx context.Context, ids []string) (map[string]DocState, error)
+	PutDocument(ctx context.Context, f Fence, d model.Document, passages []model.Passage, embedModel string) error
+	SetACL(ctx context.Context, f Fence, tenantID, docID string, acl []string) error
+	DeleteDocuments(ctx context.Context, f Fence, tenantID, sourceID string, externalIDs []string) (int64, error)
+	Retain(ctx context.Context, f Fence, tenantID, sourceID string, keep []string, from, to string) (int64, error)
+	Documents(ctx context.Context, tenantID string, ids []string, withBody bool) (map[string]model.Document, error)
+	PassageTexts(ctx context.Context, ids []int64) (map[int64]model.Passage, error)
+	PassagesOf(ctx context.Context, docIDs []string) ([]IndexPassage, error)
+	ExternalIDs(ctx context.Context, sourceID string) ([]string, error)
+
+	// Groups, people, partitions, secrets.
+	SetGroup(ctx context.Context, f Fence, tenantID, sourceID, group string, emails []string) error
+	GroupsOf(ctx context.Context, tenantID, email string) ([]string, error)
+	SetPerson(ctx context.Context, tenantID, email, name string) error
+	SetPartition(ctx context.Context, tenantID, partition, email string) error
+	PartitionEmail(ctx context.Context, tenantID, partition string) (string, error)
+	PutSecret(ctx context.Context, tenantID, name string, nonce, ciphertext []byte) error
+	GetSecret(ctx context.Context, tenantID, name string) (nonce, ciphertext []byte, err error)
+	DeleteSecret(ctx context.Context, tenantID, name string) error
+	SecretNames(ctx context.Context, tenantID string) ([]string, error)
+
+	// Tenants and tokens.
+	EnsureTenant(ctx context.Context, id, name string) error
+	CreateToken(ctx context.Context, t model.Token) (model.Token, string, error)
+	ImportToken(ctx context.Context, t model.Token, secret string) (model.Token, error)
+	LookupToken(ctx context.Context, secret string) (model.Token, error)
+	ListTokens(ctx context.Context, tenantID string) ([]model.Token, error)
+	RevokeToken(ctx context.Context, tenantID, id string) error
+
+	// Sources and sync leases.
+	CreateSource(ctx context.Context, src model.Source) (model.Source, error)
+	GetSource(ctx context.Context, tenantID, id string) (model.Source, error)
+	ListSources(ctx context.Context, tenantID string) ([]model.Source, error)
+	DeleteSource(ctx context.Context, tenantID, id string) error
+	DocumentCounts(ctx context.Context, tenantID string) (map[string]int64, error)
+	RequestSync(ctx context.Context, tenantID, id string) error
+	DueSources(ctx context.Context, interval time.Duration) ([]model.Source, error)
+	BeginSync(ctx context.Context, sourceID, holder string, ttl time.Duration) (Fence, string, error)
+	RenewSync(ctx context.Context, f Fence, ttl time.Duration) error
+	SaveCursor(ctx context.Context, f Fence, cursor string) error
+	EndSync(ctx context.Context, f Fence, runErr error) error
+	RecordPush(ctx context.Context, sourceID string) error
+}
+
+// Outbox is implemented by backends that can feed a search index kept
+// outside them (Typesense). Postgres does; the SQLite tier searches in
+// place and need not.
+type Outbox interface {
+	DrainOutbox(ctx context.Context, limit int, apply func(ctx context.Context, docIDs []string) error) (int, error)
+	OutboxLen(ctx context.Context) (int64, error)
+	EnqueueAll(ctx context.Context) error
+}
+
+// BatchWriter is implemented by backends that write several documents in
+// one transaction; the engine uses it when present.
+type BatchWriter interface {
+	PutDocuments(ctx context.Context, f Fence, docs []DocumentWrite, embedModel string) error
+}
+
+var (
+	_ Backend     = (*Store)(nil)
+	_ BatchWriter = (*Store)(nil)
+	_ Outbox      = (*Store)(nil)
+)

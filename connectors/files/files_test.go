@@ -1,0 +1,341 @@
+package files
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/dholliday3/quarry/acl"
+	"github.com/dholliday3/quarry/connector"
+	"github.com/dholliday3/quarry/connector/conformance"
+	"github.com/dholliday3/quarry/parse"
+)
+
+func write(t *testing.T, root, rel, text string, age time.Duration) {
+	t.Helper()
+	p := filepath.Join(root, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	when := time.Now().Add(-age)
+	if err := os.Chtimes(p, when, when); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func build(t *testing.T, root string, config map[string]any) *Connector {
+	t.Helper()
+	raw, _ := json.Marshal(config)
+	c, err := New(raw, connector.Env{FilesRoot: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c.(*Connector)
+}
+
+// visible lists the titles of documents holding word that email may read.
+func visible(s *conformance.Sink, email, word string) []string {
+	p := acl.Anonymous()
+	if email != "" {
+		p = s.Principal(email)
+	}
+	var out []string
+	for _, d := range s.Docs["files"] {
+		if strings.Contains(strings.ToLower(d.Text), word) && p.CanSee(d.ACL) {
+			out = append(out, d.Title)
+		}
+	}
+	return out
+}
+
+func TestSyncPermissionsAndChanges(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, "handbook/refunds.md", "# Refund policy\n\nAnnual plans can be refunded within 30 days of purchase.", time.Hour)
+	write(t, root, "handbook/wifi.txt", "Office wifi: ask the front desk for the guest network.", time.Hour)
+	write(t, root, "leadership/.quarry-acl", "# leaders only\nuser:CEO@acme.com\ngroup:files:leaders\n", time.Hour)
+	write(t, root, "leadership/comp.md", "# Compensation bands 2027\n\nRefund of relocation costs is capped for senior bands.", time.Hour)
+	write(t, root, "notes.bin", "binary-ish", time.Hour)
+	write(t, root, ".git/config.txt", "hidden refund", time.Hour)
+	write(t, root, "drafts/.secret.md", "# Hidden refund", time.Hour)
+
+	c := build(t, root, map[string]any{"path": ".", "url_prefix": "https://git.example/docs/"})
+	s := conformance.NewSink()
+	st, cur, _ := s.Run(t, c, "files", "")
+	if st.Upserted != 3 || s.Count() != 3 {
+		t.Fatalf("first sync: %+v, %d documents", st, s.Count())
+	}
+	if got := visible(s, "", "refund"); len(got) != 1 || got[0] != "Refund policy" {
+		t.Errorf("anyone finds %v", got)
+	}
+	if d := s.Doc("files", "handbook/refunds.md"); d.URL != "https://git.example/docs/handbook/refunds.md" || d.UpdatedAt == 0 {
+		t.Errorf("refunds: %+v", d)
+	}
+	if d := s.Doc("files", "handbook/wifi.txt"); d.Title != "wifi.txt" {
+		t.Errorf("a text file is titled by its name: %q", d.Title)
+	}
+	if got := s.Doc("files", "leadership/comp.md").ACL; strings.Join(got, ",") != "group:files:leaders,user:ceo@acme.com" {
+		t.Errorf("leadership ACL %v", got)
+	}
+	if got := visible(s, "ceo@acme.com", "refund"); len(got) != 2 {
+		t.Errorf("the CEO finds %v", got)
+	}
+	if got := visible(s, "bob@acme.com", "compensation"); len(got) != 0 {
+		t.Errorf("bob finds %v", got)
+	}
+	s.SetGroup("directory", "group:files:leaders", []string{"bob@acme.com"})
+	if got := visible(s, "bob@acme.com", "compensation"); len(got) != 1 {
+		t.Errorf("bob, given the group, finds %v", got)
+	}
+
+	// Nothing changed: nothing is read again.
+	st, cur, _ = s.Run(t, c, "files", cur)
+	if st.Upserted != 0 || st.Unchanged != 0 || st.Deleted != 0 {
+		t.Errorf("second sync: %+v", st)
+	}
+
+	// Edit one file, delete another.
+	write(t, root, "handbook/refunds.md", "# Refund policy\n\nAnnual plans can be refunded within 14 days.", 0)
+	if err := os.Remove(filepath.Join(root, "handbook/wifi.txt")); err != nil {
+		t.Fatal(err)
+	}
+	st, cur, _ = s.Run(t, c, "files", cur)
+	if st.Upserted != 1 || st.Deleted != 1 {
+		t.Errorf("edit and delete: %+v", st)
+	}
+	if d := s.Doc("files", "handbook/refunds.md"); !strings.Contains(d.Text, "14 days") {
+		t.Errorf("edited text: %q", d.Text)
+	}
+
+	// Opening the leadership folder to everyone sends its files again with
+	// the new ACL; their text is the same.
+	write(t, root, "leadership/.quarry-acl", "public\n", 0)
+	st, cur, _ = s.Run(t, c, "files", cur)
+	if st.Upserted != 1 {
+		t.Errorf("acl change: %+v", st)
+	}
+	if got := visible(s, "", "compensation"); len(got) != 1 {
+		t.Errorf("anyone now finds %v", got)
+	}
+
+	// Locked down and replaced by something unreadable at once: the old text
+	// must not stay behind with the old permissions.
+	write(t, root, "leadership/plan.pdf", "not a pdf", 0)
+	write(t, root, "leadership/comp.docx", "not a docx", 0)
+	write(t, root, "leadership/.quarry-acl", "user:ceo@acme.com\n", 0)
+	_, cur, _ = s.Run(t, c, "files", cur)
+	for _, id := range []string{"leadership/plan.pdf", "leadership/comp.docx"} {
+		if d := s.Doc("files", id); d == nil || d.Text != "" || strings.Join(d.ACL, ",") != "user:ceo@acme.com" {
+			t.Errorf("%s should be indexed by title for the CEO only: %+v", id, d)
+		}
+	}
+	os.Remove(filepath.Join(root, "leadership/plan.pdf"))
+	os.Remove(filepath.Join(root, "leadership/comp.docx"))
+	_, cur, _ = s.Run(t, c, "files", cur)
+
+	// An empty .quarry-acl hides its folder: nobody may read it.
+	write(t, root, "leadership/.quarry-acl", "# nobody\n", 0)
+	st, _, _ = s.Run(t, c, "files", cur)
+	if st.Deleted != 1 || s.Doc("files", "leadership/comp.md") != nil {
+		t.Errorf("an empty ACL file should hide its folder: %+v", st)
+	}
+}
+
+func TestConfigACLChangeSendsEverythingAgain(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, "a.md", "# A\n\nalpha", time.Hour)
+	write(t, root, "team/.quarry-acl", "group:files:team\n", time.Hour)
+	write(t, root, "team/b.md", "# B\n\nbeta", time.Hour)
+	s := conformance.NewSink()
+	_, cur, _ := s.Run(t, build(t, root, map[string]any{"path": root}), "files", "")
+
+	c := build(t, root, map[string]any{"path": root, "acl": []string{"domain:ACME.com"}})
+	st, _, _ := s.Run(t, c, "files", cur)
+	if st.Upserted+st.Unchanged != 2 {
+		t.Errorf("every file is sent again after an ACL change: %+v", st)
+	}
+	if got := s.Doc("files", "a.md").ACL; len(got) != 1 || got[0] != "domain:acme.com" {
+		t.Errorf("a.md ACL %v", got)
+	}
+	if got := s.Doc("files", "team/b.md").ACL; len(got) != 1 || got[0] != "group:files:team" {
+		t.Errorf("team/b.md keeps its folder's ACL: %v", got)
+	}
+}
+
+func TestRootConfinement(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	outside := filepath.Join(base, "outside")
+	write(t, root, "docs/a.md", "# A\n\ninside text", time.Hour)
+	write(t, root, "docs/shared.md", "# Shared\n\nshared text", time.Hour)
+	write(t, outside, "secret.md", "# Secret\n\nleaked text", time.Hour)
+	write(t, outside, "dir/more.md", "# More\n\nleaked dir text", time.Hour)
+
+	if _, err := New(json.RawMessage(`{"path":"docs"}`), connector.Env{}); err == nil {
+		t.Error("an empty files root must disable the connector")
+	}
+	if _, err := New(json.RawMessage(`{"path":"`+outside+`"}`), connector.Env{FilesRoot: root}); err == nil {
+		t.Error("a folder outside the root must be refused")
+	}
+	if _, err := New(json.RawMessage(`{"path":"../outside"}`), connector.Env{FilesRoot: root}); err == nil {
+		t.Error("a relative path that leaves the root must be refused")
+	}
+	// A symlinked folder inside the root that points outside it.
+	if err := os.Symlink(outside, filepath.Join(root, "escape")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(json.RawMessage(`{"path":"escape"}`), connector.Env{FilesRoot: root}); err == nil {
+		t.Error("a symlink out of the root must be refused")
+	}
+
+	docs := filepath.Join(root, "docs")
+	// Symlinks inside the indexed folder: out to a file, out to a folder,
+	// and to a file in the folder itself.
+	for name, target := range map[string]string{
+		"out.md":   filepath.Join(outside, "secret.md"),
+		"rel.md":   "../../outside/secret.md",
+		"outdir":   filepath.Join(outside, "dir"),
+		"alias.md": "shared.md",
+	} {
+		if err := os.Symlink(target, filepath.Join(docs, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := build(t, root, map[string]any{"path": "docs"})
+	s := conformance.NewSink()
+	s.Run(t, c, "files", "")
+	for _, docs := range s.Docs {
+		for id, d := range docs {
+			if strings.Contains(d.Text, "leaked") {
+				t.Errorf("%s holds text from outside the folder", id)
+			}
+		}
+	}
+	if s.Doc("files", "alias.md") == nil || s.Doc("files", "a.md") == nil {
+		t.Errorf("files inside the folder are indexed, a symlink to one included: %v", s.Docs)
+	}
+	for _, id := range []string{"out.md", "rel.md", "outdir/more.md", "../outside/secret.md", "/etc/passwd", "../root/docs/a.md"} {
+		if _, err := c.Fetch(context.Background(), id); !errors.Is(err, connector.ErrGone) {
+			t.Errorf("fetch %q: %v, want ErrGone", id, err)
+		}
+	}
+
+	// A folder swapped for a symlink out of the root after the source was
+	// set up stops the run instead of reading outside.
+	if err := os.RemoveAll(docs); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, docs); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.NextBatch(context.Background(), ""); err == nil {
+		t.Error("a folder that now leaves the root must fail the run")
+	}
+	if _, err := c.Fetch(context.Background(), "secret.md"); err == nil {
+		t.Error("fetch through a folder that now leaves the root must fail")
+	}
+}
+
+func TestFetch(t *testing.T) {
+	root := t.TempDir()
+	body := make([]string, 1200)
+	for i := range body {
+		body[i] = fmt.Sprintf("word%d", i)
+	}
+	write(t, root, "long.md", "# Long one\n\n"+strings.Join(body, " "), time.Hour)
+	write(t, root, "private/.quarry-acl", "user:ana@acme.com", time.Hour)
+	write(t, root, "private/plan.txt", "the plan", time.Hour)
+	c := build(t, root, map[string]any{"path": "."})
+	s := conformance.NewSink()
+	s.Run(t, c, "files", "")
+	for _, id := range []string{"long.md", "private/plan.txt"} {
+		d, err := c.Fetch(context.Background(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored := s.Doc("files", id)
+		if d.Text != stored.Text || d.Title != stored.Title || strings.Join(d.ACL, ",") != strings.Join(stored.ACL, ",") {
+			t.Errorf("fetch %s differs from sync: %+v vs %+v", id, d, stored)
+		}
+	}
+	if d, _ := c.Fetch(context.Background(), "long.md"); !strings.HasSuffix(d.Text, "word1199") {
+		t.Errorf("long text cut: ...%s", d.Text[len(d.Text)-20:])
+	}
+	if err := os.Remove(filepath.Join(root, "long.md")); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"long.md", "private/.quarry-acl", "missing.md", "", "."} {
+		if _, err := c.Fetch(context.Background(), id); !errors.Is(err, connector.ErrGone) {
+			t.Errorf("fetch %q: %v, want ErrGone", id, err)
+		}
+	}
+}
+
+func TestLargeFoldersSpanBatchesAndBigFilesAreSkipped(t *testing.T) {
+	root := t.TempDir()
+	n := maxBatchFiles + 30
+	for i := range n {
+		write(t, root, fmt.Sprintf("notes/n%03d.txt", i), fmt.Sprintf("note number %d", i), time.Hour)
+	}
+	big := filepath.Join(root, "big.txt")
+	if err := os.WriteFile(big, make([]byte, parse.MaxFileBytes+1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c := build(t, root, map[string]any{"path": "."})
+	s := conformance.NewSink()
+	st, cur, batches := s.Run(t, c, "files", "")
+	if batches != 2 || st.Upserted != n || s.Count() != n {
+		t.Errorf("%d batches, %+v, %d documents; want 2 batches and %d documents", batches, st, s.Count(), n)
+	}
+	if s.Doc("files", "big.txt") != nil {
+		t.Error("a file over the size limit is skipped")
+	}
+	// Removing files is seen once the run is whole.
+	for i := range 10 {
+		if err := os.Remove(filepath.Join(root, fmt.Sprintf("notes/n%03d.txt", i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st, _, batches = s.Run(t, c, "files", cur)
+	if batches != 1 || st.Deleted != 10 || s.Count() != n-10 {
+		t.Errorf("after removing 10: %d batches, %+v, %d documents", batches, st, s.Count())
+	}
+}
+
+func TestBadConfig(t *testing.T) {
+	root := t.TempDir()
+	for _, cfg := range []string{`{}`, `{"path": ""}`, `{"path": ".", "acl": []}`, `{"path": 3}`} {
+		if _, err := New(json.RawMessage(cfg), connector.Env{FilesRoot: root}); err == nil {
+			t.Errorf("config %s should be refused", cfg)
+		}
+	}
+	c, err := New(json.RawMessage(`{"path": "not-yet"}`), connector.Env{FilesRoot: root})
+	if err != nil {
+		t.Fatalf("a folder that does not exist yet is accepted: %v", err)
+	}
+	if _, err := c.NextBatch(context.Background(), ""); err == nil {
+		t.Error("a missing folder fails the run")
+	}
+}
+
+func TestUnreadableACLFileHidesItsFolder(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, "hr/salaries.md", "# Salaries\n\nBands for every level.", time.Hour)
+	// A .quarry-acl that exists but cannot be read as a file.
+	if err := os.MkdirAll(filepath.Join(root, "hr", ACLFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s := conformance.NewSink()
+	s.Run(t, build(t, root, map[string]any{"path": "."}), "files", "")
+	if d := s.Doc("files", "hr/salaries.md"); d != nil && len(d.ACL) != 0 {
+		t.Fatalf("an unreadable ACL file let the folder inherit %v", d.ACL)
+	}
+}

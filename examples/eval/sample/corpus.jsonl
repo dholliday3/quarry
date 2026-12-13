@@ -1,0 +1,36 @@
+{"_id": "d01", "title": "Hotel and lodging limits", "text": "Hotel stays are reimbursed up to 300 dollars a night in most cities and 400 dollars in New York, London and San Francisco. Book through the travel portal so the rate is captured."}
+{"_id": "d02", "title": "Meal allowance while travelling", "text": "Meals on business trips are covered up to 60 dollars per day. Alcohol is not reimbursed unless you are hosting a customer."}
+{"_id": "d03", "title": "Submitting expense receipts", "text": "Upload receipts to the finance portal within 30 days of the purchase. Expenses older than 90 days are not paid."}
+{"_id": "d04", "title": "Flight class policy", "text": "Economy class is the default. Flights longer than six hours may be booked in premium economy with manager approval."}
+{"_id": "d05", "title": "Annual leave", "text": "Every employee receives 25 days of paid vacation each year in addition to public holidays in their country."}
+{"_id": "d06", "title": "Parental leave", "text": "Parents receive 16 weeks of fully paid leave after the birth or adoption of a child, which can be taken in up to three blocks."}
+{"_id": "d07", "title": "Sick days", "text": "Take the time you need when you are ill. After five consecutive sick days a doctor's note is required."}
+{"_id": "d08", "title": "Requesting time off", "text": "Request time off in the HR system at least two weeks ahead for any absence longer than three working days."}
+{"_id": "d09", "title": "Laptop delivery for new hires", "text": "New starters receive their laptop by courier on the Monday before their first day, already enrolled in device management."}
+{"_id": "d10", "title": "Onboarding buddy programme", "text": "Each new hire is paired with a buddy from another team who meets them on day one and checks in weekly for the first month."}
+{"_id": "d11", "title": "Single sign-on setup", "text": "Activate your single sign-on account on day one and enrol a hardware security key; passwords alone are not accepted."}
+{"_id": "d12", "title": "Database failover procedure", "text": "To fail over the primary database, promote the replica, repoint the application connection string, and confirm writes succeed before closing the incident."}
+{"_id": "d13", "title": "Paging the on-call engineer", "text": "Page the on-call engineer through the alerting tool. If there is no acknowledgement within five minutes, the page escalates to the secondary."}
+{"_id": "d14", "title": "Writing a postmortem", "text": "Postmortems are blameless and due within five working days of an incident. Every action item needs an owning team and a date."}
+{"_id": "d15", "title": "Deploy process", "text": "Deploys require a green build and one code review approval. The release pipeline ships to production twice a day."}
+{"_id": "d16", "title": "Rolling back a release", "text": "To undo a bad release, press revert in the release pipeline; it redeploys the previous build within ten minutes."}
+{"_id": "d17", "title": "Feature flags", "text": "New features ship behind flags that default to off. Remove a flag within thirty days of a full rollout."}
+{"_id": "d18", "title": "Billing service overview", "text": "The billing service writes invoices to Postgres and publishes invoice events to the message queue for downstream consumers."}
+{"_id": "d19", "title": "Search service overview", "text": "The search service indexes customer notes every night and serves queries from the read replica."}
+{"_id": "d20", "title": "Q3 revenue forecast", "text": "Revenue for the third quarter is forecast at 4.2 million dollars, an 18 percent increase on the second quarter."}
+{"_id": "d21", "title": "Hiring plan", "text": "Headcount grows by six people next quarter, mostly in customer support, with one hire in data engineering."}
+{"_id": "d22", "title": "Board meeting schedule", "text": "The board meets on the 14th of each quarter's final month to review the forecast and approve the budget."}
+{"_id": "d23", "title": "Performance review cycle", "text": "Reviews run twice a year. Managers write calibration notes and propose promotions before the calibration meeting."}
+{"_id": "d24", "title": "Compensation bands", "text": "Salary bands are published for every level. Adjustments happen once a year after the review cycle."}
+{"_id": "d25", "title": "Office opening hours", "text": "The office opens at eight in the morning and closes at seven in the evening on weekdays."}
+{"_id": "d26", "title": "Visitor parking", "text": "Visitors park in the north garage and sign in at reception, where they receive a temporary badge."}
+{"_id": "d27", "title": "Bike storage", "text": "Secure bike racks are in the basement; showers and lockers are on the same floor."}
+{"_id": "d28", "title": "Lunch and kitchen", "text": "Lunch is catered on Tuesdays and Thursdays. The kitchen is stocked with fruit, coffee and snacks."}
+{"_id": "d29", "title": "Security incident reporting", "text": "Report a suspected phishing email or lost device to the security team immediately through the security channel."}
+{"_id": "d30", "title": "Password manager", "text": "Everyone uses the company password manager. Shared credentials live in team vaults, never in chat or documents."}
+{"_id": "d31", "title": "Customer data retention", "text": "Customer data is deleted 90 days after a contract ends unless the law requires us to keep it longer."}
+{"_id": "d32", "title": "Support response times", "text": "Urgent support tickets receive a first response within one hour; normal tickets within one business day."}
+{"_id": "d33", "title": "Escalating a customer issue", "text": "If a customer issue blocks their business, escalate to the support lead, who can page engineering out of hours."}
+{"_id": "d34", "title": "Remote work equipment", "text": "Remote employees can expense a desk, chair and monitor up to 800 dollars once every three years."}
+{"_id": "d35", "title": "Internet stipend", "text": "Remote employees receive 50 dollars a month toward their home internet connection."}
+{"_id": "d36", "title": "Learning budget", "text": "Each person has 1,000 dollars a year for courses, books and conferences related to their work."}

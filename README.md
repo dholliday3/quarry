@@ -1,3 +1,137 @@
 # Quarry
 
-A permission-aware knowledge layer for agents, in one Rust binary. The first version is in review.
+Quarry is a permission-aware search service for AI agents: a lighter,
+self-hosted alternative to Onyx's knowledge layer. It syncs documents from
+your systems (folders, Slack, Google Drive, or anything that can push),
+remembers who may read each one, and answers searches with only what the
+person asking may see. Agents reach it over HTTP, MCP, or OpenComputer's
+memory API.
+
+It is one Go binary and Postgres. Typesense is an optional second search
+index; Postgres stays the source of truth either way.
+
+## Try it
+
+```
+docker compose up --build
+```
+
+This starts ParadeDB (Postgres with pgvector and pg_search), Quarry, and a
+seed script that indexes a sample folder and wiki, then prints what four
+people find for the same searches and a service token for your agent.
+Quarry answers on http://localhost:7700. Set `QUARRY_EMBEDDINGS_URL`,
+`QUARRY_EMBEDDINGS_MODEL` and `QUARRY_EMBEDDINGS_KEY` to use a real
+embedding model; without them it uses an offline hashing embedder that
+matches shared words only.
+
+With Typesense as the search index:
+
+```
+QUARRY_SEARCH=typesense docker compose --profile typesense up --build
+```
+
+## How it works
+
+1. **Sync.** A connector returns batches of events (upsert, delete, retain,
+   group membership). The sync runner takes the source's lease in Postgres,
+   applies each batch, and saves the cursor after it, so a run that stops
+   resumes where it left off and two servers never sync one source at once.
+   Writes from a run that lost its lease are refused. See
+   [docs/connectors.md](docs/connectors.md).
+2. **Index.** Documents are chunked into passages, embedded, and written to
+   Postgres with their ACL in one transaction. Unchanged documents are
+   skipped; a permissions-only change is applied without re-embedding.
+3. **Search.** A person is expanded to the tokens they hold (`public`,
+   `user:`, `domain:`, and the groups sources report). Keyword (BM25) and
+   vector searches run with that filter inside the index and are fused.
+   Every hit is then checked against Postgres, so a lagging Typesense copy
+   can never show something a person has lost access to.
+
+## Search backends
+
+| `QUARRY_SEARCH` | Keyword | Vector | Notes |
+| --- | --- | --- | --- |
+| `postgres` with pg_search (ParadeDB) | BM25 (Tantivy), permission filters pushed into the index | pgvector HNSW | Default in compose. |
+| `postgres` without pg_search | Postgres full-text ranking | pgvector HNSW | Works on any Postgres with pgvector, but weaker and slower at scale; `QUARRY_SEARCH_REQUIRE_BM25=true` refuses it. |
+| `typesense` | Typesense | Typesense HNSW, native hybrid | A copy fed from Postgres through an outbox; `quarry rebuild-index` rebuilds it. |
+
+`bench/` measures them; see [bench/README.md](bench/README.md) for the gates
+and latest numbers.
+
+## Content modes
+
+Each source keeps full text (`full`, the default) or only what search needs
+(`index_only`): passages, embeddings, ACLs and metadata. For index-only
+sources, fetching a document reads it live from the source with its current
+permissions.
+
+## API
+
+Every request carries `Authorization: Bearer <token>`. Token kinds:
+
+| Kind | Can |
+| --- | --- |
+| `admin` | Manage its tenant: sources, tokens, secrets, principals, partitions. |
+| `service` | An agent platform: search and fetch as the person named in `X-Quarry-Principal` (public documents only without it); use memory partitions. |
+| `user` | Search and fetch as its own person only. |
+| `connector` | Push events to one push source, and members of `group:<that source's name>:…`, nothing else. |
+
+| Route | |
+| --- | --- |
+| `POST /v1/search` | `{query, limit, mode: hybrid\|keyword\|vector, sources}` |
+| `GET /v1/documents/{id}` | Full text, if the person may see it. |
+| `GET, POST /v1/sources`, `DELETE /v1/sources/{id}`, `POST /v1/sources/{id}/sync` | Sources. |
+| `POST /v1/sources/{id}/documents` | Push events to a push source. |
+| `GET, POST /v1/tokens`, `DELETE /v1/tokens/{id}` | Tokens. |
+| `GET /v1/secrets`, `PUT, DELETE /v1/secrets/{name}` | Encrypted secrets for source configs (`secret:NAME`). |
+| `PUT /v1/principals/{email}`, `PUT /v1/partitions/{partition}` | Names; memory partition to person bindings. |
+| `POST /v1/webhooks/slack/{source_id}` | Slack Events API, signature checked. |
+| `POST /mcp` | MCP (streamable HTTP): tools `search` and `fetch`. |
+| `POST /oc/memory` | OpenComputer httpMemory v1: `recall` and tools. |
+
+## Configuration
+
+| Variable | Default | |
+| --- | --- | --- |
+| `QUARRY_DATABASE_URL` | (required) | Postgres with pgvector. |
+| `QUARRY_ADDR` | `127.0.0.1:7700` | Listen address. |
+| `QUARRY_ADMIN_TOKEN` | | Imported as an admin token on start (24+ characters). |
+| `QUARRY_MASTER_KEY` | | 64 hex characters; enables stored secrets. |
+| `QUARRY_FILES_ROOT` | | Folder that `files` sources must live under; unset disables them. |
+| `QUARRY_EMBEDDINGS_URL`, `_MODEL`, `_KEY` | | Any OpenAI-compatible embeddings endpoint (OpenAI, Text Embeddings Inference, Ollama, vLLM). |
+| `QUARRY_EMBEDDINGS_QUERY_PREFIX`, `_PASSAGE_PREFIX` | | For models that expect them. |
+| `QUARRY_MIN_SIMILARITY` | 0 (0.15 for the hash embedder) | Drop weaker vector matches. |
+| `QUARRY_SEARCH` | `postgres` | Or `typesense` with `QUARRY_TYPESENSE_URL`, `_KEY`, `_COLLECTION`. |
+| `QUARRY_SEARCH_REQUIRE_BM25` | `false` | Refuse to start without pg_search. |
+| `QUARRY_RERANK_PROVIDER`, `_KEY`, `_MODEL`, `_URL` | | `cohere`, `voyage` or `jina`. |
+| `QUARRY_SYNC_INTERVAL_SECS`, `QUARRY_SYNC_WORKERS` | 900, 2 | Scheduled sync. |
+| `QUARRY_ALLOW_CUSTOM_ENDPOINTS` | `false` | Let source configs point API base urls elsewhere (tests, proxies). |
+| `QUARRY_DATABASE_POOL_SIZE`, `QUARRY_LOG_LEVEL`, `QUARRY_TENANT`, `QUARRY_HASH_DIMS` | | |
+
+Commands: `quarry serve`, `quarry token create -kind ...`, `quarry
+rebuild-index`, `quarry version`.
+
+## Development
+
+```
+export QUARRY_TEST_DATABASE_URL=postgres://...      # Postgres with pgvector, ideally ParadeDB
+export QUARRY_TEST_TYPESENSE_URL=http://localhost:8108 QUARRY_TEST_TYPESENSE_KEY=...
+go test ./...
+```
+
+Database tests skip without `QUARRY_TEST_DATABASE_URL` (and fail in CI).
+
+| Package | |
+| --- | --- |
+| `model`, `acl` | Records and permission tokens. |
+| `store` | Postgres records, sync leases, outbox; `store.Backend` is the interface other storage implements. |
+| `search`, `search/postgres`, `search/typesense` | The search index interface and its backends. |
+| `engine` | Applying events, search, fetch, content modes. |
+| `connector`, `connector/conformance`, `connectors/*` | The connector contract, its conformance check, and the built-in connectors. |
+| `syncer`, `secrets` | The sync runner; encrypted secrets and config references. |
+| `api` | REST, MCP, httpMemory, webhooks, auth. |
+| `parse`, `chunk`, `embed`, `rerank` | Text extraction, chunking, embeddings, reranking. |
+| `bench`, `cmd/quarry-bench` | The quality and speed benchmark. |
+| `cmd/quarry` | The server. |
+
+The first version, in Rust, is kept under `reference/rust` for comparison.

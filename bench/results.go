@@ -1,0 +1,442 @@
+package bench
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+	"time"
+)
+
+// Results is everything one run measured. It is written as JSON and
+// rendered as markdown.
+type Results struct {
+	Label       string         `json:"label"`
+	StartedAt   time.Time      `json:"started_at"`
+	Dataset     DatasetInfo    `json:"dataset"`
+	Setup       Setup          `json:"setup"`
+	Index       IndexResult    `json:"index"`
+	Modes       []ModeResult   `json:"modes"`
+	Permissions *PermResult    `json:"permissions,omitempty"`
+	Resources   Resources      `json:"resources"`
+	Content     *ContentResult `json:"content_modes,omitempty"`
+	Gates       []GateResult   `json:"gates,omitempty"`
+	Notes       []string       `json:"notes,omitempty"`
+}
+
+type DatasetInfo struct {
+	Name     string      `json:"name"`
+	Kind     string      `json:"kind"`
+	Docs     int         `json:"docs"`
+	Passages int         `json:"passages"`
+	Queries  int         `json:"queries"`
+	Synth    *SynthStats `json:"synthetic,omitempty"`
+}
+
+type Setup struct {
+	Backend      string `json:"backend"`
+	Index        string `json:"index"`
+	Embedder     string `json:"embedder"` // hash or model
+	EmbedModel   string `json:"embed_model"`
+	Dims         int    `json:"dims"`
+	ContentMode  string `json:"content_mode"`
+	Concurrency  int    `json:"concurrency"`
+	Warmup       int    `json:"warmup"`
+	IndexWorkers int    `json:"index_workers"`
+	K            int    `json:"k"`
+	GoVersion    string `json:"go_version"`
+	CPUs         int    `json:"cpus"`
+	Host         string `json:"host"`
+}
+
+type IndexResult struct {
+	Docs           int     `json:"docs"`
+	Passages       int     `json:"passages"`
+	StoreSeconds   float64 `json:"store_seconds"`
+	MirrorSeconds  float64 `json:"mirror_seconds,omitempty"`
+	WallSeconds    float64 `json:"wall_seconds"`
+	DocsPerSec     float64 `json:"docs_per_sec"`
+	PassagesPerSec float64 `json:"passages_per_sec"`
+	VacuumSeconds  float64 `json:"vacuum_seconds,omitempty"`
+}
+
+type ModeResult struct {
+	Mode    string             `json:"mode"`
+	Queries int                `json:"queries"`
+	NDCG    float64            `json:"ndcg@k"`
+	Recall  float64            `json:"recall@k"`
+	MRR     float64            `json:"mrr@k"`
+	Latency Latency            `json:"latency"`
+	QPS     float64            `json:"qps"`
+	Errors  int                `json:"errors"`
+	ByStyle map[string]float64 `json:"ndcg_by_style,omitempty"`
+}
+
+type PermResult struct {
+	Searches       int `json:"searches"`
+	ResultsChecked int `json:"results_checked"`
+	Leaks          int `json:"leaks"`
+	// Unknown results are ids the dataset does not have; counted as leaks.
+	Unknown int `json:"unknown"`
+	// VisibleRecall is Recall@k over the relevant documents each checked
+	// person may see, averaged over pairs with at least one.
+	VisibleRecall      float64            `json:"visible_recall@k"`
+	VisibleRecallPairs int                `json:"visible_recall_pairs"`
+	ByMode             map[string]float64 `json:"visible_recall_by_mode,omitempty"`
+	Examples           []string           `json:"leak_examples,omitempty"`
+}
+
+type TableSize struct {
+	Name    string `json:"name"`
+	Total   int64  `json:"total_bytes"`
+	Heap    int64  `json:"heap_bytes"`
+	Toast   int64  `json:"toast_bytes"`
+	Indexes int64  `json:"indexes_bytes"`
+}
+
+type IndexSize struct {
+	Table string `json:"table"`
+	Name  string `json:"name"`
+	Bytes int64  `json:"bytes"`
+}
+
+type PGSizes struct {
+	Tables  []TableSize `json:"tables"`
+	Indexes []IndexSize `json:"indexes"`
+	Total   int64       `json:"total_bytes"`
+}
+
+type TypesenseResources struct {
+	MemAllocatedBefore int64              `json:"mem_allocated_before"`
+	MemAllocatedAfter  int64              `json:"mem_allocated_after"`
+	MemResidentBefore  int64              `json:"mem_resident_before"`
+	MemResidentAfter   int64              `json:"mem_resident_after"`
+	DiskUsedDelta      int64              `json:"system_disk_used_delta"`
+	DataDirBefore      int64              `json:"data_dir_before,omitempty"`
+	DataDirAfter       int64              `json:"data_dir_after,omitempty"`
+	Stats              map[string]float64 `json:"stats,omitempty"`
+}
+
+type Resources struct {
+	Postgres     *PGSizes            `json:"postgres,omitempty"`
+	Typesense    *TypesenseResources `json:"typesense,omitempty"`
+	BenchRSS     int64               `json:"bench_rss_bytes"`
+	BenchPeakRSS int64               `json:"bench_peak_rss_bytes"`
+	GoHeap       int64               `json:"go_heap_bytes"`
+}
+
+type ContentSide struct {
+	Mode         string  `json:"mode"`
+	DocBytes     int64   `json:"document_bytes"`
+	PassageBytes int64   `json:"passage_bytes"`
+	BytesPerDoc  float64 `json:"bytes_per_doc"`
+	Fetch        Latency `json:"fetch"`
+	FetchErrors  int     `json:"fetch_errors"`
+}
+
+type ContentResult struct {
+	Docs      int         `json:"docs"`
+	Full      ContentSide `json:"full"`
+	IndexOnly ContentSide `json:"index_only"`
+	// FetchDelayMS is the simulated source latency added to live reads.
+	FetchDelayMS float64 `json:"fetch_delay_ms"`
+}
+
+const mib = 1 << 20
+
+// Metrics flattens the results into the names gates use.
+func (r *Results) Metrics() map[string]float64 {
+	m := map[string]float64{
+		"index.docs_per_sec":          r.Index.DocsPerSec,
+		"index.passages_per_sec":      r.Index.PassagesPerSec,
+		"index.wall_s":                r.Index.WallSeconds,
+		"index.passages":              float64(r.Index.Passages),
+		"resources.bench_peak_rss_mb": float64(r.Resources.BenchPeakRSS) / mib,
+	}
+	k := r.Setup.K
+	for _, mr := range r.Modes {
+		p := mr.Mode + "."
+		m[p+fmt.Sprintf("ndcg@%d", k)] = mr.NDCG
+		m[p+fmt.Sprintf("recall@%d", k)] = mr.Recall
+		m[p+fmt.Sprintf("mrr@%d", k)] = mr.MRR
+		m[p+"p50_ms"] = mr.Latency.P50
+		m[p+"p95_ms"] = mr.Latency.P95
+		m[p+"p99_ms"] = mr.Latency.P99
+		m[p+"mean_ms"] = mr.Latency.Mean
+		m[p+"qps"] = mr.QPS
+		m[p+"errors"] = float64(mr.Errors)
+	}
+	if pr := r.Permissions; pr != nil {
+		m["permissions.leaks"] = float64(pr.Leaks)
+		m["permissions.checks"] = float64(pr.ResultsChecked)
+		m[fmt.Sprintf("permissions.visible_recall@%d", k)] = pr.VisibleRecall
+	}
+	if pg := r.Resources.Postgres; pg != nil {
+		m["resources.pg_total_mb"] = float64(pg.Total) / mib
+	}
+	if ts := r.Resources.Typesense; ts != nil {
+		m["resources.typesense_mem_delta_mb"] = float64(ts.MemAllocatedAfter-ts.MemAllocatedBefore) / mib
+	}
+	if c := r.Content; c != nil {
+		m["content.full_bytes_per_doc"] = c.Full.BytesPerDoc
+		m["content.index_only_bytes_per_doc"] = c.IndexOnly.BytesPerDoc
+		m["content.full_fetch_p95_ms"] = c.Full.Fetch.P95
+		m["content.index_only_fetch_p95_ms"] = c.IndexOnly.Fetch.P95
+	}
+	return m
+}
+
+// Info is what gates match on.
+func (r *Results) Info() RunInfo {
+	return RunInfo{Dataset: r.Dataset.Name, Passages: r.Index.Passages, Embedder: r.Setup.Embedder, Backend: r.Setup.Backend}
+}
+
+// WriteJSON writes the results to a file.
+func (r *Results) WriteJSON(file string) error {
+	data, err := json.MarshalIndent(r, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(file, append(data, '\n'), 0o644)
+}
+
+// ReadResults reads a results file.
+func ReadResults(file string) (*Results, error) {
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return nil, err
+	}
+	var r Results
+	if err := json.Unmarshal(data, &r); err != nil {
+		return nil, fmt.Errorf("%s: %w", file, err)
+	}
+	return &r, nil
+}
+
+func mb(b int64) string { return fmt.Sprintf("%.1f MiB", float64(b)/mib) }
+
+func f3(v float64) string { return fmt.Sprintf("%.3f", v) }
+
+func ms(v float64) string { return fmt.Sprintf("%.1f", v) }
+
+// Markdown renders one run.
+func (r *Results) Markdown() string {
+	var b strings.Builder
+	k := r.Setup.K
+	title := r.Label
+	if title == "" {
+		title = r.Dataset.Name + " on " + r.Setup.Backend
+	}
+	fmt.Fprintf(&b, "## %s\n\n", title)
+	fmt.Fprintf(&b, "%s (%s): %d documents, %d passages, %d queries. Backend %s (%s); embedder %s (%s, %d dims); content mode %s; %d concurrent searches after %d warm-up queries; %d CPUs, %s.\n\n",
+		r.Dataset.Name, r.Dataset.Kind, r.Index.Docs, r.Index.Passages, r.Dataset.Queries, r.Setup.Backend, r.Setup.Index,
+		r.Setup.Embedder, r.Setup.EmbedModel, r.Setup.Dims, r.Setup.ContentMode, r.Setup.Concurrency, r.Setup.Warmup, r.Setup.CPUs, r.Setup.GoVersion)
+
+	fmt.Fprintf(&b, "| Mode | nDCG@%d | Recall@%d | MRR@%d | p50 ms | p95 ms | p99 ms | QPS | Errors |\n", k, k, k)
+	b.WriteString("| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n")
+	for _, m := range r.Modes {
+		fmt.Fprintf(&b, "| %s | %s | %s | %s | %s | %s | %s | %.0f | %d |\n", m.Mode, f3(m.NDCG), f3(m.Recall), f3(m.MRR),
+			ms(m.Latency.P50), ms(m.Latency.P95), ms(m.Latency.P99), m.QPS, m.Errors)
+	}
+	if len(r.Modes) > 0 && len(r.Modes[0].ByStyle) > 0 {
+		var styles []string
+		for s := range r.Modes[0].ByStyle {
+			styles = append(styles, s)
+		}
+		sort.Strings(styles)
+		fmt.Fprintf(&b, "\nnDCG@%d by query style:\n\n| Mode | %s |\n|---%s|\n", k, strings.Join(styles, " | "), strings.Repeat("|---", len(styles)))
+		for _, m := range r.Modes {
+			row := []string{}
+			for _, s := range styles {
+				row = append(row, f3(m.ByStyle[s]))
+			}
+			fmt.Fprintf(&b, "| %s | %s |\n", m.Mode, strings.Join(row, " | "))
+		}
+	}
+
+	b.WriteString("\n| Indexing | |\n| --- | --- |\n")
+	fmt.Fprintf(&b, "| Documents/s | %.0f |\n| Passages/s | %.0f |\n| Store write | %.1f s |\n", r.Index.DocsPerSec, r.Index.PassagesPerSec, r.Index.StoreSeconds)
+	if r.Index.MirrorSeconds > 0 {
+		fmt.Fprintf(&b, "| Mirror drain | %.1f s |\n", r.Index.MirrorSeconds)
+	}
+	fmt.Fprintf(&b, "| Wall | %.1f s |\n", r.Index.WallSeconds)
+	if r.Index.VacuumSeconds > 0 {
+		fmt.Fprintf(&b, "| VACUUM ANALYZE (not counted) | %.1f s |\n", r.Index.VacuumSeconds)
+	}
+
+	if p := r.Permissions; p != nil {
+		fmt.Fprintf(&b, "\n| Permissions | |\n| --- | --- |\n| Searches as sampled people | %d |\n| Results checked | %d |\n| Leaks | %d |\n| Unknown ids | %d |\n| Recall@%d of visible relevant docs | %s (%d pairs)%s |\n",
+			p.Searches, p.ResultsChecked, p.Leaks, p.Unknown, k, f3(p.VisibleRecall), p.VisibleRecallPairs, byMode(p.ByMode))
+		for _, e := range p.Examples {
+			fmt.Fprintf(&b, "\n- leak: %s", e)
+		}
+		if len(p.Examples) > 0 {
+			b.WriteString("\n")
+		}
+	}
+
+	b.WriteString("\n| Resources | |\n| --- | --- |\n")
+	if pg := r.Resources.Postgres; pg != nil {
+		for _, t := range pg.Tables {
+			fmt.Fprintf(&b, "| Postgres %s | %s (heap %s, toast %s, indexes %s) |\n", t.Name, mb(t.Total), mb(t.Heap), mb(t.Toast), mb(t.Indexes))
+		}
+		for _, ix := range pg.Indexes {
+			fmt.Fprintf(&b, "| index %s | %s |\n", ix.Name, mb(ix.Bytes))
+		}
+	}
+	if ts := r.Resources.Typesense; ts != nil {
+		fmt.Fprintf(&b, "| Typesense memory allocated | %s -> %s (+%s) |\n", mb(ts.MemAllocatedBefore), mb(ts.MemAllocatedAfter), mb(ts.MemAllocatedAfter-ts.MemAllocatedBefore))
+		fmt.Fprintf(&b, "| Typesense resident | %s -> %s |\n", mb(ts.MemResidentBefore), mb(ts.MemResidentAfter))
+		if ts.DataDirAfter > 0 {
+			fmt.Fprintf(&b, "| Typesense data dir | %s -> %s (+%s) |\n", mb(ts.DataDirBefore), mb(ts.DataDirAfter), mb(ts.DataDirAfter-ts.DataDirBefore))
+		} else {
+			fmt.Fprintf(&b, "| Typesense disk (whole volume, noisy) | %+.1f MiB |\n", float64(ts.DiskUsedDelta)/mib)
+		}
+	}
+	fmt.Fprintf(&b, "| Bench process RSS (peak) | %s (%s) |\n", mb(r.Resources.BenchRSS), mb(r.Resources.BenchPeakRSS))
+
+	if c := r.Content; c != nil {
+		fmt.Fprintf(&b, "\nContent modes, %d documents each (live reads %.0f ms simulated source latency):\n\n", c.Docs, c.FetchDelayMS)
+		b.WriteString("| Mode | Document rows | Passage rows | Bytes/doc | Fetch p50 ms | Fetch p95 ms | Errors |\n| --- | --- | --- | --- | --- | --- | --- |\n")
+		for _, s := range []ContentSide{c.Full, c.IndexOnly} {
+			fmt.Fprintf(&b, "| %s | %s | %s | %.0f | %s | %s | %d |\n", s.Mode, mb(s.DocBytes), mb(s.PassageBytes), s.BytesPerDoc, ms(s.Fetch.P50), ms(s.Fetch.P95), s.FetchErrors)
+		}
+	}
+
+	if len(r.Gates) > 0 {
+		b.WriteString("\n| Gate | Metric | Actual | Needs | Result |\n| --- | --- | --- | --- | --- |\n")
+		for _, g := range r.Gates {
+			actual, needs := "", ""
+			if g.Status != "skip" {
+				actual, needs = f3(g.Actual), g.Op+" "+f3(g.Threshold)
+			}
+			res := strings.ToUpper(g.Status)
+			if g.Reason != "" {
+				res += " (" + g.Reason + ")"
+			}
+			fmt.Fprintf(&b, "| %s | %s | %s | %s | %s |\n", g.Name, g.Metric, actual, needs, res)
+		}
+	}
+	for _, n := range r.Notes {
+		fmt.Fprintf(&b, "\n- %s", n)
+	}
+	if len(r.Notes) > 0 {
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
+func byMode(m map[string]float64) string {
+	if len(m) == 0 {
+		return ""
+	}
+	var parts []string
+	for _, mode := range []string{"keyword", "vector", "hybrid"} {
+		if v, ok := m[mode]; ok {
+			parts = append(parts, mode+" "+f3(v))
+		}
+	}
+	return "; " + strings.Join(parts, ", ")
+}
+
+// CompareMarkdown puts runs side by side, one column each.
+func CompareMarkdown(runs []*Results) string {
+	if len(runs) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("| Metric |")
+	for _, r := range runs {
+		label := r.Label
+		if label == "" {
+			label = r.Dataset.Name + " " + r.Setup.Backend
+		}
+		fmt.Fprintf(&b, " %s |", label)
+	}
+	b.WriteString("\n| --- |" + strings.Repeat(" --- |", len(runs)) + "\n")
+	row := func(name string, f func(r *Results) string) {
+		fmt.Fprintf(&b, "| %s |", name)
+		for _, r := range runs {
+			fmt.Fprintf(&b, " %s |", f(r))
+		}
+		b.WriteString("\n")
+	}
+	row("Dataset", func(r *Results) string { return r.Dataset.Name })
+	row("Backend", func(r *Results) string { return r.Setup.Index })
+	row("Embedder", func(r *Results) string { return r.Setup.EmbedModel })
+	row("Content mode", func(r *Results) string { return r.Setup.ContentMode })
+	row("Documents / passages", func(r *Results) string { return fmt.Sprintf("%d / %d", r.Index.Docs, r.Index.Passages) })
+	row("Queries", func(r *Results) string { return fmt.Sprint(r.Dataset.Queries) })
+	modes := map[string]bool{}
+	var order []string
+	for _, r := range runs {
+		for _, m := range r.Modes {
+			if !modes[m.Mode] {
+				modes[m.Mode] = true
+				order = append(order, m.Mode)
+			}
+		}
+	}
+	get := func(r *Results, mode string) *ModeResult {
+		for i := range r.Modes {
+			if r.Modes[i].Mode == mode {
+				return &r.Modes[i]
+			}
+		}
+		return nil
+	}
+	k := runs[0].Setup.K
+	for _, mode := range order {
+		mf := func(f func(m *ModeResult) string) func(r *Results) string {
+			return func(r *Results) string {
+				if m := get(r, mode); m != nil {
+					return f(m)
+				}
+				return ""
+			}
+		}
+		row(fmt.Sprintf("%s nDCG@%d", mode, k), mf(func(m *ModeResult) string { return f3(m.NDCG) }))
+		row(fmt.Sprintf("%s Recall@%d", mode, k), mf(func(m *ModeResult) string { return f3(m.Recall) }))
+		row(fmt.Sprintf("%s MRR@%d", mode, k), mf(func(m *ModeResult) string { return f3(m.MRR) }))
+		row(mode+" p50 / p95 / p99 ms", mf(func(m *ModeResult) string {
+			return ms(m.Latency.P50) + " / " + ms(m.Latency.P95) + " / " + ms(m.Latency.P99)
+		}))
+	}
+	row("Permission leaks (results checked)", func(r *Results) string {
+		if r.Permissions == nil {
+			return "n/a"
+		}
+		return fmt.Sprintf("%d (%d)", r.Permissions.Leaks, r.Permissions.ResultsChecked)
+	})
+	row(fmt.Sprintf("Visible-relevant Recall@%d", k), func(r *Results) string {
+		if r.Permissions == nil {
+			return "n/a"
+		}
+		return f3(r.Permissions.VisibleRecall)
+	})
+	row("Indexing docs/s (passages/s)", func(r *Results) string {
+		return fmt.Sprintf("%.0f (%.0f)", r.Index.DocsPerSec, r.Index.PassagesPerSec)
+	})
+	row("Index wall s", func(r *Results) string { return fmt.Sprintf("%.1f", r.Index.WallSeconds) })
+	row("Postgres documents+passages", func(r *Results) string {
+		if r.Resources.Postgres == nil {
+			return ""
+		}
+		return mb(r.Resources.Postgres.Total)
+	})
+	row("Typesense memory added", func(r *Results) string {
+		if ts := r.Resources.Typesense; ts != nil {
+			return mb(ts.MemAllocatedAfter - ts.MemAllocatedBefore)
+		}
+		return "n/a"
+	})
+	row("Bench peak RSS", func(r *Results) string { return mb(r.Resources.BenchPeakRSS) })
+	row("Gates failed", func(r *Results) string {
+		if len(r.Gates) == 0 {
+			return "n/a"
+		}
+		return fmt.Sprintf("%d of %d", Failed(r.Gates), len(r.Gates))
+	})
+	return b.String()
+}

@@ -1,0 +1,217 @@
+// Package syncer runs connectors: it takes a source's lease, pulls batches,
+// applies them through the engine and saves the cursor after each, so a run
+// that stops resumes where it left off and two servers never sync the same
+// source at once.
+package syncer
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"sync"
+	"time"
+
+	"github.com/dholliday3/quarry/connector"
+	"github.com/dholliday3/quarry/engine"
+	"github.com/dholliday3/quarry/model"
+	"github.com/dholliday3/quarry/secrets"
+	"github.com/dholliday3/quarry/store"
+)
+
+type Runner struct {
+	Engine   *engine.Engine
+	Registry *connector.Registry
+	Env      connector.Env
+	Secrets  *secrets.Secrets
+	// Holder names this server in leases.
+	Holder string
+	// Interval between scheduled syncs of a source.
+	Interval time.Duration
+	// Lease is how long a run holds a source without renewing.
+	Lease time.Duration
+	// Workers is how many sources sync at once on this server.
+	Workers int
+
+	mu      sync.Mutex
+	running map[string]bool
+}
+
+func (r *Runner) defaults() {
+	if r.Holder == "" {
+		h, _ := os.Hostname()
+		r.Holder = fmt.Sprintf("%s:%d", h, os.Getpid())
+	}
+	if r.Interval == 0 {
+		r.Interval = 15 * time.Minute
+	}
+	if r.Lease == 0 {
+		r.Lease = 5 * time.Minute
+	}
+	if r.Workers == 0 {
+		r.Workers = 2
+	}
+}
+
+// Build makes the connector for a source, with secrets resolved.
+func (r *Runner) Build(ctx context.Context, src model.Source) (connector.Connector, error) {
+	cfg, err := r.Secrets.Resolve(ctx, src.TenantID, src.Config)
+	if err != nil {
+		return nil, err
+	}
+	return r.Registry.Build(src.Kind, cfg, r.Env)
+}
+
+// Fetcher returns the live reader for an index-only source; it is the
+// engine's LiveFetch hook.
+func (r *Runner) Fetcher(ctx context.Context, src model.Source) (connector.Fetcher, error) {
+	c, err := r.Build(ctx, src)
+	if err != nil {
+		return nil, err
+	}
+	f, ok := c.(connector.Fetcher)
+	if !ok {
+		return nil, fmt.Errorf("%s sources cannot read items live", src.Kind)
+	}
+	return f, nil
+}
+
+// Report says what one run did.
+type Report struct {
+	Stats   engine.Stats  `json:"stats"`
+	Batches int           `json:"batches"`
+	Took    time.Duration `json:"took_ns"`
+}
+
+// SyncOnce runs the source now. store.ErrFenced means another run holds it.
+func (r *Runner) SyncOnce(ctx context.Context, src model.Source) (Report, error) {
+	r.defaults()
+	start := time.Now()
+	fence, cursor, err := r.Engine.Store.BeginSync(ctx, src.ID, r.Holder, r.Lease)
+	if err != nil {
+		return Report{}, err
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	go r.heartbeat(ctx, cancel, fence)
+
+	rep, runErr := r.run(ctx, src, fence, cursor)
+	rep.Took = time.Since(start)
+	if cause := context.Cause(ctx); cause != nil && errors.Is(cause, store.ErrFenced) {
+		runErr = store.ErrFenced
+	}
+	if err := r.Engine.Store.EndSync(context.WithoutCancel(ctx), fence, runErr); err != nil && runErr == nil {
+		runErr = err
+	}
+	log := r.Engine.Log.With("source", src.Name, "kind", src.Kind, "batches", rep.Batches, "took", rep.Took)
+	if runErr != nil {
+		log.Warn("sync failed", "error", runErr)
+	} else {
+		log.Info("sync done", "upserted", rep.Stats.Upserted, "unchanged", rep.Stats.Unchanged, "deleted", rep.Stats.Deleted)
+	}
+	return rep, runErr
+}
+
+func (r *Runner) run(ctx context.Context, src model.Source, fence store.Fence, cursor string) (Report, error) {
+	var rep Report
+	conn, err := r.Build(ctx, src)
+	if err != nil {
+		return rep, err
+	}
+	for {
+		batch, err := conn.NextBatch(ctx, cursor)
+		if err != nil {
+			return rep, err
+		}
+		st, err := r.Engine.Apply(ctx, fence, src.TenantID, src.ID, batch.Events)
+		rep.Stats.Add(st)
+		if err != nil {
+			return rep, err
+		}
+		if err := r.Engine.Store.SaveCursor(ctx, fence, batch.Cursor); err != nil {
+			return rep, err
+		}
+		cursor = batch.Cursor
+		rep.Batches++
+		if !batch.More {
+			return rep, nil
+		}
+	}
+}
+
+// heartbeat renews the lease; losing it cancels the run, so a stalled
+// server's writes stop and the cursor of a newer run is never overwritten.
+func (r *Runner) heartbeat(ctx context.Context, cancel context.CancelCauseFunc, f store.Fence) {
+	t := time.NewTicker(r.Lease / 3)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			err := r.Engine.Store.RenewSync(ctx, f, r.Lease)
+			if errors.Is(err, store.ErrFenced) {
+				cancel(err)
+				return
+			}
+			if err != nil && ctx.Err() == nil {
+				// It may pass; if not, the lease lapses and writes are refused.
+				r.Engine.Log.Warn("could not renew a sync lease; will try again", "source", f.SourceID, "error", err)
+			}
+		}
+	}
+}
+
+// Run syncs due sources until ctx ends.
+func (r *Runner) Run(ctx context.Context) {
+	r.defaults()
+	sem := make(chan struct{}, r.Workers)
+	tick := time.NewTicker(store.RetryAfter)
+	defer tick.Stop()
+	for {
+		due, err := r.Engine.Store.DueSources(ctx, r.Interval)
+		if err != nil && ctx.Err() == nil {
+			r.Engine.Log.Error("listing due sources failed", "error", err)
+		}
+		for _, src := range due {
+			if !r.claim(src.ID) {
+				continue
+			}
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			go func(src model.Source) {
+				defer func() { <-sem; r.release(src.ID) }()
+				if _, err := r.SyncOnce(ctx, src); errors.Is(err, store.ErrFenced) {
+					r.Engine.Log.Debug("source is syncing elsewhere", "source", src.Name)
+				}
+			}(src)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}
+
+func (r *Runner) claim(id string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.running == nil {
+		r.running = map[string]bool{}
+	}
+	if r.running[id] {
+		return false
+	}
+	r.running[id] = true
+	return true
+}
+
+func (r *Runner) release(id string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.running, id)
+}

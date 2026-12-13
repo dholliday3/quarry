@@ -1,0 +1,45 @@
+[package]
+name = "quarry"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+async-trait = "0.1.92"
+axum = "0.8.9"
+base64 = "0.23.1"
+calamine = "0.40.0"
+chacha20poly1305 = "0.11.0"
+chrono = { version = "0.4.46", features = ["serde"] }
+clap = { version = "4.6.10", features = ["derive"] }
+deadpool-postgres = "0.15.0"
+hex = "0.4.3"
+hmac = "0.13.0"
+hnsw_rs = "0.3.5"
+jsonwebtoken = { version = "12.0.0", features = ["rust_crypto"] }
+pdf-extract = "0.12.1"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "query", "http2", "form"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+rustls = "0.23.49"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+tantivy = "0.27.0"
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["full"] }
+tokio-postgres = { version = "0.7.19", features = ["with-serde_json-1"] }
+tokio-postgres-rustls = "0.14.0"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+walkdir = "3.1.1"
+webpki-roots = "1.0.12"
+zip = "9.9.0"
+
+[dev-dependencies]
+lopdf = "0.48.0"
+tempfile = "3.27.0"
+tokio-postgres = "0.7.19"
+
+# Dependencies (Tantivy, HNSW, parsers) run much faster optimised, even in tests.
+[profile.dev.package."*"]
+opt-level = 2

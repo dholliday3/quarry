@@ -1,0 +1,74 @@
+# Postgres (ParadeDB: pgvector plus pg_search for BM25), Quarry, and sample
+# data, for trying Quarry locally.
+#
+#   docker compose up --build
+#
+# With Typesense as the search index instead:
+#
+#   QUARRY_SEARCH=typesense docker compose --profile typesense up --build
+#
+# The seed container prints a service token and who finds what. Quarry then
+# answers on http://localhost:7700 (HTTP API, /mcp and /oc/memory). Set
+# QUARRY_EMBEDDINGS_URL, _KEY and _MODEL to use real embeddings;
+# without them Quarry uses its offline hashing embedder.
+services:
+  db:
+    image: paradedb/paradedb:0.28.0-pg17
+    environment:
+      POSTGRES_USER: quarry
+      POSTGRES_PASSWORD: quarry
+      POSTGRES_DB: quarry
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U quarry"]
+      interval: 2s
+      retries: 30
+
+  quarry:
+    build: .
+    restart: on-failure
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      QUARRY_DATABASE_URL: postgres://quarry:quarry@db:5432/quarry?sslmode=disable
+      QUARRY_ADDR: 0.0.0.0:7700
+      # For local trials only; use a long random value anywhere else.
+      QUARRY_ADMIN_TOKEN: ${QUARRY_ADMIN_TOKEN:-qry_local_admin_token_change_me}
+      QUARRY_EMBEDDINGS_URL: ${QUARRY_EMBEDDINGS_URL:-}
+      QUARRY_EMBEDDINGS_KEY: ${QUARRY_EMBEDDINGS_KEY:-}
+      QUARRY_EMBEDDINGS_MODEL: ${QUARRY_EMBEDDINGS_MODEL:-}
+      QUARRY_MIN_SIMILARITY: ${QUARRY_MIN_SIMILARITY:-}
+      QUARRY_SYNC_INTERVAL_SECS: "300"
+      QUARRY_FILES_ROOT: /seed/docs
+      QUARRY_SEARCH: ${QUARRY_SEARCH:-postgres}
+      QUARRY_TYPESENSE_URL: http://typesense:8108
+      QUARRY_TYPESENSE_KEY: ${QUARRY_TYPESENSE_KEY:-quarry_local_typesense_key}
+    volumes:
+      - ./examples/seed/docs:/seed/docs:ro
+    ports:
+      - "127.0.0.1:7700:7700"
+
+  typesense:
+    profiles: [typesense]
+    image: typesense/typesense:30.1
+    command: ["--data-dir", "/data", "--api-key", "${QUARRY_TYPESENSE_KEY:-quarry_local_typesense_key}"]
+    volumes:
+      - tsdata:/data
+
+  seed:
+    image: python:3.12-alpine
+    depends_on:
+      - quarry
+    environment:
+      QUARRY_URL: http://quarry:7700
+      QUARRY_ADMIN_TOKEN: ${QUARRY_ADMIN_TOKEN:-qry_local_admin_token_change_me}
+      SEED_DOCS_PATH: /seed/docs
+    volumes:
+      - ./examples/seed/seed.py:/seed.py:ro
+    command: ["python3", "/seed.py"]
+
+volumes:
+  pgdata:
+  tsdata:

@@ -1,0 +1,577 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"os"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/dholliday3/quarry/acl"
+	"github.com/dholliday3/quarry/connector"
+	"github.com/dholliday3/quarry/engine"
+	"github.com/dholliday3/quarry/model"
+	"github.com/dholliday3/quarry/search"
+	"github.com/dholliday3/quarry/secrets"
+	"github.com/dholliday3/quarry/store"
+)
+
+// searchBody is POST /v1/search.
+type searchBody struct {
+	Query   string   `json:"query"`
+	Limit   int      `json:"limit"`
+	Mode    string   `json:"mode"`
+	Sources []string `json:"sources"`
+}
+
+func (b searchBody) request() (engine.Request, error) {
+	mode := search.Mode(strings.TrimSpace(b.Mode))
+	switch mode {
+	case "", search.Hybrid, search.Keyword, search.Vector:
+	default:
+		return engine.Request{}, badRequest("mode must be hybrid, keyword or vector")
+	}
+	if b.Limit < 0 {
+		return engine.Request{}, badRequest("limit must be 1 or more")
+	}
+	return engine.Request{Query: b.Query, Limit: b.Limit, Mode: mode, SourceIDs: b.Sources}, nil
+}
+
+func (s *server) search(w http.ResponseWriter, r *http.Request, c *caller) error {
+	var body searchBody
+	if err := decode(r, &body, true); err != nil {
+		return err
+	}
+	req, err := body.request()
+	if err != nil {
+		return err
+	}
+	results, err := s.Engine.Search(r.Context(), c.tenant, c.principal, req)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"results": results})
+	return nil
+}
+
+// documentView is a fetched document. It never carries the ACL: who else
+// may read a document is not the reader's business.
+type documentView struct {
+	ID         string `json:"id"`
+	SourceID   string `json:"source_id"`
+	ExternalID string `json:"external_id"`
+	Title      string `json:"title"`
+	URL        string `json:"url,omitempty"`
+	Author     string `json:"author,omitempty"`
+	UpdatedAt  int64  `json:"updated_at,omitempty"`
+	Text       string `json:"text"`
+}
+
+func viewDocument(d model.Document) documentView {
+	return documentView{ID: d.ID, SourceID: d.SourceID, ExternalID: d.ExternalID, Title: d.Title,
+		URL: d.URL, Author: d.Author, UpdatedAt: d.UpdatedAt, Text: d.Body}
+}
+
+func (s *server) getDocument(w http.ResponseWriter, r *http.Request, c *caller) error {
+	// Not found and not permitted look the same.
+	d, err := s.Engine.Fetch(r.Context(), c.tenant, c.principal, r.PathValue("id"))
+	if errors.Is(err, store.ErrNotFound) {
+		return notFound("document")
+	}
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, viewDocument(d))
+	return nil
+}
+
+// sourceView is a source as admins see it; others see only the identity
+// fields and when it last synced.
+type sourceView struct {
+	ID            string            `json:"id"`
+	Kind          string            `json:"kind"`
+	Name          string            `json:"name"`
+	ContentMode   model.ContentMode `json:"content_mode"`
+	LastSyncAt    *time.Time        `json:"last_sync_at"`
+	Config        json.RawMessage   `json:"config,omitempty"`
+	Documents     *int64            `json:"documents,omitempty"`
+	LastError     *string           `json:"last_error,omitempty"`
+	Syncing       *bool             `json:"syncing,omitempty"`
+	SyncRequested *bool             `json:"sync_requested,omitempty"`
+}
+
+func viewSource(src model.Source, admin bool, count int64) sourceView {
+	v := sourceView{ID: src.ID, Kind: src.Kind, Name: src.Name, ContentMode: src.ContentMode, LastSyncAt: src.LastSyncAt}
+	if admin {
+		// The stored config holds references (secret:NAME), never values.
+		v.Config = src.Config
+		v.Documents = &count
+		v.LastError = &src.LastError
+		v.Syncing = &src.Syncing
+		v.SyncRequested = &src.SyncRequested
+	}
+	return v
+}
+
+func (s *server) listSources(w http.ResponseWriter, r *http.Request, c *caller) error {
+	srcs, err := s.Engine.Store.ListSources(r.Context(), c.tenant)
+	if err != nil {
+		return err
+	}
+	admin := c.kind == model.Admin
+	var counts map[string]int64
+	if admin {
+		if counts, err = s.Engine.Store.DocumentCounts(r.Context(), c.tenant); err != nil {
+			return err
+		}
+	}
+	out := make([]sourceView, 0, len(srcs))
+	for _, src := range srcs {
+		out = append(out, viewSource(src, admin, counts[src.ID]))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sources": out})
+	return nil
+}
+
+type createSourceBody struct {
+	Kind        string          `json:"kind"`
+	Name        string          `json:"name"`
+	Config      json.RawMessage `json:"config"`
+	ContentMode string          `json:"content_mode"`
+}
+
+func (s *server) createSource(w http.ResponseWriter, r *http.Request, c *caller) error {
+	var body createSourceBody
+	if err := decode(r, &body, true); err != nil {
+		return err
+	}
+	body.Kind = strings.TrimSpace(body.Kind)
+	body.Name = strings.TrimSpace(body.Name)
+	if body.Name == "" || len(body.Name) > 200 {
+		return badRequest("name is required, up to 200 characters")
+	}
+	if !slices.Contains(s.Runner.Registry.Kinds(), body.Kind) {
+		return badRequest("unknown source kind %q; expected one of %s", body.Kind, strings.Join(s.Runner.Registry.Kinds(), ", "))
+	}
+	mode := model.ContentMode(strings.TrimSpace(body.ContentMode))
+	switch mode {
+	case "":
+		mode = model.Full
+	case model.Full, model.IndexOnly:
+	default:
+		return badRequest("content_mode must be full or index_only")
+	}
+	cfg := body.Config
+	if len(cfg) == 0 || string(cfg) == "null" {
+		cfg = json.RawMessage("{}")
+	}
+	var tree map[string]any
+	if err := json.Unmarshal(cfg, &tree); err != nil || tree == nil {
+		return badRequest("config must be a JSON object")
+	}
+	if mode == model.IndexOnly && body.Kind == "push" {
+		return badRequest("push sources cannot be index_only: Quarry cannot read their items back")
+	}
+
+	conn, err := s.validateConfig(r.Context(), c.tenant, body.Kind, tree)
+	if err != nil {
+		return err
+	}
+	if _, ok := conn.(connector.Fetcher); mode == model.IndexOnly && !ok {
+		return badRequest("%s sources cannot be index_only: they cannot read an item back from the source", body.Kind)
+	}
+	src, err := s.Engine.Store.CreateSource(r.Context(), model.Source{TenantID: c.tenant, Kind: body.Kind, Name: body.Name, Config: cfg, ContentMode: mode})
+	if errors.Is(err, store.ErrConflict) {
+		return newError(http.StatusConflict, "conflict", "a source with that name exists")
+	}
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusCreated, viewSource(src, true, 0))
+	return nil
+}
+
+// validateConfig builds the connector a config describes, with its
+// references resolved, to report a bad config now rather than at the first
+// sync. Resolved values never reach the client: a config cannot reveal a
+// stored secret through an error message.
+func (s *server) validateConfig(ctx context.Context, tenant, kind string, tree map[string]any) (connector.Connector, error) {
+	var refs []string
+	collectRefs(tree, &refs)
+	var names map[string]bool
+	values := map[string]string{}
+	for _, ref := range refs {
+		if _, done := values[ref]; done {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(ref, "secret:"):
+			if names == nil {
+				list, err := s.Engine.Store.SecretNames(ctx, tenant)
+				if err != nil {
+					return nil, err
+				}
+				names = map[string]bool{}
+				for _, n := range list {
+					names[n] = true
+				}
+			}
+			name := strings.TrimPrefix(ref, "secret:")
+			if !names[name] {
+				return nil, badRequest("config refers to secret %q, which does not exist; store it with PUT /v1/secrets/%s first", name, name)
+			}
+		case strings.HasPrefix(ref, "env:"):
+			name := strings.TrimPrefix(ref, "env:")
+			if !strings.HasPrefix(name, secrets.EnvPrefix) {
+				return nil, badRequest("config may only refer to environment variables starting with %s", secrets.EnvPrefix)
+			}
+			if os.Getenv(name) == "" {
+				return nil, badRequest("config refers to environment variable %s, which is not set on the server", name)
+			}
+		}
+		v, err := s.resolveRef(ctx, tenant, ref)
+		if errors.Is(err, secrets.ErrNoKey) {
+			return nil, badRequest("stored secrets are disabled on this server (no master key)")
+		}
+		if err != nil {
+			return nil, err
+		}
+		values[ref] = v
+	}
+	resolved, err := json.Marshal(replaceRefs(tree, values))
+	if err != nil {
+		return nil, err
+	}
+	conn, err := s.Runner.Registry.Build(kind, resolved, s.Runner.Env)
+	if err != nil {
+		return nil, badRequest("%s", redact(err.Error(), values))
+	}
+	return conn, nil
+}
+
+// resolveRef resolves one "secret:" or "env:" reference.
+func (s *server) resolveRef(ctx context.Context, tenant, ref string) (string, error) {
+	raw, _ := json.Marshal(ref)
+	out, err := s.Secrets.Resolve(ctx, tenant, raw)
+	if err != nil {
+		return "", err
+	}
+	var v string
+	err = json.Unmarshal(out, &v)
+	return v, err
+}
+
+func isRef(s string) bool { return strings.HasPrefix(s, "secret:") || strings.HasPrefix(s, "env:") }
+
+func collectRefs(v any, out *[]string) {
+	switch x := v.(type) {
+	case string:
+		if isRef(x) {
+			*out = append(*out, x)
+		}
+	case []any:
+		for _, e := range x {
+			collectRefs(e, out)
+		}
+	case map[string]any:
+		for _, e := range x {
+			collectRefs(e, out)
+		}
+	}
+}
+
+// replaceRefs returns a copy of v with references replaced by values.
+func replaceRefs(v any, values map[string]string) any {
+	switch x := v.(type) {
+	case string:
+		if r, ok := values[x]; ok {
+			return r
+		}
+		return x
+	case []any:
+		out := make([]any, len(x))
+		for i, e := range x {
+			out[i] = replaceRefs(e, values)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, e := range x {
+			out[k] = replaceRefs(e, values)
+		}
+		return out
+	}
+	return v
+}
+
+// redact removes every resolved value from msg, longest first.
+func redact(msg string, values map[string]string) string {
+	vals := make([]string, 0, len(values))
+	for _, v := range values {
+		if v != "" {
+			vals = append(vals, v)
+			if q, err := json.Marshal(v); err == nil {
+				vals = append(vals, string(q[1:len(q)-1]))
+			}
+		}
+	}
+	sort.Slice(vals, func(i, j int) bool { return len(vals[i]) > len(vals[j]) })
+	for _, v := range vals {
+		msg = strings.ReplaceAll(msg, v, "[redacted]")
+	}
+	return msg
+}
+
+func (s *server) deleteSource(w http.ResponseWriter, r *http.Request, c *caller) error {
+	err := s.Engine.Store.DeleteSource(r.Context(), c.tenant, r.PathValue("id"))
+	if errors.Is(err, store.ErrNotFound) {
+		return notFound("source")
+	}
+	if err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func (s *server) getSource(ctx context.Context, tenant, id string) (model.Source, error) {
+	src, err := s.Engine.Store.GetSource(ctx, tenant, id)
+	if errors.Is(err, store.ErrNotFound) {
+		return src, notFound("source")
+	}
+	return src, err
+}
+
+// syncSource records a request for a run, so one happens even if this
+// server stops, and starts one here now unless another run holds the
+// source.
+func (s *server) syncSource(w http.ResponseWriter, r *http.Request, c *caller) error {
+	src, err := s.getSource(r.Context(), c.tenant, r.PathValue("id"))
+	if err != nil {
+		return err
+	}
+	if src.Kind == "push" {
+		return badRequest("push sources receive events; there is nothing to sync")
+	}
+	if err := s.Engine.Store.RequestSync(r.Context(), c.tenant, src.ID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return notFound("source")
+		}
+		return err
+	}
+	go s.runSync(src)
+	writeJSON(w, http.StatusAccepted, map[string]bool{"requested": true})
+	return nil
+}
+
+func (s *server) runSync(src model.Source) {
+	// SyncOnce records and logs a failed run itself.
+	if _, err := s.Runner.SyncOnce(context.Background(), src); errors.Is(err, store.ErrFenced) {
+		s.Log.Debug("source is already syncing; the request waits for the next run", "source", src.ID)
+	}
+}
+
+type principalBody struct {
+	Name string `json:"name"`
+}
+
+func (s *server) putPrincipal(w http.ResponseWriter, r *http.Request, c *caller) error {
+	email := acl.NormalizeEmail(r.PathValue("email"))
+	if !strings.Contains(email, "@") {
+		return badRequest("expected an email address")
+	}
+	var body principalBody
+	if err := decode(r, &body, true); err != nil {
+		return err
+	}
+	if err := s.Engine.Store.SetPerson(r.Context(), c.tenant, email, strings.TrimSpace(body.Name)); err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"email": email, "name": strings.TrimSpace(body.Name)})
+	return nil
+}
+
+type partitionBody struct {
+	Email string `json:"email"`
+}
+
+func (s *server) putPartition(w http.ResponseWriter, r *http.Request, c *caller) error {
+	partition := r.PathValue("partition")
+	if strings.TrimSpace(partition) == "" || len(partition) > 512 {
+		return badRequest("partition is required, up to 512 bytes")
+	}
+	var body partitionBody
+	if err := decode(r, &body, true); err != nil {
+		return err
+	}
+	email := acl.NormalizeEmail(body.Email)
+	if !strings.Contains(email, "@") {
+		return badRequest("email must be an email address")
+	}
+	// Bindings are kept per tenant, so no tenant can take over another's.
+	if err := s.Engine.Store.SetPartition(r.Context(), c.tenant, partition, email); err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"partition": partition, "email": email})
+	return nil
+}
+
+func (s *server) listTokens(w http.ResponseWriter, r *http.Request, c *caller) error {
+	toks, err := s.Engine.Store.ListTokens(r.Context(), c.tenant)
+	if err != nil {
+		return err
+	}
+	if toks == nil {
+		toks = []model.Token{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tokens": toks})
+	return nil
+}
+
+type tokenBody struct {
+	Kind      string `json:"kind"`
+	Principal string `json:"principal"`
+	SourceID  string `json:"source_id"`
+	Label     string `json:"label"`
+}
+
+type createdToken struct {
+	model.Token
+	// Secret is shown once; only its hash is kept.
+	Secret string `json:"token"`
+}
+
+func (s *server) createToken(w http.ResponseWriter, r *http.Request, c *caller) error {
+	var body tokenBody
+	if err := decode(r, &body, true); err != nil {
+		return err
+	}
+	kind, err := model.ParseTokenKind(strings.TrimSpace(body.Kind))
+	if err != nil {
+		return badRequest("%v", err)
+	}
+	t := model.Token{TenantID: c.tenant, Kind: kind, Label: strings.TrimSpace(body.Label)}
+	principal := acl.NormalizeEmail(body.Principal)
+	sourceID := strings.TrimSpace(body.SourceID)
+	switch kind {
+	case model.User:
+		if !strings.Contains(principal, "@") {
+			return badRequest("a user token needs principal, an email address")
+		}
+		t.Principal = principal
+	case model.Connector:
+		if sourceID == "" {
+			return badRequest("a connector token needs source_id, the push source it may write to")
+		}
+		src, err := s.getSource(r.Context(), c.tenant, sourceID)
+		if err != nil {
+			var ae *apiError
+			if errors.As(err, &ae) {
+				return badRequest("source %q does not exist", sourceID)
+			}
+			return err
+		}
+		if src.Kind != "push" {
+			return badRequest("connector tokens are for push sources only")
+		}
+		t.SourceID = src.ID
+	}
+	if kind != model.User && principal != "" {
+		return badRequest("only user tokens take a principal")
+	}
+	if kind != model.Connector && sourceID != "" {
+		return badRequest("only connector tokens take a source_id")
+	}
+	tok, secret, err := s.Engine.Store.CreateToken(r.Context(), t)
+	if err != nil {
+		return err
+	}
+	tok.TenantID = c.tenant
+	writeJSON(w, http.StatusCreated, createdToken{Token: tok, Secret: secret})
+	return nil
+}
+
+func (s *server) revokeToken(w http.ResponseWriter, r *http.Request, c *caller) error {
+	err := s.Engine.Store.RevokeToken(r.Context(), c.tenant, r.PathValue("id"))
+	if errors.Is(err, store.ErrNotFound) {
+		return notFound("token")
+	}
+	if err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func validSecretName(name string) bool {
+	if name == "" || len(name) > 100 {
+		return false
+	}
+	for _, r := range name {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *server) listSecrets(w http.ResponseWriter, r *http.Request, c *caller) error {
+	names, err := s.Engine.Store.SecretNames(r.Context(), c.tenant)
+	if err != nil {
+		return err
+	}
+	if names == nil {
+		names = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"secrets": names})
+	return nil
+}
+
+type secretBody struct {
+	Value string `json:"value"`
+}
+
+// putSecret stores a value for "secret:NAME" references. Values are
+// write-only: no route returns them.
+func (s *server) putSecret(w http.ResponseWriter, r *http.Request, c *caller) error {
+	name := r.PathValue("name")
+	if !validSecretName(name) {
+		return badRequest("secret names use letters, digits, - and _, up to 100")
+	}
+	var body secretBody
+	if err := decode(r, &body, true); err != nil {
+		return err
+	}
+	if body.Value == "" {
+		return badRequest("value is required")
+	}
+	err := s.Secrets.Put(r.Context(), c.tenant, name, body.Value)
+	if errors.Is(err, secrets.ErrNoKey) {
+		return newError(http.StatusConflict, "secrets_disabled", "stored secrets are disabled on this server (no master key)")
+	}
+	if err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func (s *server) deleteSecret(w http.ResponseWriter, r *http.Request, c *caller) error {
+	name := r.PathValue("name")
+	if !validSecretName(name) {
+		return notFound("secret")
+	}
+	err := s.Engine.Store.DeleteSecret(r.Context(), c.tenant, name)
+	if errors.Is(err, store.ErrNotFound) {
+		return notFound("secret")
+	}
+	if err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}

@@ -1,0 +1,22 @@
+{
+  "label": "postgres-pgvector",
+  "note": "release build; Postgres 16 store + full-text + pgvector 0.6.0 HNSW (no iterative scan) on the same machine; offline hashing embedder (384 dims), no embeddings API",
+  "dataset": "sample+20000 distractors",
+  "documents": 20036,
+  "queries": 14,
+  "source_id": "src_2302bde986adbfe3",
+  "push_seconds": 166.86,
+  "docs_per_second": 120.1,
+  "recall@10": 0.3214,
+  "recall@50": 0.6071,
+  "mrr@10": 0.1399,
+  "ndcg@10": 0.1728,
+  "permission_checks": 70,
+  "permission_leaks": 0,
+  "leak_examples": [],
+  "permitted_recall@10": 0.5625,
+  "search_ms_p50": 43.9,
+  "search_ms_p95": 87.4,
+  "search_ms_max": 130.5,
+  "searches": 84
+}
