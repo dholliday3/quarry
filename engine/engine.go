@@ -6,9 +6,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -43,6 +45,46 @@ type dimsEnsurer interface {
 	EnsureDims(ctx context.Context, dims int) error
 }
 
+// ErrGroupNamespace is returned when a source reports members of a group
+// in a namespace it does not own.
+var ErrGroupNamespace = errors.New("group namespace not owned by this source")
+
+// builtinNamespaces are the group namespaces built-in connectors own.
+var builtinNamespaces = map[string][]string{
+	"slack":         {"slack"},
+	"google_drive":  {"google"},
+	"google_groups": {"google"},
+}
+
+// MayDefineGroup reports whether src may set the members of group. A
+// source owns its kind's namespace (slack, google), the namespaces its
+// config lists in "group_namespaces", and, unless that is a built-in
+// namespace, the namespace named like the source. Without this, any push
+// source could add someone to a private Slack channel's group.
+func MayDefineGroup(src model.Source, group string) bool {
+	parts := strings.SplitN(group, ":", 3)
+	if len(parts) != 3 || parts[0] != "group" || parts[1] == "" || parts[2] == "" {
+		return false
+	}
+	ns := parts[1]
+	if slices.Contains(builtinNamespaces[src.Kind], ns) {
+		return true
+	}
+	var cfg struct {
+		GroupNamespaces []string `json:"group_namespaces"`
+	}
+	json.Unmarshal(src.Config, &cfg)
+	if slices.Contains(cfg.GroupNamespaces, ns) {
+		return true
+	}
+	for _, owned := range builtinNamespaces {
+		if slices.Contains(owned, ns) {
+			return false
+		}
+	}
+	return ns == src.Name
+}
+
 // Stats counts what applying events changed.
 type Stats struct {
 	Upserted  int `json:"upserted"`
@@ -50,6 +92,9 @@ type Stats struct {
 	Deleted   int `json:"deleted"`
 	Groups    int `json:"groups"`
 	People    int `json:"people"`
+	// Failed counts documents that could not be written; any older copy
+	// was removed so stale text or permissions do not linger.
+	Failed int `json:"failed,omitempty"`
 }
 
 func (s *Stats) Add(o Stats) {
@@ -58,6 +103,7 @@ func (s *Stats) Add(o Stats) {
 	s.Deleted += o.Deleted
 	s.Groups += o.Groups
 	s.People += o.People
+	s.Failed += o.Failed
 }
 
 // Apply applies events in order for one source.
@@ -74,9 +120,10 @@ func (e *Engine) Apply(ctx context.Context, f store.Fence, tenantID, sourceID st
 		if len(pending) == 0 {
 			return nil
 		}
-		up, same, err := e.upsert(ctx, f, src, pending)
+		up, same, failed, err := e.upsert(ctx, f, src, pending)
 		st.Upserted += up
 		st.Unchanged += same
+		st.Failed += failed
 		pending = pending[:0]
 		clear(queued)
 		return err
@@ -114,6 +161,9 @@ func (e *Engine) Apply(ctx context.Context, f store.Fence, tenantID, sourceID st
 		case connector.Group:
 			if !acl.IsGroup(ev.Group) {
 				return st, fmt.Errorf("group event names %q, which is not a group token", ev.Group)
+			}
+			if !MayDefineGroup(src, ev.Group) {
+				return st, fmt.Errorf("%w: %s sources may not set members of %q", ErrGroupNamespace, src.Kind, ev.Group)
 			}
 			err = e.Store.SetGroup(ctx, f, tenantID, sourceID, ev.Group, ev.Members)
 			st.Groups++
@@ -162,13 +212,13 @@ func sameStrings(a, b []string) bool {
 	return true
 }
 
-func (e *Engine) upsert(ctx context.Context, f store.Fence, src model.Source, docs []connector.Document) (upserted, unchanged int, err error) {
+func (e *Engine) upsert(ctx context.Context, f store.Fence, src model.Source, docs []connector.Document) (upserted, unchanged, failed int, err error) {
 	tenantID, sourceID := src.TenantID, src.ID
 	preps := make([]prepared, 0, len(docs))
 	ids := make([]string, 0, len(docs))
 	for _, d := range docs {
 		if strings.TrimSpace(d.ExternalID) == "" {
-			return upserted, unchanged, errors.New("document has no external_id")
+			return upserted, unchanged, failed, errors.New("document has no external_id")
 		}
 		text := d.Text
 		if text == "" && d.File != nil {
@@ -181,6 +231,7 @@ func (e *Engine) upsert(ctx context.Context, f store.Fence, src model.Source, do
 		} else {
 			text = parse.Normalize(text)
 		}
+		d.Title, d.URL, d.Author = noNUL(d.Title), noNUL(d.URL), noNUL(d.Author)
 		title := strings.TrimSpace(d.Title)
 		if title == "" {
 			title = d.ExternalID
@@ -196,7 +247,7 @@ func (e *Engine) upsert(ctx context.Context, f store.Fence, src model.Source, do
 	}
 	states, err := e.Store.DocStates(ctx, ids)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	var texts []string
 	for i := range preps {
@@ -216,11 +267,11 @@ func (e *Engine) upsert(ctx context.Context, f store.Fence, src model.Source, do
 	var vectors [][]float32
 	if len(texts) > 0 {
 		if vectors, err = e.Embedder.EmbedPassages(ctx, texts); err != nil {
-			return 0, 0, fmt.Errorf("embed: %w", err)
+			return 0, 0, 0, fmt.Errorf("embed: %w", err)
 		}
 		if d, ok := e.Index.(dimsEnsurer); ok && len(vectors) > 0 {
 			if err := d.EnsureDims(ctx, len(vectors[0])); err != nil {
-				return 0, 0, err
+				return 0, 0, 0, err
 			}
 		}
 	}
@@ -232,7 +283,7 @@ func (e *Engine) upsert(ctx context.Context, f store.Fence, src model.Source, do
 			unchanged++
 		case "acl":
 			if err := e.Store.SetACL(ctx, f, tenantID, p.doc.ID, p.doc.ACL); err != nil {
-				return upserted, unchanged, err
+				return upserted, unchanged, failed, err
 			}
 			upserted++
 		case "new":
@@ -249,20 +300,52 @@ func (e *Engine) upsert(ctx context.Context, f store.Fence, src model.Source, do
 			writes = append(writes, store.DocumentWrite{Doc: p.doc, Passages: passages})
 		}
 	}
+	written, failed, err := e.write(ctx, f, src, writes)
+	return upserted + written, unchanged, failed, err
+}
+
+// write stores documents, in one transaction when the backend can. If that
+// fails, each document is written alone, and a document that still fails is
+// removed and counted, so one bad item cannot stall a source's sync (and its
+// deletions and permission changes) forever.
+func (e *Engine) write(ctx context.Context, f store.Fence, src model.Source, writes []store.DocumentWrite) (int, int, error) {
+	if len(writes) == 0 {
+		return 0, 0, nil
+	}
 	if bw, ok := e.Store.(store.BatchWriter); ok {
-		if err := bw.PutDocuments(ctx, f, writes, e.Embedder.Model()); err != nil {
-			return upserted, unchanged, err
+		err := bw.PutDocuments(ctx, f, writes, e.Embedder.Model())
+		if err == nil {
+			return len(writes), 0, nil
 		}
-	} else {
-		for _, w := range writes {
-			if err := e.Store.PutDocument(ctx, f, w.Doc, w.Passages, e.Embedder.Model()); err != nil {
-				return upserted, unchanged, err
-			}
+		if fatal(ctx, err) {
+			return 0, 0, err
 		}
 	}
-	upserted += len(writes)
-	return upserted, unchanged, nil
+	written, failed := 0, 0
+	for _, w := range writes {
+		err := e.Store.PutDocument(ctx, f, w.Doc, w.Passages, e.Embedder.Model())
+		if err == nil {
+			written++
+			continue
+		}
+		if fatal(ctx, err) {
+			return written, failed, err
+		}
+		failed++
+		e.Log.Warn("could not store a document; removing any older copy", "source", src.ID, "external_id", w.Doc.ExternalID, "error", err)
+		if _, err := e.Store.DeleteDocuments(ctx, f, src.TenantID, src.ID, []string{w.Doc.ExternalID}); err != nil {
+			return written, failed, err
+		}
+	}
+	return written, failed, nil
 }
+
+// fatal errors stop a sync rather than skipping a document.
+func fatal(ctx context.Context, err error) bool {
+	return ctx.Err() != nil || errors.Is(err, store.ErrFenced) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+func noNUL(s string) string { return strings.ReplaceAll(s, "\x00", "") }
 
 // Principal expands a person to the ACL tokens they hold.
 func (e *Engine) Principal(ctx context.Context, tenantID, email string) (acl.Principal, error) {
@@ -326,6 +409,8 @@ func (e *Engine) Search(ctx context.Context, tenantID string, p acl.Principal, r
 	if m, ok := e.Embedder.(embed.MinSimilarity); ok {
 		q.MinSimilarity = m.MinSimilarity()
 	}
+	r.Query = noNUL(r.Query)
+	q.Text = r.Query
 	if strings.TrimSpace(r.Query) == "" {
 		return []Result{}, nil
 	}
@@ -347,20 +432,36 @@ func (e *Engine) Search(ctx context.Context, tenantID string, p acl.Principal, r
 		q.Limit = max(q.Limit, rerankCandidate)
 	}
 	page := q.Limit
+	prev := -1
 	for {
 		hits, err := e.Index.Search(ctx, q)
 		if err != nil {
 			return nil, err
 		}
-		exhausted := len(hits) < q.Limit
+		// An index may return fewer than asked even when more exist (as
+		// Typesense's hybrid does), so only a list that stopped growing, or
+		// the cap, means there is nothing more to find.
+		exhausted := len(hits) == prev || len(hits) < q.Limit*3/4 || q.Limit >= maxCandidates
+		prev = len(hits)
 		hits, docs := bestPerDocument(hits)
 		if docs >= r.Limit || exhausted {
-			return e.results(ctx, tenantID, p, r, hits[:min(page, len(hits))])
+			hits = hits[:min(page, len(hits))]
+			if q.Mode == search.Keyword {
+				// BM25 scores depend on every passage in the index, including
+				// ones this caller cannot see; return ranks instead.
+				for i := range hits {
+					hits[i].Score = 1 / float64(search.RRFK+i+1)
+				}
+			}
+			return e.results(ctx, tenantID, p, r, hits)
 		}
 		// One long document filled the list; look further for the others.
-		q.Limit *= 4
+		q.Limit = min(q.Limit*4, maxCandidates)
 	}
 }
+
+// maxCandidates caps how many passages one search asks the index for.
+const maxCandidates = 2000
 
 // bestPerDocument keeps each document's best passages, in order, and counts
 // the documents.

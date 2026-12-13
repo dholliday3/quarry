@@ -10,6 +10,7 @@ import (
 
 	"github.com/dholliday3/quarry/acl"
 	"github.com/dholliday3/quarry/connector"
+	"github.com/dholliday3/quarry/engine"
 	"github.com/dholliday3/quarry/model"
 	"github.com/dholliday3/quarry/store"
 )
@@ -222,6 +223,12 @@ func (s *server) push(w http.ResponseWriter, r *http.Request, c *caller) error {
 	if c.kind == model.Connector {
 		if err := onlyOwnGroups(src, events); err != nil {
 			return err
+		}
+	}
+	for _, ev := range events {
+		if g, ok := ev.(connector.Group); ok && !engine.MayDefineGroup(src, g.Group) {
+			return newError(http.StatusForbidden, "group_not_owned",
+				fmt.Sprintf("this source may not set members of %q; an admin can list its namespace in the source's group_namespaces", g.Group))
 		}
 	}
 

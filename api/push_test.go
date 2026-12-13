@@ -194,8 +194,12 @@ func TestConnectorTokenCannotGrantAccessToAnotherSource(t *testing.T) {
 	if got := en.titles(en.service, "eve@acme.com", "walrus"); has(got, "Salary bands") || has(got, "Walrus page") {
 		t.Errorf("a refused push was applied: eve finds %v", got)
 	}
-	// An admin may say who is in any group: a folder has no directory of its own.
-	en.must(en.do("POST", "/v1/sources/"+en.wiki+"/documents", en.admin, nil, map[string]any{"groups": []any{map[string]any{"group": "group:hr:all", "members": []string{"eve@acme.com"}}}}), 200, nil)
+	// Even an admin's push may only set groups its source owns; the hr
+	// source owns group:hr:, and an admin can grant others in config.
+	if r := en.do("POST", "/v1/sources/"+en.wiki+"/documents", en.admin, nil, map[string]any{"groups": []any{map[string]any{"group": "group:hr:all", "members": []string{"eve@acme.com"}}}}); r.status != 403 {
+		t.Errorf("admin push into another source's namespace: %d %s", r.status, r.body)
+	}
+	en.must(en.do("POST", "/v1/sources/"+hr.ID+"/documents", en.admin, nil, map[string]any{"groups": []any{map[string]any{"group": "group:hr:all", "members": []string{"eve@acme.com"}}}}), 200, nil)
 	if got := en.titles(en.service, "eve@acme.com", "walrus"); !has(got, "Salary bands") {
 		t.Errorf("after an admin added her, eve finds %v", got)
 	}

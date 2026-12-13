@@ -76,3 +76,29 @@ func TestNormalizeCapsAndCollapses(t *testing.T) {
 		t.Fatal("not capped")
 	}
 }
+
+func TestNULAndUTF16(t *testing.T) {
+	if got, _ := Extract("a.txt", []byte("a\x00b")); got != "ab" {
+		t.Fatalf("got %q", got)
+	}
+	le := []byte{0xFF, 0xFE, 'h', 0, 'i', 0}
+	if got, _ := Extract("u.txt", le); got != "hi" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestXlsxSharedStringExpansionIsCapped(t *testing.T) {
+	big := strings.Repeat("x", 64<<10)
+	var cells strings.Builder
+	for range 8000 {
+		cells.WriteString(`<c t="s"><v>0</v></c>`)
+	}
+	doc := zipOf(t, map[string]string{
+		"xl/sharedStrings.xml":     `<sst><si><t>` + big + `</t></si></sst>`,
+		"xl/worksheets/sheet1.xml": `<worksheet><sheetData><row>` + cells.String() + `</row></sheetData></worksheet>`,
+	})
+	got, err := Extract("bomb.xlsx", doc)
+	if err != nil || len(got) > MaxTextBytes {
+		t.Fatalf("len %d err %v", len(got), err)
+	}
+}

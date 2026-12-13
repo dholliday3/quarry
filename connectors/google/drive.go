@@ -59,7 +59,7 @@ type driveConfig struct {
 	Admin    string   `json:"admin"`
 }
 
-const fileFields = "id,name,mimeType,modifiedTime,webViewLink,size,trashed,owners(emailAddress,displayName),permissions(type,emailAddress,domain)"
+const fileFields = "id,name,mimeType,modifiedTime,webViewLink,size,trashed,owners(emailAddress,displayName),permissions(type,emailAddress,domain,allowFileDiscovery)"
 
 // NewDrive is the google_drive Factory.
 func NewDrive(config json.RawMessage, env connector.Env) (connector.Connector, error) {
@@ -165,7 +165,7 @@ func noToken(err error) bool {
 func (d *Drive) listPermissions(ctx context.Context, srv *drive.Service, id string) ([]*drive.Permission, error) {
 	var out []*drive.Permission
 	err := srv.Permissions.List(id).SupportsAllDrives(true).PageSize(100).
-		Fields("nextPageToken,permissions(type,emailAddress,domain)").
+		Fields("nextPageToken,permissions(type,emailAddress,domain,allowFileDiscovery)").
 		Pages(ctx, func(p *drive.PermissionList) error {
 			out = append(out, p.Permissions...)
 			return nil
@@ -222,12 +222,17 @@ func aclFor(subject string, perms []*drive.Permission) []string {
 			if p.EmailAddress != "" {
 				out = append(out, acl.Group("google", acl.NormalizeEmail(p.EmailAddress)))
 			}
+		// A link-only share ("anyone with the link") lets people open a file
+		// they were sent, not find it; only discoverable shares widen who
+		// can search for it.
 		case "domain":
-			if p.Domain != "" {
+			if p.Domain != "" && p.AllowFileDiscovery {
 				out = append(out, acl.Domain(p.Domain))
 			}
 		case "anyone":
-			out = append(out, acl.Public)
+			if p.AllowFileDiscovery {
+				out = append(out, acl.Public)
+			}
 		}
 	}
 	if len(out) == 0 && subject != "" {

@@ -8,17 +8,20 @@ import (
 	"strings"
 	"testing"
 
+	"google.golang.org/api/drive/v3"
+
 	"github.com/dholliday3/quarry/acl"
 	"github.com/dholliday3/quarry/connector"
 	"github.com/dholliday3/quarry/connector/conformance"
 )
 
+// perm is a Drive permission; domain and anyone shares are discoverable.
 func perm(kind, value string) map[string]any {
 	if kind == "domain" {
-		return map[string]any{"type": kind, "domain": value}
+		return map[string]any{"type": kind, "domain": value, "allowFileDiscovery": true}
 	}
 	if kind == "anyone" {
-		return map[string]any{"type": kind}
+		return map[string]any{"type": kind, "allowFileDiscovery": true}
 	}
 	return map[string]any{"type": kind, "emailAddress": value}
 }
@@ -301,5 +304,16 @@ func TestConfig(t *testing.T) {
 	}
 	if err := ok("groups", map[string]any{"access_token": "x", "admin": "a@acme.com"}, strict); err == nil {
 		t.Error("groups with an access token should be refused")
+	}
+}
+
+func TestLinkOnlySharesDoNotWidenSearch(t *testing.T) {
+	got := aclFor("me@acme.com", []*drive.Permission{
+		{Type: "user", EmailAddress: "ana@acme.com"},
+		{Type: "anyone"},
+		{Type: "domain", Domain: "acme.com"},
+	})
+	if strings.Join(got, ",") != "user:ana@acme.com" {
+		t.Fatalf("link-only shares widened the ACL: %v", got)
 	}
 }

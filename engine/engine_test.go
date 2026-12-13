@@ -12,6 +12,7 @@ import (
 	"github.com/dholliday3/quarry/embed"
 	"github.com/dholliday3/quarry/engine"
 	"github.com/dholliday3/quarry/internal/testenv"
+	"github.com/dholliday3/quarry/model"
 	"github.com/dholliday3/quarry/search"
 	"github.com/dholliday3/quarry/store"
 )
@@ -34,9 +35,9 @@ func TestSearchRespectsPermissionsInEveryMode(t *testing.T) {
 	src := testenv.Source(t, e, "push", "docs")
 	_, err := e.Apply(ctx, store.Fence{}, testenv.Tenant, src.ID, []connector.Event{
 		doc("1", "Travel policy", "Book economy flights for travel under six hours.", acl.Public),
-		doc("2", "Salary bands", "Engineering salary bands for travel staff.", "group:hr:all"),
+		doc("2", "Salary bands", "Engineering salary bands for travel staff.", "group:docs:hr"),
 		doc("3", "Ana's notes", "Flights to Lisbon for the offsite travel.", "user:ana@example.com"),
-		connector.Group{Group: "group:hr:all", Members: []string{"Hana@Example.com"}},
+		connector.Group{Group: "group:docs:hr", Members: []string{"Hana@Example.com"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -286,5 +287,47 @@ func TestKeywordSearchLooksForTheWordsAskedAndTitles(t *testing.T) {
 		if err != nil || titles(rs) != want {
 			t.Errorf("%q found %q, want %q (%v)", query, titles(rs), want, err)
 		}
+	}
+}
+
+func TestSourcesOnlySetMembersOfTheirOwnGroups(t *testing.T) {
+	e := testenv.Engine(t)
+	ctx := context.Background()
+	wiki := testenv.Source(t, e, "push", "wiki")
+	for _, g := range []string{"group:slack:C0PRIVATE", "group:google:board@acme.com", "group:other:x"} {
+		if _, err := e.Apply(ctx, store.Fence{}, testenv.Tenant, wiki.ID, []connector.Event{
+			connector.Group{Group: g, Members: []string{"dev@acme.com"}},
+		}); !errors.Is(err, engine.ErrGroupNamespace) {
+			t.Errorf("%s: got %v", g, err)
+		}
+	}
+	if _, err := e.Apply(ctx, store.Fence{}, testenv.Tenant, wiki.ID, []connector.Event{
+		connector.Group{Group: "group:wiki:eng", Members: []string{"dev@acme.com"}},
+	}); err != nil {
+		t.Fatalf("a source owns its own namespace: %v", err)
+	}
+	slack := model.Source{Kind: "slack", Name: "slack"}
+	if !engine.MayDefineGroup(slack, "group:slack:C1") || engine.MayDefineGroup(slack, "group:google:x@y") {
+		t.Fatal("built-in kinds own their namespace only")
+	}
+	listed := model.Source{Kind: "push", Name: "hris", Config: []byte(`{"group_namespaces":["files"]}`)}
+	if !engine.MayDefineGroup(listed, "group:files:finance") {
+		t.Fatal("an admin can grant a namespace in config")
+	}
+}
+
+func TestNULsAreStrippedAndOneBadDocumentDoesNotStallTheBatch(t *testing.T) {
+	e := testenv.Engine(t)
+	ctx := context.Background()
+	src := testenv.Source(t, e, "push", "docs")
+	st, err := e.Apply(ctx, store.Fence{}, testenv.Tenant, src.ID, []connector.Event{
+		doc("1", "No\x00tes", "a\x00b travel", acl.Public),
+		doc("2", "Fine", "travel too", acl.Public),
+	})
+	if err != nil || st.Upserted != 2 {
+		t.Fatalf("%+v %v", st, err)
+	}
+	if rs, err := e.Search(ctx, testenv.Tenant, acl.Anonymous(), engine.Request{Query: "\x00travel", Mode: search.Keyword}); err != nil || len(rs) != 2 {
+		t.Fatalf("query with NUL: %v %v", titles(rs), err)
 	}
 }
