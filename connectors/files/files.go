@@ -326,11 +326,12 @@ func (c *Connector) NextBatch(ctx context.Context, cursor string) (connector.Bat
 		budget += int(e.size)
 		doc, err := c.document(root, e)
 		// Remember the file either way: an unreadable one is tried again
-		// when it changes, and stays listed so an older copy is kept.
+		// when it changes.
 		st.Files[e.rel] = now
 		if err != nil {
-			c.log.Warn("skipping a file that could not be read", "file", e.rel, "error", err)
-			continue
+			// Keeping the older copy would also keep its older ACL.
+			c.log.Warn("could not read a file; indexing its title only", "file", e.rel, "error", err)
+			doc = c.describe(e, "")
 		}
 		events = append(events, connector.Upsert{Doc: doc})
 	}
@@ -377,6 +378,10 @@ func (c *Connector) document(root *os.Root, e entry) (connector.Document, error)
 	if err != nil {
 		return connector.Document{}, err
 	}
+	return c.describe(e, text), nil
+}
+
+func (c *Connector) describe(e entry, text string) connector.Document {
 	d := connector.Document{
 		ExternalID: e.rel,
 		Title:      title(e.rel, text),
@@ -387,7 +392,7 @@ func (c *Connector) document(root *os.Root, e entry) (connector.Document, error)
 	if c.cfg.URLPrefix != "" {
 		d.URL = strings.TrimRight(c.cfg.URLPrefix, "/") + "/" + e.rel
 	}
-	return d, nil
+	return d
 }
 
 // title is a Markdown file's first "# " heading, else the file name.

@@ -21,6 +21,22 @@ import (
 // Batch is how many texts go in one request.
 const Batch = 64
 
+// maxBatchBytes keeps a request under OpenAI's 300,000 tokens: a token is at
+// least one byte.
+const maxBatchBytes = 300_000
+
+// batchEnd is where the request that starts at start ends.
+func batchEnd(texts []string, start int) int {
+	size := 0
+	for i := start; i < len(texts); i++ {
+		size += len(texts[i])
+		if i > start && (i-start == Batch || size > maxBatchBytes) {
+			return i
+		}
+	}
+	return len(texts)
+}
+
 type Embedder interface {
 	// Model names the model; vectors from different models never mix.
 	Model() string
@@ -108,7 +124,8 @@ type OpenAI struct {
 func (o *OpenAI) Model() string { return o.Name }
 
 func (o *OpenAI) EmbedQuery(ctx context.Context, text string) ([]float32, error) {
-	v, err := o.embed(ctx, []string{o.QueryPrefix + text})
+	// Someone is waiting: no retries, so the search can fall back to keywords.
+	v, err := o.embed(ctx, []string{o.QueryPrefix + text}, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -117,8 +134,9 @@ func (o *OpenAI) EmbedQuery(ctx context.Context, text string) ([]float32, error)
 
 func (o *OpenAI) EmbedPassages(ctx context.Context, texts []string) ([][]float32, error) {
 	out := make([][]float32, 0, len(texts))
-	for start := 0; start < len(texts); start += Batch {
-		batch := texts[start:min(start+Batch, len(texts))]
+	for start, end := 0, 0; start < len(texts); start = end {
+		end = batchEnd(texts, start)
+		batch := texts[start:end]
 		if o.PassagePrefix != "" {
 			p := make([]string, len(batch))
 			for i, t := range batch {
@@ -126,7 +144,7 @@ func (o *OpenAI) EmbedPassages(ctx context.Context, texts []string) ([][]float32
 			}
 			batch = p
 		}
-		v, err := o.embed(ctx, batch)
+		v, err := o.embed(ctx, batch, 3)
 		if err != nil {
 			return nil, err
 		}
@@ -135,7 +153,7 @@ func (o *OpenAI) EmbedPassages(ctx context.Context, texts []string) ([][]float32
 	return out, nil
 }
 
-func (o *OpenAI) embed(ctx context.Context, texts []string) ([][]float32, error) {
+func (o *OpenAI) embed(ctx context.Context, texts []string, retries int) ([][]float32, error) {
 	client := o.HTTP
 	if client == nil {
 		client = &http.Client{Timeout: 60 * time.Second}
@@ -156,7 +174,7 @@ func (o *OpenAI) embed(ctx context.Context, texts []string) ([][]float32, error)
 		}
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
 		resp.Body.Close()
-		if (resp.StatusCode == 429 || resp.StatusCode >= 500) && attempt < 3 {
+		if (resp.StatusCode == 429 || resp.StatusCode >= 500) && attempt < retries {
 			wait := time.Duration(1<<(attempt+1)) * time.Second
 			if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil {
 				wait = time.Duration(min(s, 30)) * time.Second

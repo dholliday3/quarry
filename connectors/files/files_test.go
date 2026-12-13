@@ -126,6 +126,21 @@ func TestSyncPermissionsAndChanges(t *testing.T) {
 		t.Errorf("anyone now finds %v", got)
 	}
 
+	// Locked down and replaced by something unreadable at once: the old text
+	// must not stay behind with the old permissions.
+	write(t, root, "leadership/plan.pdf", "not a pdf", 0)
+	write(t, root, "leadership/comp.docx", "not a docx", 0)
+	write(t, root, "leadership/.quarry-acl", "user:ceo@acme.com\n", 0)
+	_, cur, _ = s.Run(t, c, "files", cur)
+	for _, id := range []string{"leadership/plan.pdf", "leadership/comp.docx"} {
+		if d := s.Doc("files", id); d == nil || d.Text != "" || strings.Join(d.ACL, ",") != "user:ceo@acme.com" {
+			t.Errorf("%s should be indexed by title for the CEO only: %+v", id, d)
+		}
+	}
+	os.Remove(filepath.Join(root, "leadership/plan.pdf"))
+	os.Remove(filepath.Join(root, "leadership/comp.docx"))
+	_, cur, _ = s.Run(t, c, "files", cur)
+
 	// An empty .quarry-acl hides its folder: nobody may read it.
 	write(t, root, "leadership/.quarry-acl", "# nobody\n", 0)
 	st, _, _ = s.Run(t, c, "files", cur)
