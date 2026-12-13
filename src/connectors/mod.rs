@@ -6,6 +6,7 @@
 //! cursor after every batch, so an interrupted sync resumes where it stopped.
 
 pub mod files;
+pub mod google;
 pub mod http;
 pub mod slack;
 
@@ -58,9 +59,17 @@ pub fn build(source: &Source) -> Result<Box<dyn Connector>> {
         "slack" => Ok(Box::new(slack::SlackConnector::from_config(
             &source.config,
         )?)),
+        "google_drive" => Ok(Box::new(google::DriveConnector::from_config(
+            &source.config,
+        )?)),
+        "google_groups" => Ok(Box::new(google::GroupsConnector::from_config(
+            &source.config,
+        )?)),
         // Documents arrive through the push API; there is nothing to pull.
         "push" => Ok(Box::new(NoopConnector)),
-        other => bail!("unknown source kind {other:?}; expected files, slack or push"),
+        other => bail!(
+            "unknown source kind {other:?}; expected files, slack, google_drive, google_groups or push"
+        ),
     }
 }
 
