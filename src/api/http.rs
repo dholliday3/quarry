@@ -55,6 +55,7 @@ pub async fn list_sources(
         let mut v = json!({
             "id": s.id, "kind": s.kind, "name": s.name, "documents": count,
             "last_sync_at": s.last_sync_at, "last_error": s.last_error,
+            "syncing": state.engine.running_syncs.lock().expect("running syncs").contains(&s.id),
         });
         if admin {
             v["config"] = s.config;

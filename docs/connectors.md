@@ -76,8 +76,8 @@ error instead.
 4. Add an adapter to `tests/conformance` (below) and a test line.
 
 `tests/conformance/example.rs` is a complete example for a made-up "Notes"
-service with a changes API: about 60 lines for the connector, plus its fake
-service and adapter. It also shows a failed run resuming from the last batch.
+service with a changes API: the connector itself is short, and the file also holds
+its fake service and adapter. It also shows a failed run resuming from the last batch.
 
 ## Writing a connector in another language: the push API
 
@@ -110,8 +110,8 @@ Two ways to run a push connector:
   documents): on each run, send the groups, every document in pages, then
   `retain` with every id. Quarry skips unchanged documents, so a run with no
   changes costs one comparison per document.
-  `examples/push-connector/push_connector.py` does this in about 60 lines
-  of standard-library Python.
+  `examples/push-connector/push_connector.py` does this with only
+  Python's standard library.
 - **Incremental**: keep your own cursor, send only changed documents and
   `delete` for removed ones. Send a full-state run now and then to catch
   anything missed.

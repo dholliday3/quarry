@@ -394,7 +394,11 @@ impl Store {
     pub fn finish_sync(&self, source_id: &str, error: Option<&str>) -> Result<()> {
         self.conn().execute(
             "UPDATE sources SET last_sync_at = ?2, last_error = ?3 WHERE id = ?1",
-            params![source_id, now_rfc3339(), error],
+            params![
+                source_id,
+                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                error
+            ],
         )?;
         Ok(())
     }

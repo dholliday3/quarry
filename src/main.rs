@@ -88,6 +88,8 @@ async fn main() -> Result<()> {
             tracing_subscriber::EnvFilter::try_from_env("QUARRY_LOG")
                 .unwrap_or_else(|_| "quarry=info".into()),
         )
+        // Logs go to stderr, so a command's output (a token, a report) can be piped.
+        .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse();
     let mut config = Config::from_env();
