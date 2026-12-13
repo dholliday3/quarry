@@ -1,0 +1,22 @@
+{
+  "label": "postgres-pgvector-sample",
+  "note": "release build; sample only; offline hashing embedder; pgvector 0.6.0",
+  "dataset": "sample",
+  "documents": 36,
+  "queries": 14,
+  "source_id": "src_cb7767ad2e85d2f2",
+  "push_seconds": 0.27,
+  "docs_per_second": 131.1,
+  "recall@10": 1.0,
+  "recall@50": 1.0,
+  "mrr@10": 0.9048,
+  "ndcg@10": 0.9286,
+  "permission_checks": 70,
+  "permission_leaks": 0,
+  "leak_examples": [],
+  "permitted_recall@10": 1.0,
+  "search_ms_p50": 19.9,
+  "search_ms_p95": 27.4,
+  "search_ms_max": 32.4,
+  "searches": 84
+}

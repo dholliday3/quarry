@@ -1,0 +1,22 @@
+{
+  "label": "sqlite-local-sample",
+  "note": "release build; sample only; offline hashing embedder",
+  "dataset": "sample",
+  "documents": 36,
+  "queries": 14,
+  "source_id": "src_695b453e55053ae0",
+  "push_seconds": 0.04,
+  "docs_per_second": 857.6,
+  "recall@10": 1.0,
+  "recall@50": 1.0,
+  "mrr@10": 0.7857,
+  "ndcg@10": 0.8338,
+  "permission_checks": 70,
+  "permission_leaks": 0,
+  "leak_examples": [],
+  "permitted_recall@10": 1.0,
+  "search_ms_p50": 1.0,
+  "search_ms_p95": 1.5,
+  "search_ms_max": 2.1,
+  "searches": 84
+}

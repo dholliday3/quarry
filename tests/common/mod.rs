@@ -46,8 +46,10 @@ pub async fn fresh_database_url() -> Option<String> {
     // The vector extension lives in `public`, shared by every test schema.
     client
         .batch_execute(&format!(
-            "SELECT pg_advisory_lock(7); CREATE EXTENSION IF NOT EXISTS vector SCHEMA public;
-             SELECT pg_advisory_unlock(7); CREATE SCHEMA {schema};"
+            // The same lock the index migration takes, so the two never race.
+            "BEGIN; SELECT pg_advisory_xact_lock({}); CREATE EXTENSION IF NOT EXISTS vector SCHEMA public;
+             COMMIT; CREATE SCHEMA {schema};",
+            0x5175_6172_7279_0002_i64
         ))
         .await
         .expect("prepare a test schema");
