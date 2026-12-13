@@ -94,9 +94,29 @@ func versionAtLeast(v string, major, minor int) bool {
 	return a > major || (a == major && b >= minor)
 }
 
+// pgvector's limits on what an HNSW index holds and how wide it searches.
+const (
+	maxVectorDims  = 2000
+	maxHalfvecDims = 4000
+	maxEfSearch    = 1000
+)
+
+// vectorType is the type embeddings of this size are indexed and compared
+// as: halfvec when they are too long for a vector index. It must be the same
+// in the index and the query, or Postgres will not use the index.
+func vectorType(dims int) string {
+	if dims > maxVectorDims && dims <= maxHalfvecDims {
+		return "halfvec"
+	}
+	return "vector"
+}
+
 func createVectorIndex(ctx context.Context, tx pgx.Tx, dims int) error {
-	_, err := tx.Exec(ctx, fmt.Sprintf(`CREATE INDEX IF NOT EXISTS passages_hnsw_%d ON passages
-		USING hnsw ((embedding::vector(%d)) vector_cosine_ops) WHERE dims = %d`, dims, dims, dims))
+	if dims > maxHalfvecDims {
+		return nil // searched exactly
+	}
+	_, err := tx.Exec(ctx, fmt.Sprintf(`CREATE INDEX IF NOT EXISTS passages_hnsw_%[1]d ON passages
+		USING hnsw ((embedding::%[2]s(%[1]d)) %[2]s_cosine_ops) WHERE dims = %[1]d`, dims, vectorType(dims)))
 	return err
 }
 
@@ -195,7 +215,7 @@ func (ix *Index) vector(ctx context.Context, q search.Query, n int) ([]search.Hi
 	dims := len(q.Vector)
 	var hits []search.Hit
 	err := pgx.BeginFunc(ctx, ix.pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, fmt.Sprintf(`SET LOCAL hnsw.ef_search = %d`, max(ix.EfSearch, n))); err != nil {
+		if _, err := tx.Exec(ctx, fmt.Sprintf(`SET LOCAL hnsw.ef_search = %d`, min(max(ix.EfSearch, n), maxEfSearch))); err != nil {
 			return err
 		}
 		if ix.iterative {
@@ -203,14 +223,13 @@ func (ix *Index) vector(ctx context.Context, q search.Query, n int) ([]search.Hi
 				return err
 			}
 		}
-		sql := fmt.Sprintf(`SELECT id, document_id, score FROM (
-				SELECT id, document_id, 1 - (embedding::vector(%[1]d) <=> $1) AS score,
-					embedding::vector(%[1]d) <=> $1 AS distance
+		sql := fmt.Sprintf(`SELECT id, document_id, 1 - distance FROM (
+				SELECT id, document_id, embedding::%[2]s(%[1]d) <=> $1::vector::%[2]s(%[1]d) AS distance
 				FROM passages
 				WHERE dims = %[1]d AND model = $2 AND tenant_id = $3 AND acl && $4
 				  AND ($5::text[] IS NULL OR source_id = ANY($5))
-				ORDER BY embedding::vector(%[1]d) <=> $1 LIMIT $6
-			) t ORDER BY distance`, dims)
+				ORDER BY embedding::%[2]s(%[1]d) <=> $1::vector::%[2]s(%[1]d) LIMIT $6
+			) t ORDER BY distance`, dims, vectorType(dims))
 		var err error
 		hits, err = collect(tx.Query(ctx, sql, pgvector.NewVector(q.Vector), q.Model, q.TenantID, q.Tokens, sources(q), n))
 		return err

@@ -69,6 +69,7 @@ func (e *Engine) Apply(ctx context.Context, f store.Fence, tenantID, sourceID st
 	}
 	// Upserts in a row are written together so their embeddings batch.
 	var pending []connector.Document
+	queued := map[string]bool{}
 	flush := func() error {
 		if len(pending) == 0 {
 			return nil
@@ -77,10 +78,19 @@ func (e *Engine) Apply(ctx context.Context, f store.Fence, tenantID, sourceID st
 		st.Upserted += up
 		st.Unchanged += same
 		pending = pending[:0]
+		clear(queued)
 		return err
 	}
 	for _, ev := range events {
 		if u, ok := ev.(connector.Upsert); ok {
+			// A second version of a document must be compared with the first
+			// one stored, not with what was there before both.
+			if queued[u.Doc.ExternalID] {
+				if err := flush(); err != nil {
+					return st, err
+				}
+			}
+			queued[u.Doc.ExternalID] = true
 			pending = append(pending, u.Doc)
 			if len(pending) >= embed.Batch {
 				if err := flush(); err != nil {
@@ -164,8 +174,9 @@ func (e *Engine) upsert(ctx context.Context, f store.Fence, src model.Source, do
 		if text == "" && d.File != nil {
 			text, err = parse.Extract(d.File.Name, d.File.Content)
 			if err != nil {
-				e.Log.Warn("skipping unreadable file", "source", sourceID, "external_id", d.ExternalID, "error", err)
-				continue
+				// Keeping the older copy would also keep its older ACL.
+				e.Log.Warn("could not read a file; indexing its title only", "source", sourceID, "external_id", d.ExternalID, "error", err)
+				text = ""
 			}
 		} else {
 			text = parse.Normalize(text)
@@ -307,21 +318,49 @@ func (e *Engine) Search(ctx context.Context, tenantID string, p acl.Principal, r
 	}
 	if r.Mode != search.Keyword {
 		v, err := e.Embedder.EmbedQuery(ctx, r.Query)
-		if err != nil {
+		switch {
+		case err == nil:
+			q.Vector = v
+		case r.Mode == search.Hybrid && ctx.Err() == nil:
+			e.Log.Warn("query embedding failed; using keyword results only", "error", err)
+			q.Mode = search.Keyword
+		default:
 			return nil, fmt.Errorf("embed query: %w", err)
 		}
-		q.Vector = v
 	}
 	// Enough passages that several per document still fill the page.
 	q.Limit = r.Limit * 3
 	if e.Reranker != nil {
 		q.Limit = max(q.Limit, rerankCandidate)
 	}
-	hits, err := e.Index.Search(ctx, q)
-	if err != nil {
-		return nil, err
+	page := q.Limit
+	for {
+		hits, err := e.Index.Search(ctx, q)
+		if err != nil {
+			return nil, err
+		}
+		exhausted := len(hits) < q.Limit
+		hits, docs := bestPerDocument(hits)
+		if docs >= r.Limit || exhausted {
+			return e.results(ctx, tenantID, p, r, hits[:min(page, len(hits))])
+		}
+		// One long document filled the list; look further for the others.
+		q.Limit *= 4
 	}
-	return e.results(ctx, tenantID, p, r, hits)
+}
+
+// bestPerDocument keeps each document's best passages, in order, and counts
+// the documents.
+func bestPerDocument(hits []search.Hit) ([]search.Hit, int) {
+	seen := map[string]int{}
+	kept := make([]search.Hit, 0, len(hits))
+	for _, h := range hits {
+		if seen[h.DocumentID] < passagesPerDoc {
+			kept = append(kept, h)
+		}
+		seen[h.DocumentID]++
+	}
+	return kept, len(seen)
 }
 
 func (e *Engine) results(ctx context.Context, tenantID string, p acl.Principal, r Request, hits []search.Hit) ([]Result, error) {
@@ -381,9 +420,7 @@ func (e *Engine) results(ctx context.Context, tenantID string, p acl.Principal, 
 				Author: d.Author, UpdatedAt: d.UpdatedAt, Score: h.Score})
 			i = len(out) - 1
 		}
-		if len(out[i].Passages) < passagesPerDoc {
-			out[i].Passages = append(out[i].Passages, Passage{Text: passages[h.PassageID].Text, Score: h.Score})
-		}
+		out[i].Passages = append(out[i].Passages, Passage{Text: passages[h.PassageID].Text, Score: h.Score})
 	}
 	if out == nil {
 		out = []Result{}

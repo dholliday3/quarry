@@ -4,7 +4,7 @@
 #
 # The seed container prints a service token and who finds what. Quarry then
 # answers on http://localhost:7700 (HTTP API, /mcp and /oc/memory). Set
-# QUARRY_EMBEDDINGS_URL and QUARRY_EMBEDDINGS_KEY to use real embeddings;
+# QUARRY_EMBEDDINGS_URL, _KEY and _MODEL to use real embeddings;
 # without them Quarry uses its offline hashing embedder.
 services:
   db:
@@ -21,7 +21,8 @@ services:
       retries: 30
 
   quarry:
-    build: .
+    # The Go server is not built yet; this runs the Rust reference.
+    build: reference/rust
     depends_on:
       db:
         condition: service_healthy
@@ -32,11 +33,13 @@ services:
       QUARRY_ADMIN_TOKEN: ${QUARRY_ADMIN_TOKEN:-qry_local_admin_token_change_me}
       QUARRY_EMBEDDINGS_URL: ${QUARRY_EMBEDDINGS_URL:-}
       QUARRY_EMBEDDINGS_KEY: ${QUARRY_EMBEDDINGS_KEY:-}
+      QUARRY_EMBEDDINGS_MODEL: ${QUARRY_EMBEDDINGS_MODEL:-}
+      QUARRY_MIN_SIMILARITY: ${QUARRY_MIN_SIMILARITY:-}
       QUARRY_SYNC_INTERVAL_SECS: "300"
     volumes:
       - ./examples/seed/docs:/seed/docs:ro
     ports:
-      - "7700:7700"
+      - "127.0.0.1:7700:7700"
 
   seed:
     image: python:3.12-alpine

@@ -2,11 +2,14 @@ package engine_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/dholliday3/quarry/acl"
 	"github.com/dholliday3/quarry/connector"
+	"github.com/dholliday3/quarry/embed"
 	"github.com/dholliday3/quarry/engine"
 	"github.com/dholliday3/quarry/internal/testenv"
 	"github.com/dholliday3/quarry/search"
@@ -172,5 +175,100 @@ func TestStaleFenceIsRefused(t *testing.T) {
 	}
 	if err := e.Store.SaveCursor(ctx, f2, "y"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func apply(t *testing.T, e *engine.Engine, src string, evs ...connector.Event) engine.Stats {
+	t.Helper()
+	st, err := e.Apply(context.Background(), store.Fence{}, testenv.Tenant, src, evs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+func find(t *testing.T, e *engine.Engine, who, q string, limit int) []engine.Result {
+	t.Helper()
+	p, err := e.Principal(context.Background(), testenv.Tenant, who)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs, err := e.Search(context.Background(), testenv.Tenant, p, engine.Request{Query: q, Limit: limit})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rs
+}
+
+func TestLastVersionInABatchWins(t *testing.T) {
+	e := testenv.Engine(t)
+	src := testenv.Source(t, e, "push", "docs")
+	private := doc("1", "Salaries", "secret salary table", "user:a@x.com")
+	apply(t, e, src.ID, private)
+	apply(t, e, src.ID, doc("1", "Salaries", "secret salary table", acl.Public), private)
+	if rs := find(t, e, "b@x.com", "salary", 10); len(rs) != 0 {
+		t.Fatalf("the last event made it private, but b finds %q", titles(rs))
+	}
+}
+
+func TestUnreadableFileDropsTheOldTextAndACL(t *testing.T) {
+	e := testenv.Engine(t)
+	src := testenv.Source(t, e, "push", "docs")
+	apply(t, e, src.ID, doc("1", "Plan", "merger plan details", acl.Public))
+	apply(t, e, src.ID, connector.Upsert{Doc: connector.Document{ExternalID: "1", Title: "Plan", ACL: []string{"user:a@x.com"},
+		File: &connector.File{Name: "plan.pdf", Content: []byte("encrypted")}}})
+	if rs := find(t, e, "b@x.com", "merger plan", 10); len(rs) != 0 {
+		t.Fatalf("access was narrowed, but b still finds %q", titles(rs))
+	}
+	rs := find(t, e, "a@x.com", "plan", 10)
+	if titles(rs) != "Plan" || strings.Contains(rs[0].Passages[0].Text, "merger") {
+		t.Fatalf("a should find it by title, without the replaced text: %+v", rs)
+	}
+}
+
+func TestOneLongDocumentDoesNotCrowdOutOthers(t *testing.T) {
+	e := testenv.Engine(t)
+	src := testenv.Source(t, e, "push", "docs")
+	long := strings.Repeat("travel policy flights hotels ", 5000)
+	evs := []connector.Event{doc("long", "Travel handbook", long, acl.Public)}
+	for i := range 9 {
+		evs = append(evs, doc(fmt.Sprint(i), fmt.Sprintf("Note %d", i), "a travel note about something else entirely, number "+fmt.Sprint(i), acl.Public))
+	}
+	apply(t, e, src.ID, evs...)
+	if rs := find(t, e, "b@x.com", "travel policy", 10); len(rs) != 10 {
+		t.Fatalf("10 documents match but only %d returned: %v", len(rs), titles(rs))
+	}
+}
+
+type brokenQuery struct{ embed.Embedder }
+
+func (brokenQuery) EmbedQuery(context.Context, string) ([]float32, error) {
+	return nil, errors.New("embeddings endpoint down")
+}
+
+func TestSearchFallsBackToKeywordsWhenEmbeddingsFail(t *testing.T) {
+	e := testenv.Engine(t)
+	src := testenv.Source(t, e, "push", "docs")
+	apply(t, e, src.ID, doc("1", "Travel policy", "Book flights", acl.Public))
+	e.Embedder = brokenQuery{e.Embedder}
+	p, _ := e.Principal(context.Background(), testenv.Tenant, "")
+	rs, err := e.Search(context.Background(), testenv.Tenant, p, engine.Request{Query: "travel"})
+	if err != nil || len(rs) != 1 {
+		t.Fatalf("keyword results should still come back: %v %v", titles(rs), err)
+	}
+}
+
+func TestEmbeddingsTooLongForAVectorIndex(t *testing.T) {
+	for _, dims := range []int{2000, 3072, 4096} {
+		t.Run(fmt.Sprint(dims), func(t *testing.T) {
+			e := testenv.Engine(t)
+			e.Embedder = embed.Hash{Dims: dims}
+			src := testenv.Source(t, e, "push", "docs")
+			apply(t, e, src.ID, doc("1", "Parking", "north garage", acl.Public), doc("2", "Lunch", "catered on Tuesday", acl.Public))
+			rs, err := e.Search(context.Background(), testenv.Tenant, acl.Anonymous(), engine.Request{Query: "north garage", Mode: search.Vector})
+			if err != nil || len(rs) != 2 || rs[0].Title != "Parking" {
+				t.Fatalf("%v %v", titles(rs), err)
+			}
+		})
 	}
 }
