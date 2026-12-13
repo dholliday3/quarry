@@ -26,6 +26,12 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U quarry" --health-interval 5s
           --health-timeout 5s --health-retries 10
+      typesense:
+        image: typesense/typesense:29.0
+        env:
+          TYPESENSE_API_KEY: quarry
+          TYPESENSE_DATA_DIR: /tmp
+        ports: ["8108:8108"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -33,6 +39,10 @@ jobs:
           go-version-file: go.mod
       - run: test -z "$(gofmt -l .)"
       - run: go vet ./...
+      - name: Wait for Typesense
+        run: timeout 60 sh -c 'until curl -fs localhost:8108/health; do sleep 1; done'
       - run: go test -race ./...
         env:
           QUARRY_TEST_DATABASE_URL: postgres://quarry:quarry@localhost:5432/quarry?sslmode=disable
+          QUARRY_TEST_TYPESENSE_URL: http://localhost:8108
+          QUARRY_TEST_TYPESENSE_KEY: quarry
