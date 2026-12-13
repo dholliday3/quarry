@@ -103,10 +103,14 @@ func (s *Store) SetACL(ctx context.Context, f Fence, tenantID, docID string, acl
 		if err := checkFence(ctx, tx, f); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE documents SET acl = $2 WHERE id = $1`, docID, acl); err != nil {
+		tag, err := tx.Exec(ctx, `UPDATE documents SET acl = $2 WHERE id = $1 AND tenant_id = $3`, docID, acl, tenantID)
+		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE passages SET acl = $2 WHERE document_id = $1`, docID, acl); err != nil {
+		if tag.RowsAffected() == 0 {
+			return ErrNotFound
+		}
+		if _, err := tx.Exec(ctx, `UPDATE passages SET acl = $2 WHERE document_id = $1 AND tenant_id = $3`, docID, acl, tenantID); err != nil {
 			return err
 		}
 		return s.enqueue(ctx, tx, tenantID, docID)

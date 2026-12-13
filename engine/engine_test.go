@@ -315,3 +315,20 @@ func TestNULsAreStrippedAndOneBadDocumentDoesNotStallTheBatch(t *testing.T) {
 		t.Fatalf("query with NUL: %v %v", titles(rs), err)
 	}
 }
+
+func TestWritesAfterTheLeaseEndedAreFenced(t *testing.T) {
+	e := testenv.Engine(t)
+	ctx := context.Background()
+	src := testenv.Source(t, e, "files", "f")
+	f, _, err := e.Store.BeginSync(ctx, src.ID, "a", 60e9)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Store.EndSync(ctx, f, nil)
+	if _, err := e.Apply(ctx, f, testenv.Tenant, src.ID, []connector.Event{doc("1", "Late", "late write", acl.Public)}); !errors.Is(err, store.ErrFenced) {
+		t.Fatalf("got %v, want ErrFenced", err)
+	}
+	if err := e.Store.SetACL(ctx, store.Fence{}, "another-tenant", "doc_x", []string{acl.Public}); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("SetACL across tenants: %v", err)
+	}
+}

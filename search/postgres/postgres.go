@@ -67,6 +67,12 @@ func Open(ctx context.Context, pool *pgxpool.Pool, requireBM25 bool) (*Index, er
 				USING gin (to_tsvector('english', title || ' ' || text))`); err != nil {
 			return err
 		}
+		// Lets the planner see how few passages a narrow permission set
+		// covers and search those exactly: a filtered HNSW walk loses
+		// results when few passages pass the filter.
+		if _, err := tx.Exec(ctx, `CREATE INDEX IF NOT EXISTS passages_acl ON passages USING gin (acl)`); err != nil {
+			return err
+		}
 		var version string
 		if err := tx.QueryRow(ctx, `SELECT extversion FROM pg_extension WHERE extname = 'vector'`).Scan(&version); err != nil {
 			return err
