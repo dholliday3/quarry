@@ -9,28 +9,57 @@ Design notes: [Quarry: architecture and first-version scope](https://claude.ai/a
 
 ## What is built
 
-- **One process, embedded storage:** SQLite (records, permissions, tokens),
-  Tantivy (BM25 keyword index) and an exact in-memory vector index, per
-  workspace. A small team's data runs in about 20 MB of memory.
+- **One process, embedded storage:** SQLite (records, permissions, tokens,
+  encrypted secrets), Tantivy (BM25 keyword index) and a vector index per
+  workspace: an exact scan for small workspaces, switching to HNSW above
+  20,000 passages. No Postgres, Redis, Vespa or queue to run.
 - **Hybrid search:** keyword and vector candidates, filtered by permission
-  before ranking, merged with reciprocal rank fusion, one hit per document.
+  before ranking, merged with reciprocal rank fusion, one hit per document,
+  then an optional reranker (Cohere, Voyage or Jina).
 - **Permissions:** every document carries ACL tokens (`public`,
   `user:<email>`, `domain:<domain>`, `group:<source>:<id>`); a person is
   expanded to their tokens, and a document they can't open is never returned.
 - **Interfaces:** `/v1` JSON API, `/mcp` (stateless Streamable HTTP with
-  `search`, `fetch`, `list_sources`), and `/oc/memory` (`recall` and tools).
-- **Connectors:** a folder of files (with `.quarry-acl` files for
-  permissions) and Slack (threads, public and private channels, guests
-  excluded). A `push` source takes documents from a platform that already
-  holds the OAuth tokens.
+  `search`, `fetch`, `list_sources`), and `/oc/memory` (OpenComputer's
+  `httpMemory`: `recall` and tools).
+- **Connectors:** a folder of files, Slack (with near-instant updates through
+  the Events API), Google Drive (My Drive and shared drives, with the
+  changes feed) and Google Groups. Any other system can send documents to a
+  `push` source over HTTP, in any language.
+- **File formats:** Markdown, text, HTML, PDF, Word, PowerPoint, OpenDocument,
+  Excel and CSV.
 - **Embeddings:** any OpenAI-compatible endpoint, or an offline hashing
   embedder when none is set (keyword-like; for trials and tests).
-- **Tests:** 26 tests, including end-to-end runs of both connectors (Slack
-  against a fake Web API) and permission checks on every interface.
 
-Not built yet: Google Drive, Notion, GitHub, Linear and HubSpot connectors,
-webhooks, encrypted secret storage, per-tenant limits, backups command, an
-HNSW index for large corpora, PDF and Office text. A lost keyword index rebuilds from SQLite on start.
+Not built yet: Notion, GitHub, Linear, HubSpot, Confluence and Jira
+connectors, per-tenant limits, a backup command, OCR for scanned PDFs, and an
+admin UI.
+
+## Connectors plug into one contract
+
+[`docs/connectors.md`](docs/connectors.md) is the contract: the events a
+connector sends (documents with ACLs, deletions, group memberships), how
+batches and cursors are applied, and the push API. A built-in Rust connector
+and an external one in any language send the same events.
+
+`tests/conformance` proves it: one scenario (full sync, a sync with nothing
+new, edits, a sharing change, a team change, a deletion) that every connector
+runs against a fake of its own system, checking after each step that each of
+four people finds exactly what the source lets them open. It runs today for
+files, Slack, Google Drive with Groups, a Python push connector
+([`examples/push-connector`](examples/push-connector/push_connector.py)) and
+an example Rust connector. A new connector is done when it passes.
+
+## Tests
+
+`cargo test` runs 46 tests with no network or keys: unit tests, each
+connector against a fake API, the conformance suite, and an end-to-end test
+that starts the real binary, indexes Markdown, PDF, Word and pushed pages,
+and checks who finds what over HTTP, MCP and `httpMemory`, then restarts and
+checks again.
+
+`cargo test --test live -- --ignored` runs checks against real services when
+their keys are set; [`tests/live.rs`](tests/live.rs) lists the variables.
 
 ## Run it
 
@@ -39,6 +68,7 @@ cargo build --release
 export QUARRY_DATA=./data
 export QUARRY_EMBEDDINGS_URL=https://api.openai.com/v1   # optional
 export QUARRY_EMBEDDINGS_KEY=sk-...                      # optional
+export QUARRY_MASTER_KEY=$(openssl rand -hex 32)          # optional: stored secrets
 ./target/release/quarry serve      # prints the first admin token once
 ```
 
@@ -51,12 +81,20 @@ export QUARRY_EMBEDDINGS_KEY=sk-...                      # optional
 | `QUARRY_EMBEDDINGS_MODEL` | `text-embedding-3-small` | Embedding model |
 | `QUARRY_EMBEDDINGS_KEY` | unset | Bearer key for the embeddings endpoint |
 | `QUARRY_MIN_SIMILARITY` | `0.25` | Vector matches below this cosine are dropped |
-| `QUARRY_LOG` | `quarry=info` | Log filter |
+| `QUARRY_RERANK_PROVIDER` | unset | `cohere`, `voyage` or `jina`; unset skips reranking |
+| `QUARRY_RERANK_KEY`, `_MODEL`, `_URL` | unset | Reranker key, and optional model and endpoint |
+| `QUARRY_MASTER_KEY` | unset | 64 hex characters; enables `PUT /v1/secrets`, stored encrypted |
+| `QUARRY_HNSW_THRESHOLD` | `20000` | Passages per workspace before the HNSW index is used |
+| `QUARRY_LOG` | `quarry=info` | Log filter (logs go to stderr) |
 
 CLI: `quarry tenant-create`, `token-create --tenant <t> --kind admin|service|user [--principal <email>]`,
 `source-add`, `sync`, `search --as <email> "<query>"`.
 
 ## Connect sources
+
+Secrets in a source's config are references: `env:NAME` reads an environment
+variable, and `secret:NAME` reads a secret stored with
+`PUT /v1/secrets/{name} {"value": "..."}` (encrypted with `QUARRY_MASTER_KEY`).
 
 ```sh
 # A folder. A .quarry-acl file (one token per line) sets who can see its folder.
@@ -66,14 +104,25 @@ curl -X POST localhost:7700/v1/sources -H "authorization: Bearer $ADMIN" \
 
 # Slack. Bot scopes: channels:read, channels:history, users:read, users:read.email
 # (and groups:read, groups:history for include_private). Invite the bot to the channels to index.
+# For near-instant updates, point the app's Event Subscriptions at
+# /v1/webhooks/slack/{source_id} and add the signing secret.
 curl -X POST localhost:7700/v1/sources -H "authorization: Bearer $ADMIN" \
   -H 'content-type: application/json' \
-  -d '{"kind":"slack","name":"slack","config":{"token":"env:SLACK_BOT_TOKEN","include_private":false}}'
+  -d '{"kind":"slack","name":"slack","config":{"token":"secret:SLACK_BOT_TOKEN","signing_secret":"secret:SLACK_SIGNING_SECRET","include_private":true}}'
 
-curl -X POST localhost:7700/v1/sources/slack/sync -H "authorization: Bearer $ADMIN"
+# Google Drive and Groups, with a service account that has domain-wide delegation
+# (scopes drive.readonly, admin.directory.user.readonly, admin.directory.group.readonly).
+curl -X POST localhost:7700/v1/sources -H "authorization: Bearer $ADMIN" \
+  -H 'content-type: application/json' \
+  -d '{"kind":"google_drive","name":"drive","config":{"service_account":"secret:GOOGLE_SA","all_users":true,"admin":"admin@acme.com"}}'
+curl -X POST localhost:7700/v1/sources -H "authorization: Bearer $ADMIN" \
+  -H 'content-type: application/json' \
+  -d '{"kind":"google_groups","name":"groups","config":{"service_account":"secret:GOOGLE_SA","admin":"admin@acme.com"}}'
+
+# Anything else: create a push source and send it events (docs/connectors.md).
+curl -X POST localhost:7700/v1/sources -H "authorization: Bearer $ADMIN" \
+  -H 'content-type: application/json' -d '{"kind":"push","name":"wiki"}'
 ```
-
-Secrets are references: `env:NAME` reads the variable at sync time.
 
 ## Plug into an agent platform
 
@@ -131,12 +180,14 @@ request.
 | --- | --- | --- |
 | `POST /v1/search` | any | `{query, limit?, sources?, updated_after?}` → `{results}` |
 | `GET /v1/documents/{id}` | any | Full text; not permitted reads as 404 |
-| `GET /v1/sources` | any | Sources, counts, last sync (config for admins) |
+| `GET /v1/sources` | any | Sources, counts, last sync, whether syncing (config for admins) |
 | `POST /v1/sources` | admin | `{kind, name, config}` |
 | `POST /v1/sources/{id}/sync` | admin | Start a sync now |
-| `POST /v1/sources/{id}/documents` | admin | `{upsert: [...], delete: [external ids]}` |
+| `POST /v1/sources/{id}/documents` | admin | Push events: `{upsert, delete, retain, retain_range, groups, people}` |
 | `PUT /v1/principals/{email}` | admin | `{groups, name?}`: groups given by hand |
 | `PUT /v1/partitions/{partition}` | admin | `{email, access?}`: bind an `httpMemory` partition |
+| `GET /v1/secrets`, `PUT /v1/secrets/{name}` | admin | List secret names; store one, encrypted |
+| `POST /v1/webhooks/slack/{source_id}` | Slack signature | Slack Events API |
 | `POST /mcp` | any | MCP JSON-RPC |
 | `POST /oc/memory` | any | OpenComputer `httpMemory` v1 |
 
@@ -147,7 +198,11 @@ Tokens: `admin` manages sources; `service` searches for the person named in
 
 - `src/engine.rs`: ingest pipeline, permission expansion, hybrid search
 - `src/db.rs`: SQLite schema and queries
-- `src/index/`: Tantivy keyword index and the vector index trait
-- `src/connectors/`: connector trait, HTTP helpers, files, Slack
-- `src/sync.rs`: batch runner and scheduler
-- `src/api/`: `/v1`, `/mcp`, `/oc/memory`
+- `src/index/`: Tantivy keyword index; exact and HNSW vector index
+- `src/parse.rs`: text from PDF, Office, HTML and other files
+- `src/rerank.rs`, `src/secrets.rs`: reranker plug-in point; encrypted secrets
+- `src/connectors/`: the connector trait and events, files, Slack, Google
+- `src/sync.rs`: batch runner, event application and scheduler
+- `src/api/`: `/v1`, `/mcp`, `/oc/memory`, webhooks
+- `tests/conformance/`: the connector conformance suite
+- `docs/connectors.md`: the connector contract
