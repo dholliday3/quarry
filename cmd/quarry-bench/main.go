@@ -82,6 +82,7 @@ type runFlags struct {
 	passages, seed                         string
 	queries, maxDocs                       int
 	backend, pgURL, isolate                string
+	sqlitePath                             string
 	requireBM25, keep, vacuum              bool
 	tsURL, tsKey, tsDataDir, tsHybrid      string
 	embedder                               string
@@ -107,7 +108,8 @@ func parseRun(args []string, stderr io.Writer) (*runFlags, *flag.FlagSet, error)
 	fs.StringVar(&f.seed, "seed", "1", "synthetic: seed")
 	fs.IntVar(&f.queries, "queries", 0, "most labelled queries to run (synthetic default 300; BEIR default all)")
 	fs.IntVar(&f.maxDocs, "max-docs", 0, "BEIR: keep judged documents and fill up to this many (0: all)")
-	fs.StringVar(&f.backend, "backend", "postgres", "postgres or typesense")
+	fs.StringVar(&f.backend, "backend", "postgres", "postgres, typesense or sqlite")
+	fs.StringVar(&f.sqlitePath, "sqlite-path", "", "SQLite database file for -backend sqlite (default: a temporary file)")
 	fs.StringVar(&f.pgURL, "pg-url", env("QUARRY_BENCH_DATABASE_URL", ""), "Postgres server url (QUARRY_BENCH_DATABASE_URL)")
 	fs.StringVar(&f.isolate, "isolate", "db", "db: run in a new database; schema: a new schema; none: use the url as is")
 	fs.BoolVar(&f.requireBM25, "require-bm25", false, "fail when pg_search is not installed instead of using Postgres full-text search")
@@ -242,7 +244,7 @@ func runBench(ctx context.Context, args []string, stdout, stderr io.Writer) (int
 	if cm != model.Full && cm != model.IndexOnly {
 		return exitError, fmt.Errorf("-content-mode must be full or index_only")
 	}
-	if f.pgURL == "" {
+	if f.pgURL == "" && f.backend != "sqlite" {
 		return exitError, errors.New("set -pg-url or QUARRY_BENCH_DATABASE_URL")
 	}
 	ds, synth, err := loadDataset(f)
@@ -251,7 +253,7 @@ func runBench(ctx context.Context, args []string, stdout, stderr io.Writer) (int
 	}
 	cfg := bench.Config{
 		Label: f.label, Dataset: ds, Synth: synth,
-		Backend: f.backend, PGURL: f.pgURL, Isolate: f.isolate, RequireBM25: f.requireBM25, Keep: f.keep,
+		Backend: f.backend, PGURL: f.pgURL, Isolate: f.isolate, SQLitePath: f.sqlitePath, RequireBM25: f.requireBM25, Keep: f.keep,
 		TypesenseURL: f.tsURL, TypesenseKey: f.tsKey, TypesenseDataDir: f.tsDataDir, TypesenseHybrid: f.tsHybrid,
 		Embedder: emb, EmbedderKind: kind, ContentMode: cm, Modes: modes, K: f.k,
 		Concurrency: f.concurrency, Warmup: f.warmup, IndexWorkers: f.workers, IndexBatch: f.batch, Vacuum: f.vacuum,

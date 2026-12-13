@@ -118,8 +118,17 @@ type TypesenseResources struct {
 	Stats              map[string]float64 `json:"stats,omitempty"`
 }
 
+// SQLiteResources is the sqlite backend's file and in-memory vectors.
+type SQLiteResources struct {
+	FileBytes   int64 `json:"file_bytes"`
+	VectorBytes int64 `json:"vector_bytes"`
+	Documents   int64 `json:"documents"`
+	Passages    int64 `json:"passages"`
+}
+
 type Resources struct {
 	Postgres     *PGSizes            `json:"postgres,omitempty"`
+	SQLite       *SQLiteResources    `json:"sqlite,omitempty"`
 	Typesense    *TypesenseResources `json:"typesense,omitempty"`
 	BenchRSS     int64               `json:"bench_rss_bytes"`
 	BenchPeakRSS int64               `json:"bench_peak_rss_bytes"`
@@ -174,6 +183,10 @@ func (r *Results) Metrics() map[string]float64 {
 	}
 	if pg := r.Resources.Postgres; pg != nil {
 		m["resources.pg_total_mb"] = float64(pg.Total) / mib
+	}
+	if sq := r.Resources.SQLite; sq != nil {
+		m["resources.sqlite_file_mb"] = float64(sq.FileBytes) / mib
+		m["resources.sqlite_vector_mb"] = float64(sq.VectorBytes) / mib
 	}
 	if ts := r.Resources.Typesense; ts != nil {
 		m["resources.typesense_mem_delta_mb"] = float64(ts.MemAllocatedAfter-ts.MemAllocatedBefore) / mib
@@ -284,6 +297,9 @@ func (r *Results) Markdown() string {
 		for _, ix := range pg.Indexes {
 			fmt.Fprintf(&b, "| index %s | %s |\n", ix.Name, mb(ix.Bytes))
 		}
+	}
+	if sq := r.Resources.SQLite; sq != nil {
+		fmt.Fprintf(&b, "| SQLite file | %s |\n| SQLite vectors in memory | %s |\n", mb(sq.FileBytes), mb(sq.VectorBytes))
 	}
 	if ts := r.Resources.Typesense; ts != nil {
 		fmt.Fprintf(&b, "| Typesense memory allocated | %s -> %s (+%s) |\n", mb(ts.MemAllocatedBefore), mb(ts.MemAllocatedAfter), mb(ts.MemAllocatedAfter-ts.MemAllocatedBefore))
@@ -424,6 +440,12 @@ func CompareMarkdown(runs []*Results) string {
 			return ""
 		}
 		return mb(r.Resources.Postgres.Total)
+	})
+	row("SQLite file (vectors in memory)", func(r *Results) string {
+		if sq := r.Resources.SQLite; sq != nil {
+			return fmt.Sprintf("%s (%s)", mb(sq.FileBytes), mb(sq.VectorBytes))
+		}
+		return "n/a"
 	})
 	row("Typesense memory added", func(r *Results) string {
 		if ts := r.Resources.Typesense; ts != nil {

@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -27,6 +28,7 @@ import (
 	"github.com/dholliday3/quarry/search"
 	pgsearch "github.com/dholliday3/quarry/search/postgres"
 	"github.com/dholliday3/quarry/search/typesense"
+	"github.com/dholliday3/quarry/sqlite"
 	"github.com/dholliday3/quarry/store"
 )
 
@@ -40,9 +42,13 @@ type Config struct {
 	// Synth, when the dataset is synthetic, describes it in the results.
 	Synth *SynthStats
 
-	// Backend is "postgres" (search in Postgres) or "typesense" (Postgres
-	// stores, Typesense searches).
+	// Backend is "postgres" (search in Postgres), "typesense" (Postgres
+	// stores, Typesense searches) or "sqlite" (one file, in process; see
+	// docs/sqlite-tier.md).
 	Backend string
+	// SQLitePath is the database file for the sqlite backend; empty means a
+	// new temporary file, removed afterwards unless Keep.
+	SQLitePath string
 	// PGURL is the Postgres server. Isolate is "db" (a new database, the
 	// default), "schema" (a new schema) or "none" (use PGURL as it is).
 	PGURL       string
@@ -94,13 +100,13 @@ func (c *Config) defaults() error {
 	if c.Backend == "" {
 		c.Backend = "postgres"
 	}
-	if c.Backend != "postgres" && c.Backend != "typesense" {
-		return fmt.Errorf("backend must be postgres or typesense, not %q", c.Backend)
+	if c.Backend != "postgres" && c.Backend != "typesense" && c.Backend != "sqlite" {
+		return fmt.Errorf("backend must be postgres, typesense or sqlite, not %q", c.Backend)
 	}
 	if c.Backend == "typesense" && c.TypesenseURL == "" {
 		return errors.New("the typesense backend needs a Typesense url")
 	}
-	if c.PGURL == "" {
+	if c.PGURL == "" && c.Backend != "sqlite" {
 		return errors.New("no Postgres url")
 	}
 	if c.Isolate == "" {
@@ -142,7 +148,9 @@ type runner struct {
 	cfg    Config
 	ds     *Dataset
 	eng    *engine.Engine
-	st     *store.Store
+	st     store.Backend
+	pg     *store.Store // nil on SQLite
+	lite   *sqlite.DB   // nil on Postgres
 	src    model.Source
 	ids    map[string]string // Quarry document id -> external id
 	res    *Results
@@ -257,13 +265,21 @@ func Run(ctx context.Context, cfg Config) (*Results, error) {
 		r.res.Setup.Dims = h.Dims
 	}
 
-	dbURL, cleanup, err := isolate(ctx, cfg.PGURL, cfg.Isolate, cfg.Keep)
-	if err != nil {
-		return nil, err
-	}
-	defer cleanup()
-	if err := r.open(ctx, dbURL); err != nil {
-		return nil, err
+	if cfg.Backend == "sqlite" {
+		cleanup, err := r.openSQLite(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer cleanup()
+	} else {
+		dbURL, cleanup, err := isolate(ctx, cfg.PGURL, cfg.Isolate, cfg.Keep)
+		if err != nil {
+			return nil, err
+		}
+		defer cleanup()
+		if err := r.open(ctx, dbURL); err != nil {
+			return nil, err
+		}
 	}
 	defer r.close()
 
@@ -305,7 +321,7 @@ func (r *runner) open(ctx context.Context, dbURL string) error {
 	if err != nil {
 		return fmt.Errorf("open store: %w", err)
 	}
-	r.st = st
+	r.st, r.pg = st, st
 	if err := st.EnsureTenant(ctx, Tenant, "Bench"); err != nil {
 		return err
 	}
@@ -344,14 +360,50 @@ func (r *runner) open(ctx context.Context, dbURL string) error {
 	return err
 }
 
+// openSQLite opens the sqlite backend: one file that is both the store and
+// the search index. It returns a function that removes a temporary file.
+func (r *runner) openSQLite(ctx context.Context) (func(), error) {
+	cfg := r.cfg
+	path, cleanup := cfg.SQLitePath, func() {}
+	if path == "" {
+		dir, err := os.MkdirTemp("", "quarry-bench-sqlite-")
+		if err != nil {
+			return cleanup, err
+		}
+		path = filepath.Join(dir, "quarry.db")
+		cleanup = func() {
+			if cfg.Keep {
+				r.progress("kept the SQLite file at %s", path)
+				return
+			}
+			os.RemoveAll(dir)
+		}
+	}
+	db, err := sqlite.Open(ctx, path, sqlite.Options{ReadConns: cfg.Concurrency + 2})
+	if err != nil {
+		return cleanup, fmt.Errorf("open sqlite: %w", err)
+	}
+	r.st, r.lite = db, db
+	if err := db.EnsureTenant(ctx, Tenant, "Bench"); err != nil {
+		return cleanup, err
+	}
+	r.res.Setup.Index = db.Name()
+	r.eng = &engine.Engine{Store: db, Index: db, Embedder: cfg.Embedder, Log: cfg.Log, LiveFetch: r.liveFetch}
+	r.src, err = db.CreateSource(ctx, model.Source{TenantID: Tenant, Kind: "push", Name: "bench", ContentMode: cfg.ContentMode})
+	return cleanup, err
+}
+
 func (r *runner) close() {
 	if r.tsix != nil && !r.cfg.Keep {
 		if err := r.tsix.Drop(context.Background()); err != nil {
 			r.progress("dropping the Typesense collection: %v", err)
 		}
 	}
-	if r.st != nil {
-		r.st.Close()
+	if r.pg != nil {
+		r.pg.Close()
+	}
+	if r.lite != nil {
+		r.lite.Close()
 	}
 }
 
@@ -476,21 +528,29 @@ func (r *runner) index(ctx context.Context) error {
 		ix.MirrorSeconds = time.Since(ms).Seconds()
 	}
 	ix.WallSeconds = time.Since(start).Seconds()
-	if err := r.st.Pool.QueryRow(ctx, `SELECT count(*) FROM documents WHERE source_id = $1`, r.src.ID).Scan(&ix.Docs); err != nil {
-		return err
-	}
-	if err := r.st.Pool.QueryRow(ctx, `SELECT count(*) FROM passages WHERE source_id = $1`, r.src.ID).Scan(&ix.Passages); err != nil {
-		return err
+	if r.lite != nil {
+		sz, err := r.lite.SourceSizes(ctx, r.src.ID)
+		if err != nil {
+			return err
+		}
+		ix.Docs, ix.Passages = int(sz.Documents), int(sz.Passages)
+	} else {
+		if err := r.pg.Pool.QueryRow(ctx, `SELECT count(*) FROM documents WHERE source_id = $1`, r.src.ID).Scan(&ix.Docs); err != nil {
+			return err
+		}
+		if err := r.pg.Pool.QueryRow(ctx, `SELECT count(*) FROM passages WHERE source_id = $1`, r.src.ID).Scan(&ix.Passages); err != nil {
+			return err
+		}
 	}
 	r.res.Dataset.Passages = ix.Passages
 	ix.DocsPerSec = float64(ix.Docs) / ix.WallSeconds
 	ix.PassagesPerSec = float64(ix.Passages) / ix.WallSeconds
 	r.progress("indexed %d documents, %d passages in %.1fs (%.0f docs/s, %.0f passages/s)",
 		ix.Docs, ix.Passages, ix.WallSeconds, ix.DocsPerSec, ix.PassagesPerSec)
-	if r.cfg.Vacuum {
+	if r.cfg.Vacuum && r.pg != nil {
 		vs := time.Now()
 		for _, t := range []string{"documents", "passages", "group_members"} {
-			if _, err := r.st.Pool.Exec(ctx, "VACUUM ANALYZE "+t); err != nil {
+			if _, err := r.pg.Pool.Exec(ctx, "VACUUM ANALYZE "+t); err != nil {
 				return fmt.Errorf("vacuum %s: %w", t, err)
 			}
 		}
@@ -500,7 +560,16 @@ func (r *runner) index(ctx context.Context) error {
 }
 
 func (r *runner) resources(ctx context.Context) {
-	if sz, err := pgSizes(ctx, r.st.Pool); err == nil {
+	if r.lite != nil {
+		if st, err := r.lite.Stats(ctx); err == nil {
+			r.res.Resources.SQLite = &SQLiteResources{FileBytes: st.FileBytes, VectorBytes: st.VectorBytes,
+				Documents: st.Documents, Passages: st.Passages}
+		} else {
+			r.res.Notes = append(r.res.Notes, "SQLite sizes: "+err.Error())
+		}
+		return
+	}
+	if sz, err := pgSizes(ctx, r.pg.Pool); err == nil {
 		r.res.Resources.Postgres = sz
 	} else {
 		r.res.Notes = append(r.res.Notes, "Postgres sizes: "+err.Error())
@@ -724,11 +793,19 @@ func (r *runner) contentModes(ctx context.Context) (*ContentResult, error) {
 			return nil, err
 		}
 		side := ContentSide{Mode: string(mode)}
-		if err := r.st.Pool.QueryRow(ctx, `SELECT COALESCE(sum(pg_column_size(d.*)), 0) FROM documents d WHERE source_id = $1`, src.ID).Scan(&side.DocBytes); err != nil {
+		if r.lite != nil {
+			sz, err := r.lite.SourceSizes(ctx, src.ID)
+			if err != nil {
+				return nil, err
+			}
+			side.DocBytes, side.PassageBytes = sz.DocumentBytes, sz.PassageBytes
+		} else if err := r.pg.Pool.QueryRow(ctx, `SELECT COALESCE(sum(pg_column_size(d.*)), 0) FROM documents d WHERE source_id = $1`, src.ID).Scan(&side.DocBytes); err != nil {
 			return nil, err
 		}
-		if err := r.st.Pool.QueryRow(ctx, `SELECT COALESCE(sum(pg_column_size(p.*)), 0) FROM passages p WHERE source_id = $1`, src.ID).Scan(&side.PassageBytes); err != nil {
-			return nil, err
+		if r.pg != nil {
+			if err := r.pg.Pool.QueryRow(ctx, `SELECT COALESCE(sum(pg_column_size(p.*)), 0) FROM passages p WHERE source_id = $1`, src.ID).Scan(&side.PassageBytes); err != nil {
+				return nil, err
+			}
 		}
 		side.BytesPerDoc = round(float64(side.DocBytes+side.PassageBytes) / float64(max(1, n)))
 		// Each document is fetched once, so index-only reads miss the cache.
