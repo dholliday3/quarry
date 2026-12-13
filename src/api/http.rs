@@ -134,12 +134,47 @@ pub async fn sync_source(
     Ok((StatusCode::ACCEPTED, Json(json!({ "started": started }))))
 }
 
+/// The push API carries the same events a built-in connector produces, so a
+/// connector can run anywhere and in any language. See `docs/connectors.md`.
 #[derive(Deserialize)]
 pub struct PushBody {
     #[serde(default)]
     upsert: Vec<IncomingDocument>,
     #[serde(default)]
     delete: Vec<String>,
+    /// Every external id the source has now; the source's other documents are removed.
+    #[serde(default)]
+    retain: Option<Vec<String>>,
+    /// Every external id the source has now in `from <= id < to`.
+    #[serde(default)]
+    retain_range: Option<PushRange>,
+    /// Full memberships of group tokens this source uses in its ACLs.
+    #[serde(default)]
+    groups: Vec<PushGroup>,
+    /// Display names for people.
+    #[serde(default)]
+    people: Vec<PushPerson>,
+}
+
+#[derive(Deserialize)]
+pub struct PushRange {
+    from: String,
+    #[serde(default)]
+    to: Option<String>,
+    keep: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub struct PushGroup {
+    group: String,
+    members: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub struct PushPerson {
+    email: String,
+    #[serde(default)]
+    name: Option<String>,
 }
 
 pub async fn push_documents(
@@ -148,6 +183,7 @@ pub async fn push_documents(
     Path(id): Path<String>,
     Json(body): Json<PushBody>,
 ) -> Result<Json<Value>, ApiError> {
+    use crate::connectors::Event;
     let caller = authenticate(&state, &headers)?;
     caller.require_admin()?;
     let source = state
@@ -158,11 +194,42 @@ pub async fn push_documents(
     if body.upsert.iter().any(|d| d.external_id.trim().is_empty()) {
         return Err(ApiError::bad_request("every document needs an external_id"));
     }
-    let mut stats = state.engine.upsert_documents(&source, body.upsert).await?;
-    stats.deleted = state.engine.delete_documents(&source, &body.delete).await?;
-    Ok(Json(
-        serde_json::to_value(stats).map_err(anyhow::Error::from)?,
-    ))
+    if let Some(g) = body.groups.iter().find(|g| !g.group.starts_with("group:")) {
+        return Err(ApiError::bad_request(format!(
+            "group {:?} must be a group token, starting with \"group:\"",
+            g.group
+        )));
+    }
+    let mut events: Vec<Event> = Vec::new();
+    events.extend(body.people.into_iter().map(|p| Event::Person {
+        email: p.email.trim().to_lowercase(),
+        name: p.name,
+    }));
+    events.extend(body.groups.into_iter().map(|g| Event::Group {
+        group: g.group,
+        members: g.members.iter().map(|m| m.trim().to_lowercase()).collect(),
+    }));
+    events.extend(body.upsert.into_iter().map(Event::Upsert));
+    events.extend(body.delete.into_iter().map(Event::Delete));
+    if let Some(r) = body.retain_range {
+        events.push(Event::RetainRange {
+            from: r.from,
+            to: r.to,
+            keep: r.keep,
+        });
+    }
+    if let Some(keep) = body.retain {
+        events.push(Event::Retain(keep));
+    }
+    let report = crate::sync::apply_events(&state.engine, &source, events).await?;
+    state.engine.store.finish_sync(&source.id, None)?;
+    Ok(Json(json!({
+        "indexed": report.indexed,
+        "unchanged": report.unchanged,
+        "acl_updated": report.acl_updated,
+        "deleted": report.deleted,
+        "groups": report.groups,
+    })))
 }
 
 #[derive(Deserialize)]

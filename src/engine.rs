@@ -523,6 +523,29 @@ impl Engine {
         self.delete_by_ids(source, &stale).await
     }
 
+    /// Remove every document of the source whose external id lies in
+    /// `from <= id < to` (unbounded above when `to` is `None`) and is not in `keep`.
+    pub async fn retain_range(
+        &self,
+        source: &Source,
+        from: &str,
+        to: Option<&str>,
+        keep: &HashSet<String>,
+    ) -> Result<usize> {
+        let stale: Vec<String> = self
+            .store
+            .documents_for_source(&source.id)?
+            .into_iter()
+            .filter(|d| {
+                d.external_id.as_str() >= from
+                    && to.is_none_or(|t| d.external_id.as_str() < t)
+                    && !keep.contains(&d.external_id)
+            })
+            .map(|d| d.id)
+            .collect();
+        self.delete_by_ids(source, &stale).await
+    }
+
     async fn delete_by_ids(&self, source: &Source, ids: &[String]) -> Result<usize> {
         if ids.is_empty() {
             return Ok(0);

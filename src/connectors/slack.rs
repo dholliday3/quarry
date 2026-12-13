@@ -19,7 +19,7 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::http::{client, get_json};
 use super::{Batch, Connector, Event};
@@ -346,6 +346,23 @@ impl SlackConnector {
                 private: c.is_private,
             });
         }
+        // Channels no longer synced (left, archived, deleted, or now filtered
+        // out): drop what was indexed from them.
+        let kept: HashSet<&str> = state.pending.iter().map(|c| c.id.as_str()).collect();
+        let gone: Vec<String> = state
+            .latest
+            .keys()
+            .filter(|id| !kept.contains(id.as_str()))
+            .cloned()
+            .collect();
+        for id in gone {
+            state.latest.remove(&id);
+            events.push(Event::RetainRange {
+                from: format!("{id}/"),
+                to: Some(format!("{id}/~")),
+                keep: Vec::new(),
+            });
+        }
         Ok(events)
     }
 
@@ -446,9 +463,25 @@ impl SlackConnector {
                 file: None,
             }));
         }
-        if let Some(n) = newest {
-            state.latest.insert(ch.id.clone(), n);
-        }
+        // Every thread that started in the window was just read, so one that
+        // is missing was deleted.
+        let keep = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Upsert(d) => Some(d.external_id.clone()),
+                _ => None,
+            })
+            .collect();
+        events.push(Event::RetainRange {
+            from: format!("{}/{}", ch.id, oldest),
+            to: Some(format!("{}/~", ch.id)),
+            keep,
+        });
+        // Remember the channel even when it is empty, so its removal is seen.
+        state.latest.insert(
+            ch.id.clone(),
+            newest.unwrap_or_else(|| format!("{oldest}.000000")),
+        );
         Ok(events)
     }
 

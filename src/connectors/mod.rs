@@ -4,6 +4,10 @@
 //! system). It reports documents with their ACL tokens, deletions, and the
 //! group memberships it can see; the sync loop applies them and saves the
 //! cursor after every batch, so an interrupted sync resumes where it stopped.
+//!
+//! The same events can be sent over HTTP to a `push` source, so a connector
+//! can live outside this binary in any language. `docs/connectors.md` is the
+//! contract; `tests/conformance` holds the checks every connector passes.
 
 pub mod files;
 pub mod google;
@@ -24,6 +28,15 @@ pub enum Event {
     /// The complete set of external ids the source has now; every other
     /// document of this source is removed.
     Retain(Vec<String>),
+    /// The complete set of external ids the source has now within the range
+    /// `from <= id < to` (no upper bound when `to` is `None`); every other
+    /// document of this source in that range is removed. For a connector
+    /// that reads one slice at a time, such as a time window of one channel.
+    RetainRange {
+        from: String,
+        to: Option<String>,
+        keep: Vec<String>,
+    },
     /// The full membership of a group token, as emails.
     Group {
         group: String,

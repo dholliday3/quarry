@@ -375,11 +375,11 @@ impl DriveConnector {
         self.auth.token(subject, &[DRIVE_SCOPE]).await
     }
 
+    /// The file's ACL from its permissions. Only people who can share a
+    /// file may read its permissions; when none could be read, the crawling
+    /// user is the one person known to have access.
     fn acl_for(&self, subject: &str, perms: &[Permission]) -> Vec<String> {
         let mut out = Vec::new();
-        if subject != "me" {
-            out.push(acl::user(subject));
-        }
         for p in perms {
             match p.kind.as_str() {
                 "user" => out.extend(p.email_address.as_deref().map(acl::user)),
@@ -393,14 +393,24 @@ impl DriveConnector {
                 _ => {}
             }
         }
+        if out.is_empty() && subject != "me" {
+            out.push(acl::user(subject));
+        }
         out
     }
 
-    async fn permissions(&self, token: &str, file: &DriveFile) -> Result<Vec<Permission>> {
-        if let Some(p) = &file.permissions {
+    /// A file's permissions: from the listing, else the permissions
+    /// endpoint as the crawling user, else (with a service account) as the
+    /// file's owner, who can always read them.
+    async fn permissions(
+        &self,
+        subject: &str,
+        token: &str,
+        file: &DriveFile,
+    ) -> Result<Vec<Permission>> {
+        if let Some(p) = file.permissions.as_ref().filter(|p| !p.is_empty()) {
             return Ok(p.clone());
         }
-        // Shared-drive items come without permissions in a listing.
         let url = self.url(&format!("/drive/v3/files/{}/permissions", file.id));
         let q = [
             ("supportsAllDrives", "true".to_string()),
@@ -409,10 +419,35 @@ impl DriveConnector {
                 "permissions(type,emailAddress,domain)".to_string(),
             ),
         ];
-        Ok(get_json_opt::<PermissionList>(&self.http, &url, token, &q)
-            .await?
-            .map(|l| l.permissions)
-            .unwrap_or_default())
+        if let Some(l) = get_json_opt::<PermissionList>(&self.http, &url, token, &q).await?
+            && !l.permissions.is_empty()
+        {
+            return Ok(l.permissions);
+        }
+        let owner = file
+            .owners
+            .first()
+            .and_then(|o| o.email_address.as_deref())
+            .map(str::to_lowercase);
+        if let Some(owner) = owner
+            && self.auth.impersonates()
+            && owner != subject
+        {
+            match self.token_for(&owner).await {
+                Ok(t) => {
+                    if let Some(l) =
+                        get_json_opt::<PermissionList>(&self.http, &url, &t, &q).await?
+                    {
+                        return Ok(l.permissions);
+                    }
+                }
+                // The owner may be outside the domain the service account covers.
+                Err(e) => {
+                    tracing::debug!(file = %file.id, error = %format!("{e:#}"), "could not act as the file owner")
+                }
+            }
+        }
+        Ok(Vec::new())
     }
 
     async fn text(&self, token: &str, file: &DriveFile) -> Result<String> {
@@ -468,7 +503,7 @@ impl DriveConnector {
         if file.trashed || file.mime_type == "application/vnd.google-apps.folder" {
             return Ok(None);
         }
-        let perms = self.permissions(token, file).await?;
+        let perms = self.permissions(subject, token, file).await?;
         Ok(Some(IncomingDocument {
             external_id: file.id.clone(),
             title: file.name.clone(),
