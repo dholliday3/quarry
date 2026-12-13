@@ -149,6 +149,8 @@ CREATE TABLE IF NOT EXISTS sources (
 );
 
 ALTER TABLE sources ADD COLUMN IF NOT EXISTS content_mode text NOT NULL DEFAULT 'full';
+ALTER TABLE sources ADD COLUMN IF NOT EXISTS failures int NOT NULL DEFAULT 0;
+ALTER TABLE sources ADD COLUMN IF NOT EXISTS next_attempt_at timestamptz;
 
 CREATE TABLE IF NOT EXISTS documents (
 	id           text PRIMARY KEY,
@@ -216,6 +218,15 @@ CREATE TABLE IF NOT EXISTS partitions (
 
 -- Documents whose search copy is out of date. A search index outside
 -- Postgres drains it; Postgres's own index needs none.
+-- Documents an external index refused while others in their batch went
+-- through; kept for inspection, cleared by a rebuild.
+CREATE TABLE IF NOT EXISTS outbox_failed (
+	document_id text PRIMARY KEY,
+	tenant_id   text NOT NULL,
+	error       text NOT NULL,
+	failed_at   timestamptz NOT NULL DEFAULT now()
+);
+
 CREATE TABLE IF NOT EXISTS outbox (
 	id          bigserial PRIMARY KEY,
 	tenant_id   text NOT NULL,

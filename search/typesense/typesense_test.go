@@ -153,9 +153,9 @@ func testPermissions(t *testing.T, hybrid HybridStrategy) {
 	ctx := context.Background()
 	apply(t, e, src.ID,
 		doc("1", "Travel policy", "Book economy flights for travel under six hours.", acl.Public),
-		doc("2", "Salary bands", "Engineering salary bands for travel staff.", "group:hr:all"),
+		doc("2", "Salary bands", "Engineering salary bands for travel staff.", "group:docs:hr"),
 		doc("3", "Ana's notes", "Flights to Lisbon for the offsite travel.", "user:ana@example.com"),
-		connector.Group{Group: "group:hr:all", Members: []string{"Hana@Example.com"}},
+		connector.Group{Group: "group:docs:hr", Members: []string{"Hana@Example.com"}},
 	)
 	drain(t, e, ix)
 	ids := map[string]string{

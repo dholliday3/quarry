@@ -53,6 +53,8 @@ func main() {
 		err = token(ctx, os.Args[2:])
 	case "rebuild-index":
 		err = rebuild(ctx)
+	case "extract-pdf":
+		err = extractPDF()
 	case "version":
 		fmt.Println(version)
 	default:
@@ -158,6 +160,9 @@ func open(ctx context.Context) (*app, error) {
 }
 
 func serve(ctx context.Context) error {
+	if err := isolatePDF(); err != nil {
+		return err
+	}
 	a, err := open(ctx)
 	if err != nil {
 		return err

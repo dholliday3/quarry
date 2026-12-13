@@ -103,3 +103,27 @@ func TestSecretsResolveAndEnvIsRestricted(t *testing.T) {
 	}
 	_ = model.Full
 }
+
+func TestFailedSourceWaitsBeforeRetrying(t *testing.T) {
+	e := testenv.Engine(t)
+	ctx := context.Background()
+	failed := false
+	reg := connector.NewRegistry()
+	reg.Register("counter", func(json.RawMessage, connector.Env) (connector.Connector, error) {
+		return counter{n: 4, failAt: 0, failed: &failed}, nil
+	})
+	sec, _ := secrets.New(e.Store, "")
+	r := &syncer.Runner{Engine: e, Registry: reg, Secrets: sec, Lease: time.Minute}
+	src := testenv.Source(t, e, "counter", "c")
+	if _, err := r.SyncOnce(ctx, src); err == nil {
+		t.Fatal("should fail")
+	}
+	due, _ := e.Store.DueSources(ctx, time.Hour)
+	if len(due) != 0 {
+		t.Fatalf("a failed source should back off, due: %v", due)
+	}
+	e.Store.RequestSync(ctx, testenv.Tenant, src.ID)
+	if due, _ := e.Store.DueSources(ctx, time.Hour); len(due) != 1 {
+		t.Fatal("asking for a sync skips the wait")
+	}
+}

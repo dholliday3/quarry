@@ -73,7 +73,9 @@ def main():
     folder = source("files", "handbook", {"path": DOCS})
     call("POST", f"/v1/sources/{folder['id']}/sync")
 
-    wiki = source("push", "wiki", {})
+    # The wiki also reports who is in the folder's groups, so it is granted
+    # that namespace as well as its own.
+    wiki = source("push", "wiki", {"group_namespaces": ["wiki", "files"]})
     call(
         "POST",
         f"/v1/sources/{wiki['id']}/documents",

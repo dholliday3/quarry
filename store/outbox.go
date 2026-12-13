@@ -43,7 +43,25 @@ func (s *Store) DrainOutbox(ctx context.Context, limit int, apply func(ctx conte
 			return err
 		}
 		if err := apply(ctx, docs); err != nil {
-			return err
+			// One bad document must not hold back every change after it.
+			// Try each alone; if none goes through, the index itself is
+			// failing, so keep them all and retry later.
+			var failed []string
+			var errs []string
+			for _, d := range docs {
+				if derr := apply(ctx, []string{d}); derr != nil {
+					failed = append(failed, d)
+					errs = append(errs, derr.Error())
+				}
+			}
+			if len(failed) == len(docs) {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO outbox_failed (document_id, tenant_id, error)
+				SELECT d, '', e FROM unnest($1::text[], $2::text[]) AS t(d, e)
+				ON CONFLICT (document_id) DO UPDATE SET error = EXCLUDED.error, failed_at = now()`, failed, errs); err != nil {
+				return err
+			}
 		}
 		n = len(docs)
 		_, err = tx.Exec(ctx, `DELETE FROM outbox WHERE id = ANY($1)`, ids)
@@ -61,6 +79,18 @@ func (s *Store) OutboxLen(ctx context.Context) (int64, error) {
 
 // EnqueueAll marks every document for copying, to rebuild an index.
 func (s *Store) EnqueueAll(ctx context.Context) error {
-	_, err := s.Pool.Exec(ctx, `INSERT INTO outbox (tenant_id, document_id) SELECT tenant_id, id FROM documents ORDER BY id`)
-	return err
+	return s.Tx(ctx, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `DELETE FROM outbox_failed`); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO outbox (tenant_id, document_id) SELECT tenant_id, id FROM documents ORDER BY id`)
+		return err
+	})
+}
+
+// OutboxFailed counts documents an external index refused.
+func (s *Store) OutboxFailed(ctx context.Context) (int64, error) {
+	var n int64
+	err := s.Pool.QueryRow(ctx, `SELECT count(*) FROM outbox_failed`).Scan(&n)
+	return n, err
 }

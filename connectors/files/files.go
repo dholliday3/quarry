@@ -214,7 +214,8 @@ func (a *acls) of(dir string) []string {
 		return v
 	}
 	var v []string
-	if data, err := a.root.ReadFile(path.Join(dir, ACLFile)); err == nil {
+	data, err := a.root.ReadFile(path.Join(dir, ACLFile))
+	if err == nil {
 		var tokens []string
 		for _, line := range strings.Split(string(data), "\n") {
 			line, _, _ = strings.Cut(line, "#")
@@ -223,6 +224,10 @@ func (a *acls) of(dir string) []string {
 			}
 		}
 		v = acl.Normalize(tokens)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		// An ACL file that exists but cannot be read hides its folder,
+		// rather than letting it inherit wider permissions.
+		v = []string{}
 	} else if dir == "." {
 		v = a.def
 	} else {

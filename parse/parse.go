@@ -12,6 +12,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/ledongthuc/pdf"
@@ -38,7 +39,7 @@ func init() {
 		byExt[e] = plain
 	}
 	byExt["html"], byExt["htm"] = htmlText, htmlText
-	byExt["pdf"] = pdfText
+	byExt["pdf"] = func(b []byte) (string, error) { return PDF(b) }
 	byExt["docx"] = office("word/document.xml", "word/header", "word/footer", "word/footnotes.xml")
 	byExt["pptx"] = office("ppt/slides/slide", "ppt/notesSlides/notesSlide")
 	byExt["xlsx"] = xlsx
@@ -78,7 +79,8 @@ func Extract(name string, data []byte) (string, error) {
 
 // Normalize makes text valid UTF-8, collapses blank runs and caps its size.
 func Normalize(text string) string {
-	text = strings.ToValidUTF8(text, "�")
+	// Postgres text cannot hold NUL, and it never carries meaning here.
+	text = strings.ReplaceAll(strings.ToValidUTF8(text, "\uFFFD"), "\x00", "")
 	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
 	var b strings.Builder
 	blank := 0
@@ -108,7 +110,27 @@ func Normalize(text string) string {
 	return out
 }
 
-func plain(b []byte) (string, error) { return string(b), nil }
+func plain(b []byte) (string, error) {
+	switch {
+	case len(b) >= 2 && b[0] == 0xFF && b[1] == 0xFE:
+		return decodeUTF16(b[2:], false), nil
+	case len(b) >= 2 && b[0] == 0xFE && b[1] == 0xFF:
+		return decodeUTF16(b[2:], true), nil
+	}
+	return string(b), nil
+}
+
+func decodeUTF16(b []byte, bigEndian bool) string {
+	u := make([]uint16, len(b)/2)
+	for i := range u {
+		if bigEndian {
+			u[i] = uint16(b[2*i])<<8 | uint16(b[2*i+1])
+		} else {
+			u[i] = uint16(b[2*i+1])<<8 | uint16(b[2*i])
+		}
+	}
+	return string(utf16.Decode(u))
+}
 
 var blockTags = map[string]bool{"p": true, "div": true, "br": true, "li": true, "tr": true, "h1": true, "h2": true,
 	"h3": true, "h4": true, "h5": true, "h6": true, "section": true, "article": true, "pre": true, "blockquote": true, "table": true}
@@ -149,10 +171,21 @@ func htmlText(b []byte) (string, error) {
 		case html.TextToken:
 			if skip == 0 {
 				out.Write(z.Text())
+				if out.Len() > MaxTextBytes {
+					return out.String(), nil
+				}
 			}
 		}
 	}
 }
+
+// PDF extracts a PDF's text. A crafted PDF can make the parser use far more
+// memory than its size, so the server replaces this with a call to a child
+// process that has memory and time limits (see cmd/quarry extract-pdf).
+var PDF = PDFInProcess
+
+// PDFInProcess extracts a PDF's text in this process.
+func PDFInProcess(b []byte) (string, error) { return pdfText(b) }
 
 func pdfText(b []byte) (text string, err error) {
 	defer func() {
@@ -175,6 +208,9 @@ func pdfText(b []byte) (text string, err error) {
 			return "", err
 		}
 		for _, row := range rows {
+			if out.Len() > MaxTextBytes {
+				break
+			}
 			for j, w := range row.Content {
 				if j > 0 {
 					out.WriteByte(' ')
@@ -241,6 +277,9 @@ func office(prefixes ...string) extractor {
 			}
 			out.WriteString(xmlRuns(data, "t", "p"))
 			out.WriteString("\n\n")
+			if out.Len() > MaxTextBytes {
+				break
+			}
 		}
 		return out.String(), nil
 	}
@@ -273,6 +312,9 @@ func xmlRuns(data []byte, text, para string) string {
 		case xml.CharData:
 			if in {
 				out.Write(t)
+				if out.Len() > MaxTextBytes {
+					return out.String()
+				}
 			}
 		}
 	}
@@ -309,6 +351,7 @@ func xlsx(b []byte) (string, error) {
 		var cellType string
 		var inV bool
 		var row []string
+		rowBytes := 0
 		for {
 			tok, err := d.Token()
 			if err != nil {
@@ -336,7 +379,7 @@ func xlsx(b []byte) (string, error) {
 						out.WriteString(strings.Join(row, "\t"))
 						out.WriteByte('\n')
 					}
-					row = row[:0]
+					row, rowBytes = row[:0], 0
 				}
 			case xml.CharData:
 				if !inV {
@@ -349,6 +392,15 @@ func xlsx(b []byte) (string, error) {
 						v = shared[i]
 					}
 				}
+				// A shared string may be referenced many times; stop once the
+				// sheet's text passes the cap instead of expanding them all.
+				if out.Len()+rowBytes+len(v) > MaxTextBytes {
+					if len(row) > 0 {
+						out.WriteString(strings.Join(row, "\t"))
+					}
+					return out.String(), nil
+				}
+				rowBytes += len(v) + 1
 				row = append(row, v)
 			}
 		}
@@ -381,7 +433,7 @@ func sharedStrings(data []byte) []string {
 				out = append(out, cur.String())
 			}
 		case xml.CharData:
-			if inT {
+			if inT && cur.Len() < MaxTextBytes {
 				cur.Write(t)
 			}
 		}

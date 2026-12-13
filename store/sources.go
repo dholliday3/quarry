@@ -126,7 +126,9 @@ func (s *Store) DueSources(ctx context.Context, interval time.Duration) ([]model
 		SELECT `+sourceCols+` FROM sources
 		WHERE kind <> 'push'
 		  AND (lease_until IS NULL OR lease_until < now())
-		  AND (sync_requested_at IS NOT NULL OR last_sync_at IS NULL OR last_sync_at < now() - $1::interval)
+		  AND (sync_requested_at IS NOT NULL
+		       OR ((last_sync_at IS NULL OR last_sync_at < now() - $1::interval)
+		           AND (next_attempt_at IS NULL OR next_attempt_at < now())))
 		ORDER BY sync_requested_at NULLS LAST, last_sync_at NULLS FIRST`, interval.String())
 	if err != nil {
 		return nil, err
@@ -185,8 +187,14 @@ func (s *Store) EndSync(ctx context.Context, f Fence, runErr error) error {
 	if runErr != nil {
 		msg = runErr.Error()
 	}
+	// A failed run is retried after a delay that doubles with each failure
+	// (30 seconds up to an hour), so a broken source does not hammer its
+	// API; asking for a sync skips the wait.
 	_, err := s.Pool.Exec(ctx, `UPDATE sources SET lease_until = NULL, lease_holder = '',
-			last_sync_at = CASE WHEN $3 = '' THEN now() ELSE last_sync_at END, last_error = $3
+			last_sync_at = CASE WHEN $3 = '' THEN now() ELSE last_sync_at END, last_error = $3,
+			failures = CASE WHEN $3 = '' THEN 0 ELSE failures + 1 END,
+			next_attempt_at = CASE WHEN $3 = '' THEN NULL
+				ELSE now() + least(interval '1 hour', interval '30 seconds' * power(2, least(failures, 10))) END
 		WHERE id = $1 AND lease_run = $2`, f.SourceID, f.Run, msg)
 	return err
 }

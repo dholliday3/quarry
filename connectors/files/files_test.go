@@ -325,3 +325,17 @@ func TestBadConfig(t *testing.T) {
 		t.Error("a missing folder fails the run")
 	}
 }
+
+func TestUnreadableACLFileHidesItsFolder(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, "hr/salaries.md", "# Salaries\n\nBands for every level.", time.Hour)
+	// A .quarry-acl that exists but cannot be read as a file.
+	if err := os.MkdirAll(filepath.Join(root, "hr", ACLFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s := conformance.NewSink()
+	s.Run(t, build(t, root, map[string]any{"path": "."}), "files", "")
+	if d := s.Doc("files", "hr/salaries.md"); d != nil && len(d.ACL) != 0 {
+		t.Fatalf("an unreadable ACL file let the folder inherit %v", d.ACL)
+	}
+}
