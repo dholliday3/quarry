@@ -15,7 +15,7 @@ Every built-in connector passes the same conformance suite
 | Field | Meaning |
 | --- | --- |
 | `external_id` | The source's own id. Stable for the document's life, unique within the source. |
-| `title` | Shown in results; weighted above the body in keyword search. |
+| `title` | Shown in results, and searched as the start of the text. |
 | `text` | Plain text. Or send `file` (`name`, `content_base64`) and Quarry extracts the text from PDF, Word, PowerPoint, Excel, HTML, Markdown or plain text. |
 | `url`, `author`, `updated_at` | Optional. `updated_at` is Unix seconds. |
 | `acl` | Who may read it: the full list of tokens, replacing the previous list. |
