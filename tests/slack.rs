@@ -248,3 +248,41 @@ async fn slack_errors_are_recorded_on_the_source() {
     let saved = engine.store.get_source(&tenant, "slack").unwrap().unwrap();
     assert!(saved.last_error.unwrap().contains("invalid_auth"));
 }
+
+#[tokio::test]
+async fn slack_token_from_an_encrypted_secret() {
+    let (api_base, _fake) = fake_slack().await;
+    let engine = quarry::Engine::in_memory_with(
+        std::sync::Arc::new(quarry::embed::HashEmbedder::new(256)),
+        quarry::engine::EngineOptions {
+            master_key: Some("11".repeat(32)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let tenant = engine.store.create_tenant("acme").unwrap().id;
+    let source = engine
+        .store
+        .create_source(
+            &tenant,
+            "slack",
+            "slack",
+            &json!({ "token": "secret:slack_bot", "api_base": api_base }),
+        )
+        .unwrap();
+    // Missing secret: the sync fails and says why.
+    let err = sync_source(&engine, &source).await.unwrap_err();
+    assert!(format!("{err:#}").contains("no stored secret named slack_bot"));
+    engine
+        .put_secret(&tenant, "slack_bot", "xoxb-test")
+        .unwrap();
+    let report = sync_source(&engine, &source).await.unwrap();
+    assert!(report.indexed >= 1, "{report:?}");
+    // The stored row never holds the token in the clear.
+    let sealed = engine
+        .store
+        .get_secret(&tenant, "slack_bot")
+        .unwrap()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&sealed).contains("xoxb"));
+}

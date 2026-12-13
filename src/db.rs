@@ -75,6 +75,13 @@ CREATE TABLE IF NOT EXISTS principal_groups (
   PRIMARY KEY (tenant_id, email, grp)
 );
 CREATE INDEX IF NOT EXISTS principal_groups_grp ON principal_groups(tenant_id, grp);
+CREATE TABLE IF NOT EXISTS secrets (
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  sealed BLOB NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (tenant_id, name)
+);
 CREATE TABLE IF NOT EXISTS partition_bindings (
   partition TEXT PRIMARY KEY,
   tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
@@ -644,6 +651,36 @@ impl Store {
         let rows = stmt.query_map(params![tenant_id, email.trim().to_lowercase()], |r| {
             r.get(0)
         })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // ---- secrets ----
+
+    pub fn put_secret(&self, tenant_id: &str, name: &str, sealed: &[u8]) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO secrets (tenant_id, name, sealed, updated_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(tenant_id, name) DO UPDATE SET sealed = excluded.sealed, updated_at = excluded.updated_at",
+            params![tenant_id, name, sealed, now_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_secret(&self, tenant_id: &str, name: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT sealed FROM secrets WHERE tenant_id = ?1 AND name = ?2",
+                params![tenant_id, name],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn secret_names(&self, tenant_id: &str) -> Result<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt =
+            conn.prepare("SELECT name FROM secrets WHERE tenant_id = ?1 ORDER BY name")?;
+        let rows = stmt.query_map(params![tenant_id], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 

@@ -213,13 +213,9 @@ async fn keyword_index_rebuilds_from_sqlite() {
     let data = tempfile::tempdir().unwrap();
     let config = quarry::config::Config {
         data_dir: data.path().to_path_buf(),
-        addr: "127.0.0.1:0".into(),
-        sync_interval: Duration::from_secs(900),
-        embeddings_url: None,
-        embeddings_model: "unused".into(),
-        embeddings_key: None,
-        min_similarity: 0.25,
+        ..Default::default()
     };
+
     let tenant;
     {
         let engine = quarry::Engine::open(&config).unwrap();

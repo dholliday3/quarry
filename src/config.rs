@@ -14,28 +14,62 @@ pub struct Config {
     pub embeddings_key: Option<String>,
     /// Vector matches below this cosine similarity are dropped.
     pub min_similarity: f32,
+    /// `cohere`, `voyage` or `jina`; no reranking when unset.
+    pub rerank_provider: Option<String>,
+    pub rerank_url: Option<String>,
+    pub rerank_model: Option<String>,
+    pub rerank_key: Option<String>,
+    /// 32-byte key as 64 hex characters, for encrypting stored secrets.
+    pub master_key: Option<String>,
+    /// Passages per workspace above which the HNSW index is used.
+    pub hnsw_threshold: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            data_dir: PathBuf::from("./data"),
+            addr: "127.0.0.1:7700".into(),
+            sync_interval: Duration::from_secs(900),
+            embeddings_url: None,
+            embeddings_model: "text-embedding-3-small".into(),
+            embeddings_key: None,
+            min_similarity: 0.25,
+            rerank_provider: None,
+            rerank_url: None,
+            rerank_model: None,
+            rerank_key: None,
+            master_key: None,
+            hnsw_threshold: crate::index::vector::DEFAULT_HNSW_THRESHOLD,
+        }
+    }
 }
 
 impl Config {
     pub fn from_env() -> Self {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let d = Config::default();
         Config {
-            data_dir: var("QUARRY_DATA")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("./data")),
-            addr: var("QUARRY_ADDR").unwrap_or_else(|| "127.0.0.1:7700".into()),
-            sync_interval: Duration::from_secs(
-                var("QUARRY_SYNC_INTERVAL_SECS")
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(900),
-            ),
+            data_dir: var("QUARRY_DATA").map(PathBuf::from).unwrap_or(d.data_dir),
+            addr: var("QUARRY_ADDR").unwrap_or(d.addr),
+            sync_interval: var("QUARRY_SYNC_INTERVAL_SECS")
+                .and_then(|v| v.parse().ok())
+                .map(Duration::from_secs)
+                .unwrap_or(d.sync_interval),
             embeddings_url: var("QUARRY_EMBEDDINGS_URL"),
-            embeddings_model: var("QUARRY_EMBEDDINGS_MODEL")
-                .unwrap_or_else(|| "text-embedding-3-small".into()),
+            embeddings_model: var("QUARRY_EMBEDDINGS_MODEL").unwrap_or(d.embeddings_model),
             embeddings_key: var("QUARRY_EMBEDDINGS_KEY"),
             min_similarity: var("QUARRY_MIN_SIMILARITY")
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(0.25),
+                .unwrap_or(d.min_similarity),
+            rerank_provider: var("QUARRY_RERANK_PROVIDER"),
+            rerank_url: var("QUARRY_RERANK_URL"),
+            rerank_model: var("QUARRY_RERANK_MODEL"),
+            rerank_key: var("QUARRY_RERANK_KEY"),
+            master_key: var("QUARRY_MASTER_KEY"),
+            hnsw_threshold: var("QUARRY_HNSW_THRESHOLD")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(d.hnsw_threshold),
         }
     }
 }

@@ -67,7 +67,7 @@ pub async fn sync_source(engine: &Engine, source: &Source) -> Result<SyncReport>
 }
 
 async fn run(engine: &Engine, source: &Source) -> Result<SyncReport> {
-    let connector = connectors::build(source)?;
+    let connector = connectors::build(&engine.resolve_source(source)?)?;
     let mut cursor = engine
         .store
         .get_source(&source.tenant_id, &source.id)?

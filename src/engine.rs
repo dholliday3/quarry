@@ -14,9 +14,11 @@ use crate::config::Config;
 use crate::db::{DocumentRecord, NewChunk, Source, Store, document_id};
 use crate::embed::{Embedder, HashEmbedder, OpenAiEmbedder};
 use crate::index::keyword::KeywordIndex;
-use crate::index::vector::{FlatIndex, VectorEntry, VectorIndex};
+use crate::index::vector::{TieredIndex, VectorEntry, VectorIndex};
 use crate::index::{Filter, PassageEntry};
+use crate::rerank::{ApiReranker, Reranker};
 use crate::search::{self, SearchHit, SearchRequest};
+use crate::secrets::SecretBox;
 use crate::util::{sha256_hex, truncate_bytes};
 
 /// A document as a connector or the push API hands it in.
@@ -85,18 +87,40 @@ pub struct FetchedDocument {
 
 pub struct TenantIndex {
     pub keyword: KeywordIndex,
-    pub vectors: RwLock<FlatIndex>,
+    pub vectors: RwLock<TieredIndex>,
 }
 
 pub struct Engine {
     pub store: Arc<Store>,
     data_dir: Option<PathBuf>,
     embedder: Arc<dyn Embedder>,
+    reranker: Option<Arc<dyn Reranker>>,
+    secrets: Option<SecretBox>,
+    hnsw_threshold: usize,
     tenants: RwLock<HashMap<String, Arc<TenantIndex>>>,
     /// Serialises writes per tenant so two syncs never interleave a commit.
     write_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) running_syncs: Mutex<HashSet<String>>,
     pub sync_interval: Duration,
+}
+
+/// The parts of an engine that tests and embedders choose.
+pub struct EngineOptions {
+    pub sync_interval: Duration,
+    pub hnsw_threshold: usize,
+    pub reranker: Option<Arc<dyn Reranker>>,
+    pub master_key: Option<String>,
+}
+
+impl Default for EngineOptions {
+    fn default() -> Self {
+        EngineOptions {
+            sync_interval: Duration::from_secs(900),
+            hnsw_threshold: crate::index::vector::DEFAULT_HNSW_THRESHOLD,
+            reranker: None,
+            master_key: None,
+        }
+    }
 }
 
 impl Engine {
@@ -119,39 +143,124 @@ impl Engine {
                 Arc::new(HashEmbedder::new(384))
             }
         };
+        let reranker: Option<Arc<dyn Reranker>> = match &config.rerank_provider {
+            Some(provider) => {
+                let key = config.rerank_key.clone().ok_or_else(|| {
+                    anyhow!("QUARRY_RERANK_KEY is required with QUARRY_RERANK_PROVIDER")
+                })?;
+                Some(Arc::new(ApiReranker::new(
+                    crate::rerank::Provider::parse(provider)?,
+                    config.rerank_url.clone(),
+                    config.rerank_model.clone(),
+                    key,
+                )?))
+            }
+            None => None,
+        };
+        let options = EngineOptions {
+            sync_interval: config.sync_interval,
+            hnsw_threshold: config.hnsw_threshold,
+            reranker,
+            master_key: config.master_key.clone(),
+        };
         Ok(Arc::new(Self::new(
             store,
             Some(config.data_dir.clone()),
             embedder,
-            config.sync_interval,
-        )))
+            options,
+        )?))
     }
 
     /// Everything in memory, for tests.
     pub fn in_memory(embedder: Arc<dyn Embedder>) -> Result<Arc<Self>> {
+        Self::in_memory_with(embedder, EngineOptions::default())
+    }
+
+    pub fn in_memory_with(
+        embedder: Arc<dyn Embedder>,
+        options: EngineOptions,
+    ) -> Result<Arc<Self>> {
         Ok(Arc::new(Self::new(
             Store::open_in_memory()?,
             None,
             embedder,
-            Duration::from_secs(900),
-        )))
+            options,
+        )?))
     }
 
     fn new(
         store: Store,
         data_dir: Option<PathBuf>,
         embedder: Arc<dyn Embedder>,
-        sync_interval: Duration,
-    ) -> Self {
-        Engine {
+        options: EngineOptions,
+    ) -> Result<Self> {
+        Ok(Engine {
             store: Arc::new(store),
             data_dir,
             embedder,
+            reranker: options.reranker,
+            secrets: options
+                .master_key
+                .as_deref()
+                .map(SecretBox::from_hex)
+                .transpose()?,
+            hnsw_threshold: options.hnsw_threshold,
             tenants: RwLock::new(HashMap::new()),
             write_locks: Mutex::new(HashMap::new()),
             running_syncs: Mutex::new(HashSet::new()),
-            sync_interval,
+            sync_interval: options.sync_interval,
+        })
+    }
+
+    // ---- secrets ----
+
+    /// Store a secret, encrypted, for `secret:NAME` references.
+    pub fn put_secret(&self, tenant_id: &str, name: &str, value: &str) -> Result<()> {
+        let b = self
+            .secrets
+            .as_ref()
+            .ok_or_else(|| anyhow!("set QUARRY_MASTER_KEY to store secrets"))?;
+        let sealed = b.seal(value, &format!("{tenant_id}/{name}"))?;
+        self.store.put_secret(tenant_id, name, &sealed)
+    }
+
+    /// A copy of the source with every `secret:NAME` string in its config
+    /// replaced by the decrypted value. The copy lives only for the sync.
+    pub fn resolve_source(&self, source: &Source) -> Result<Source> {
+        fn walk(
+            v: &mut serde_json::Value,
+            f: &dyn Fn(&str) -> Result<Option<String>>,
+        ) -> Result<()> {
+            match v {
+                serde_json::Value::String(s) => {
+                    if let Some(new) = f(s)? {
+                        *s = new;
+                    }
+                }
+                serde_json::Value::Array(a) => a.iter_mut().try_for_each(|x| walk(x, f))?,
+                serde_json::Value::Object(o) => o.values_mut().try_for_each(|x| walk(x, f))?,
+                _ => {}
+            }
+            Ok(())
         }
+        let mut resolved = source.clone();
+        walk(&mut resolved.config, &|s: &str| {
+            let Some(name) = s.strip_prefix("secret:") else {
+                return Ok(None);
+            };
+            let b = self
+                .secrets
+                .as_ref()
+                .ok_or_else(|| anyhow!("source uses {s} but QUARRY_MASTER_KEY is not set"))?;
+            let sealed = self
+                .store
+                .get_secret(&source.tenant_id, name)?
+                .ok_or_else(|| anyhow!("no stored secret named {name}"))?;
+            Ok(Some(
+                b.open(&sealed, &format!("{}/{name}", source.tenant_id))?,
+            ))
+        })?;
+        Ok(resolved)
     }
 
     pub fn embedder_model(&self) -> &str {
@@ -185,7 +294,7 @@ impl Engine {
                 keyword.commit()?;
             }
         }
-        let mut vectors = FlatIndex::new();
+        let mut vectors = TieredIndex::new(self.hnsw_threshold);
         let mut by_doc: HashMap<String, Vec<VectorEntry>> = HashMap::new();
         for v in self.store.vectors_for_tenant(tenant_id)? {
             let acl: Arc<[String]> = v.acl.into();
@@ -501,9 +610,15 @@ impl Engine {
 
         let by_id: HashMap<&str, &Source> = sources.iter().map(|s| (s.id.as_str(), s)).collect();
         let mut seen_docs = HashSet::new();
+        // With a reranker, gather more candidates and let it pick the order.
+        let gather = if self.reranker.is_some() {
+            limit.max(search::RERANK_CANDIDATES)
+        } else {
+            limit
+        };
         let mut hits = Vec::new();
         for (chunk_id, score) in fused {
-            if hits.len() >= limit {
+            if hits.len() >= gather {
                 break;
             }
             let Some(chunk) = self.store.get_chunk(tenant_id, chunk_id)? else {
@@ -546,6 +661,29 @@ impl Engine {
                 score,
             });
         }
+        if let Some(reranker) = &self.reranker
+            && hits.len() > 1
+        {
+            let docs: Vec<String> = hits
+                .iter()
+                .map(|h| format!("{}\n{}", h.title, h.snippet))
+                .collect();
+            match reranker.rerank(query, &docs).await {
+                Ok(scores) if scores.len() == hits.len() => {
+                    for (h, s) in hits.iter_mut().zip(scores) {
+                        h.score = s;
+                    }
+                    hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+                }
+                Ok(_) => tracing::warn!(
+                    "reranker returned the wrong number of scores; keeping fused order"
+                ),
+                Err(e) => {
+                    tracing::warn!(error = %format!("{e:#}"), "rerank failed; keeping fused order")
+                }
+            }
+        }
+        hits.truncate(limit);
         Ok(hits)
     }
 

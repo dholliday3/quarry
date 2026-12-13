@@ -156,6 +156,8 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/sources/{id}/documents", post(http::push_documents))
         .route("/v1/principals/{email}", put(http::put_principal))
         .route("/v1/partitions/{partition}", put(http::put_partition))
+        .route("/v1/secrets", get(http::list_secrets))
+        .route("/v1/secrets/{name}", put(http::put_secret))
         .route(
             "/mcp",
             post(mcp::handle)

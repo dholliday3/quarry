@@ -32,3 +32,7 @@ zip = "9.9.0"
 [dev-dependencies]
 lopdf = "0.48.0"
 tempfile = "3.27.0"
+
+# Dependencies (Tantivy, HNSW, parsers) run much faster optimised, even in tests.
+[profile.dev.package."*"]
+opt-level = 2

@@ -10,6 +10,8 @@ pub const CANDIDATES: usize = 50;
 /// The usual RRF constant; larger values flatten the curve.
 pub const RRF_K: f32 = 60.0;
 pub const SNIPPET_BYTES: usize = 700;
+/// Candidates handed to a reranker, when one is configured.
+pub const RERANK_CANDIDATES: usize = 30;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct SearchRequest {

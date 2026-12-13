@@ -227,3 +227,44 @@ pub async fn put_partition(
         json!({ "partition": partition, "email": body.email.to_lowercase(), "access": body.access }),
     ))
 }
+
+#[derive(Deserialize)]
+pub struct SecretBody {
+    value: String,
+}
+
+/// Store a secret for `secret:NAME` references. Values are write-only.
+pub async fn put_secret(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(body): Json<SecretBody>,
+) -> Result<StatusCode, ApiError> {
+    let caller = authenticate(&state, &headers)?;
+    caller.require_admin()?;
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(ApiError::bad_request(
+            "secret names use letters, digits, - and _",
+        ));
+    }
+    state
+        .engine
+        .put_secret(&caller.tenant_id, &name, &body.value)
+        .map_err(|e| ApiError::new(StatusCode::CONFLICT, "secrets_disabled", format!("{e:#}")))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn list_secrets(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let caller = authenticate(&state, &headers)?;
+    caller.require_admin()?;
+    Ok(Json(
+        json!({ "secrets": state.engine.store.secret_names(&caller.tenant_id)? }),
+    ))
+}

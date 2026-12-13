@@ -16,6 +16,7 @@ pub mod embed;
 pub mod engine;
 pub mod index;
 pub mod parse;
+pub mod rerank;
 pub mod search;
 pub mod secrets;
 pub mod sync;
