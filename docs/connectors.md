@@ -2,11 +2,11 @@
 
 A connector brings one source system's documents, and who may read them, into
 Quarry. Quarry's core knows nothing about Slack or Drive: it only applies the
-**events** below. A connector can be built in (Rust, in `src/connectors`) or
+**events** below. A connector can be built in (Go, in `connectors/`) or
 run anywhere and send the same events over HTTP to a `push` source.
 
-Every connector, of either kind, passes the same conformance suite
-(`tests/conformance`). Passing it is what "plugs into the core" means.
+Every built-in connector passes the same conformance suite
+(`connector/conformance`). Passing it is what "plugs into the core" means.
 
 ## The model
 
@@ -16,7 +16,7 @@ Every connector, of either kind, passes the same conformance suite
 | --- | --- |
 | `external_id` | The source's own id. Stable for the document's life, unique within the source. |
 | `title` | Shown in results; weighted above the body in keyword search. |
-| `text` | Plain text. Or send `file` (`name`, `content_base64`) and Quarry extracts the text from PDF, Word, PowerPoint, OpenDocument, spreadsheets, HTML, Markdown or plain text. |
+| `text` | Plain text. Or send `file` (`name`, `content_base64`) and Quarry extracts the text from PDF, Word, PowerPoint, Excel, HTML, Markdown or plain text. |
 | `url`, `author`, `updated_at` | Optional. `updated_at` is Unix seconds. |
 | `acl` | Who may read it: the full list of tokens, replacing the previous list. |
 
@@ -50,7 +50,7 @@ whether another batch follows in this run.
 
 How a batch is applied:
 
-1. People and groups, then upserts, then deletes, then ranges, then `Retain`.
+1. Events are applied in the order the connector sent them.
 2. The cursor is saved only after the whole batch is applied. If a batch
    fails, the run stops with the error recorded on the source, and the next
    run starts from the last saved cursor.
@@ -66,43 +66,62 @@ error instead.
 
 ## Writing a built-in connector
 
-1. Implement `connectors::Connector`: one method, `next_batch(cursor)`, that
-   returns a `Batch`. Keep what you need between batches in the cursor (a
-   JSON string is fine): a page token, a changes token, a timestamp.
-2. Read secrets from the source config with `env:NAME` or `secret:NAME`
-   references; `Engine::resolve_source` turns them into values before your
-   connector is built.
-3. Register the kind in `connectors::build`.
-4. Add an adapter to `tests/conformance` (below) and a test line.
+1. Implement `connector.Connector` (`connector/connector.go`): one method,
+   `NextBatch(ctx, cursor)`, that returns a `Batch`. Keep what you need
+   between batches in the cursor (a JSON string is fine): a page token, a
+   changes token, a timestamp. A cursor you cannot parse is an error, not a
+   silent restart.
+2. Read secrets from the source config with `secret:NAME` (stored encrypted)
+   or `env:QUARRY_SOURCE_NAME` references; the sync runner resolves them
+   before your factory runs. Point API base urls through `Env.Endpoint`, so a
+   config can only aim elsewhere when the server allows custom endpoints.
+3. Optionally implement `connector.Fetcher` (`Fetch(ctx, externalID)`), which
+   reads one item live with its current permissions. Sources of a kind that
+   can fetch may run in `index_only` content mode, keeping passages but no
+   full text in Quarry.
+4. Register the kind in `connectors/all`.
+5. Run `conformance.Run` from your package's tests (below).
 
-`tests/conformance/example.rs` is a complete example for a made-up "Notes"
-service with a changes API: the connector itself is short, and the file also holds
-its fake service and adapter. It also shows a failed run resuming from the last batch.
+## Content modes
+
+Each source has a `content_mode`:
+
+- `full` (default): Quarry keeps each document's full text; `GET
+  /v1/documents/{id}` and the MCP `fetch` tool return it from Postgres.
+- `index_only`: Quarry keeps the passages search needs, their embeddings,
+  ACLs and metadata, but not the whole document. Fetching reads the item
+  live from the source through `Fetch`, checks the source's current
+  permissions as well as the stored ones, and reuses the result for a minute.
+  Search behaves the same in both modes.
 
 ## Writing a connector in another language: the push API
 
-Create a source of kind `push`, then send events to it:
+Create a source of kind `push`, mint a connector token for it (`POST
+/v1/tokens` with `{"kind": "connector", "source_id": ...}`; it can push to
+that source and do nothing else), then send events in order:
 
 ```
 POST /v1/sources/{source_id}/documents
-Authorization: Bearer <admin token>
+Authorization: Bearer <connector token>
 Content-Type: application/json
 
-{
-  "people":  [{ "email": "ana@acme.com", "name": "Ana Ruiz" }],
-  "groups":  [{ "group": "group:wiki:eng", "members": ["ana@acme.com"] }],
-  "upsert":  [{ "external_id": "42", "title": "Roadmap", "text": "...",
-                "url": "https://wiki.example/42", "updated_at": 1765000000,
-                "acl": ["group:wiki:eng"] }],
-  "delete":  ["17"],
-  "retain_range": { "from": "2026/", "to": "2027/", "keep": ["2026/a", "2026/b"] },
-  "retain":  ["42", "43"]
-}
+{"events": [
+  {"type": "person", "email": "ana@acme.com", "name": "Ana Ruiz"},
+  {"type": "group", "group": "group:wiki:eng", "members": ["ana@acme.com"]},
+  {"type": "upsert", "document": {"external_id": "42", "title": "Roadmap", "text": "...",
+     "url": "https://wiki.example/42", "updated_at": 1765000000, "acl": ["group:wiki:eng"]}},
+  {"type": "delete", "external_id": "17"},
+  {"type": "retain_range", "from": "2026/", "to": "2027/", "keep": ["2026/a", "2026/b"]},
+  {"type": "retain", "keep": ["42", "43"]}
+]}
 ```
 
-Every field is optional. The events in one request are applied as one batch,
-in the order above. The response counts what happened:
-`{"indexed", "unchanged", "acl_updated", "deleted", "groups"}`.
+A keyed shorthand (`people`, `groups`, `upsert`, `delete`, `retain_range`,
+`retain`, applied in that order) is also accepted; send one form or the other.
+The whole request is validated before anything is applied, and the push holds
+the source's sync lease while it applies, so two pushes never interleave. The
+response counts what happened: `{"upserted", "unchanged", "deleted",
+"groups", "people"}`.
 
 Two ways to run a push connector:
 
@@ -118,36 +137,36 @@ Two ways to run a push connector:
 
 ## The conformance suite
 
-`cargo test --test conformance` runs one scenario against every connector,
-each talking to a fake of its own system (a fake Slack Web API, a fake Google
-Drive and Directory API, a folder on disk, the Python script over HTTP, and
-the Rust example):
+`conformance.Run(t, conformance.Case{...})` (in `connector/conformance`)
+runs one scenario against a connector talking to a fake of its own system
+(a fake Slack Web API, a fake Google Drive and Directory API, a folder on
+disk), applying events in memory exactly as the engine does:
 
 1. A full sync of four documents: one for everyone, one for one person, one
    for a team, one for two people.
-2. A sync with nothing changed indexes and deletes nothing.
-3. An edit and a new document: the new text is found and the old text is not.
+2. A sync with nothing changed changes nothing.
+3. An edit and a new document.
 4. A document is shared with someone else instead.
 5. The team's membership changes.
 6. A document is deleted.
 
-After each step it searches, as each of four people, for a word only one
-document holds, and checks that the people who find it are exactly the people
-the source system lets open it.
+After each step it checks that the people who can see each document are
+exactly the people the source system lets open it. It also checks that every
+event is well formed and every ACL token normalized, that replaying a batch
+from the previous cursor (as after a crash) changes nothing, that a fresh full
+run ends in the same state as the incremental runs, and that `Fetch`, when
+implemented, matches what sync indexed and reports deletions as `ErrGone`.
 
-To run your connector through it, write an `Adapter` (`setup` creates the
-source and any fake server; `sync` brings Quarry in step with the shared
-`Model` and returns what was indexed and deleted), then add a test line in
-`tests/conformance/main.rs`. The fake serves the model in your system's own
-terms, so the adapter is also a precise statement of how your connector maps
+`Case.Start` serves the shared `Model` in your system's own terms and returns
+your connectors; the fake is a precise statement of how your connector maps
 that system's permissions.
 
 ## Connectors today
 
 | Kind | Source | Permissions from | Deletions by | Near-instant |
 | --- | --- | --- | --- | --- |
-| `files` | A folder | `.quarry-acl` files; groups from another source or the principals API | `Retain` | No; scheduled |
-| `slack` | Slack public and private channels | Channel membership; guests excluded from public channels | `RetainRange` per channel window; whole channels when left | Events API webhook |
+| `files` | A folder under `QUARRY_FILES_ROOT` | `.quarry-acl` files; group members from another source | `Retain` | No; scheduled |
+| `slack` | Slack public and private channels | Channel membership; guests excluded from public channels; a channel whose privacy changes is re-read | `RetainRange` per channel window; whole channels when left | Events API webhook |
 | `google_drive` | Google Drive, My Drive and shared drives | File permissions, read as the owner when needed | Changes feed | No; scheduled |
 | `google_groups` | Google Workspace groups | Directory membership, nested groups flattened | Full membership each run | No; scheduled |
 | `push` | Anything | Whatever the sender maps | Any | Whenever the sender sends |

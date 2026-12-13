@@ -78,7 +78,13 @@ def main():
         "POST",
         f"/v1/sources/{wiki['id']}/documents",
         {
-            "groups": [{"group": "group:wiki:eng", "members": ["ivan@acme.com"]}],
+            # The folder has no directory of its own, so this source also
+            # says who is in the folder's groups.
+            "groups": [
+                {"group": "group:wiki:eng", "members": ["ivan@acme.com"]},
+                {"group": "group:files:finance", "members": ["gina@acme.com"]},
+                {"group": "group:files:eng", "members": ["ivan@acme.com"]},
+            ],
             "upsert": [
                 {
                     "external_id": "deploys",
@@ -99,9 +105,8 @@ def main():
         },
     )
 
-    # The folder has no directory of its own; say who is in its groups.
-    call("PUT", "/v1/principals/gina@acme.com", {"name": "Gina", "groups": ["group:files:finance"]})
-    call("PUT", "/v1/principals/ivan@acme.com", {"name": "Ivan", "groups": ["group:files:eng"]})
+    call("PUT", "/v1/principals/gina@acme.com", {"name": "Gina"})
+    call("PUT", "/v1/principals/ivan@acme.com", {"name": "Ivan"})
 
     s = wait_for_sync(folder["id"])
     service = call("POST", "/v1/tokens", {"kind": "service", "label": "seed"})["token"]

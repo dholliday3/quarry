@@ -27,7 +27,7 @@ jobs:
           --health-cmd "pg_isready -U quarry" --health-interval 5s
           --health-timeout 5s --health-retries 10
       typesense:
-        image: typesense/typesense:29.0
+        image: typesense/typesense:30.1
         env:
           TYPESENSE_API_KEY: quarry
           TYPESENSE_DATA_DIR: /tmp

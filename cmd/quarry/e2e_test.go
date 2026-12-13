@@ -1,0 +1,188 @@
+package main_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/dholliday3/quarry/internal/testdb"
+)
+
+// TestEndToEnd runs the real binary the way an agent platform uses it:
+// an admin adds a folder and a push source, a service token searches as
+// different people over REST, MCP and OpenComputer's memory API, and the
+// data survives a restart. With QUARRY_TEST_TYPESENSE_URL set it runs a
+// second time with Typesense as the search index.
+func TestEndToEnd(t *testing.T) {
+	dbURL := testdb.URL(t)
+	bin := filepath.Join(t.TempDir(), "quarry")
+	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	t.Run("postgres", func(t *testing.T) { endToEnd(t, bin, dbURL, nil) })
+	if u := os.Getenv("QUARRY_TEST_TYPESENSE_URL"); u != "" {
+		coll := fmt.Sprintf("e2e_%d", time.Now().UnixNano())
+		t.Run("typesense", func(t *testing.T) {
+			endToEnd(t, bin, testdb.URL(t), []string{"QUARRY_SEARCH=typesense", "QUARRY_TYPESENSE_URL=" + u,
+				"QUARRY_TYPESENSE_KEY=" + os.Getenv("QUARRY_TEST_TYPESENSE_KEY"), "QUARRY_TYPESENSE_COLLECTION=" + coll})
+		})
+		t.Cleanup(func() {
+			req, _ := http.NewRequest(http.MethodDelete, u+"/collections/"+coll, nil)
+			req.Header.Set("X-TYPESENSE-API-KEY", os.Getenv("QUARRY_TEST_TYPESENSE_KEY"))
+			if resp, err := http.DefaultClient.Do(req); err == nil {
+				resp.Body.Close()
+			}
+		})
+	}
+}
+
+const admin = "qry_e2e_admin_token_0123456789abcdef"
+
+type server struct {
+	t    *testing.T
+	base string
+	cmd  *exec.Cmd
+}
+
+func start(t *testing.T, bin, dbURL, root string, extra []string) *server {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+	cmd := exec.Command(bin, "serve")
+	cmd.Env = append(os.Environ(), "QUARRY_DATABASE_URL="+dbURL, "QUARRY_ADDR="+addr, "QUARRY_ADMIN_TOKEN="+admin,
+		"QUARRY_FILES_ROOT="+root, "QUARRY_SYNC_INTERVAL_SECS=3600", "QUARRY_HASH_DIMS=64",
+		"QUARRY_MASTER_KEY=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
+	cmd.Env = append(cmd.Env, extra...)
+	var logs bytes.Buffer
+	cmd.Stderr = &logs
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	s := &server{t: t, base: "http://" + addr, cmd: cmd}
+	t.Cleanup(func() {
+		s.stop()
+		if t.Failed() {
+			t.Logf("server log:\n%s", logs.String())
+		}
+	})
+	for i := 0; i < 100; i++ {
+		if resp, err := http.Get(s.base + "/healthz"); err == nil {
+			resp.Body.Close()
+			return s
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("server did not start:\n%s", logs.String())
+	return nil
+}
+
+func (s *server) stop() {
+	if s.cmd.Process != nil && s.cmd.ProcessState == nil {
+		s.cmd.Process.Signal(os.Interrupt)
+		s.cmd.Wait()
+	}
+}
+
+func (s *server) call(method, path, token, person string, body any, want int) map[string]any {
+	s.t.Helper()
+	var r io.Reader
+	if body != nil {
+		b, _ := json.Marshal(body)
+		r = bytes.NewReader(b)
+	}
+	req, _ := http.NewRequest(method, s.base+path, r)
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	if person != "" {
+		req.Header.Set("X-Quarry-Principal", person)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != want {
+		s.t.Fatalf("%s %s: status %d, want %d: %s", method, path, resp.StatusCode, want, data)
+	}
+	out := map[string]any{}
+	json.Unmarshal(data, &out)
+	return out
+}
+
+func titlesOf(res map[string]any) string {
+	var t []string
+	list, _ := res["results"].([]any)
+	for _, r := range list {
+		t = append(t, r.(map[string]any)["title"].(string))
+	}
+	return strings.Join(t, ",")
+}
+
+func endToEnd(t *testing.T, bin, dbURL string, extra []string) {
+	root := t.TempDir()
+	os.MkdirAll(filepath.Join(root, "handbook"), 0o755)
+	os.WriteFile(filepath.Join(root, "handbook", "expenses.md"), []byte("# Expenses\n\nSubmit receipts for travel within thirty days."), 0o644)
+	s := start(t, bin, dbURL, root, extra)
+
+	folder := s.call("POST", "/v1/sources", admin, "", map[string]any{"kind": "files", "name": "handbook",
+		"config": map[string]any{"path": filepath.Join(root, "handbook")}}, 201)
+	push := s.call("POST", "/v1/sources", admin, "", map[string]any{"kind": "push", "name": "wiki"}, 201)
+	s.call("POST", "/v1/sources/"+folder["id"].(string)+"/sync", admin, "", nil, 202)
+	s.call("POST", "/v1/sources/"+push["id"].(string)+"/documents", admin, "", map[string]any{"events": []any{
+		map[string]any{"type": "group", "group": "group:wiki:finance", "members": []string{"gina@acme.com"}},
+		map[string]any{"type": "upsert", "document": map[string]any{"external_id": "budget", "title": "Travel budget",
+			"text": "The travel budget for next year is frozen.", "acl": []string{"group:wiki:finance"}}},
+	}}, 200)
+	svc := s.call("POST", "/v1/tokens", admin, "", map[string]any{"kind": "service", "label": "e2e"}, 201)["token"].(string)
+
+	waitFor := func(person, want string) {
+		t.Helper()
+		var got string
+		for i := 0; i < 100; i++ {
+			got = titlesOf(s.call("POST", "/v1/search", svc, person, map[string]any{"query": "travel", "mode": "keyword"}, 200))
+			if got == want {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		t.Fatalf("search as %q: got %q, want %q", person, got, want)
+	}
+	waitFor("bob@acme.com", "Expenses")
+	waitFor("gina@acme.com", "Travel budget,Expenses")
+
+	// MCP: the same rules through an agent's tool call.
+	s.call("POST", "/mcp", svc, "bob@acme.com", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize",
+		"params": map[string]any{"protocolVersion": "2025-06-18", "capabilities": map[string]any{}, "clientInfo": map[string]any{"name": "e2e", "version": "1"}}}, 200)
+	res := s.call("POST", "/mcp", svc, "bob@acme.com", map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+		"params": map[string]any{"name": "search", "arguments": map[string]any{"query": "travel budget"}}}, 200)
+	if b, _ := json.Marshal(res); strings.Contains(string(b), "frozen") {
+		t.Fatalf("bob saw the finance document over MCP: %s", b)
+	}
+
+	// OpenComputer memory: a partition bound to Gina recalls her documents.
+	s.call("PUT", "/v1/partitions/acme-gina", admin, "", map[string]any{"email": "gina@acme.com"}, 200)
+	mem := s.call("POST", "/oc/memory", svc, "", map[string]any{"version": 1, "operation": "recall", "operationId": "op1",
+		"partition": "acme-gina", "input": map[string]any{"text": "travel budget"}}, 200)
+	if text, _ := mem["text"].(string); !strings.Contains(text, "frozen") {
+		t.Fatalf("recall for gina: %v", mem)
+	}
+
+	// Restart: everything is still there.
+	s.stop()
+	s = start(t, bin, dbURL, root, extra)
+	waitFor("gina@acme.com", "Travel budget,Expenses")
+}

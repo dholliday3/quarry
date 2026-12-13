@@ -1,6 +1,11 @@
-# Postgres with pgvector, Quarry, and sample data, for trying Quarry locally.
+# Postgres (ParadeDB: pgvector plus pg_search for BM25), Quarry, and sample
+# data, for trying Quarry locally.
 #
 #   docker compose up --build
+#
+# With Typesense as the search index instead:
+#
+#   QUARRY_SEARCH=typesense docker compose --profile typesense up --build
 #
 # The seed container prints a service token and who finds what. Quarry then
 # answers on http://localhost:7700 (HTTP API, /mcp and /oc/memory). Set
@@ -8,7 +13,7 @@
 # without them Quarry uses its offline hashing embedder.
 services:
   db:
-    image: pgvector/pgvector:pg17
+    image: paradedb/paradedb:0.28.0-pg17
     environment:
       POSTGRES_USER: quarry
       POSTGRES_PASSWORD: quarry
@@ -21,8 +26,8 @@ services:
       retries: 30
 
   quarry:
-    # The Go server is not built yet; this runs the Rust reference.
-    build: reference/rust
+    build: .
+    restart: on-failure
     depends_on:
       db:
         condition: service_healthy
@@ -36,10 +41,21 @@ services:
       QUARRY_EMBEDDINGS_MODEL: ${QUARRY_EMBEDDINGS_MODEL:-}
       QUARRY_MIN_SIMILARITY: ${QUARRY_MIN_SIMILARITY:-}
       QUARRY_SYNC_INTERVAL_SECS: "300"
+      QUARRY_FILES_ROOT: /seed/docs
+      QUARRY_SEARCH: ${QUARRY_SEARCH:-postgres}
+      QUARRY_TYPESENSE_URL: http://typesense:8108
+      QUARRY_TYPESENSE_KEY: ${QUARRY_TYPESENSE_KEY:-quarry_local_typesense_key}
     volumes:
       - ./examples/seed/docs:/seed/docs:ro
     ports:
       - "127.0.0.1:7700:7700"
+
+  typesense:
+    profiles: [typesense]
+    image: typesense/typesense:30.1
+    command: ["--data-dir", "/data", "--api-key", "${QUARRY_TYPESENSE_KEY:-quarry_local_typesense_key}"]
+    volumes:
+      - tsdata:/data
 
   seed:
     image: python:3.12-alpine
@@ -55,3 +71,4 @@ services:
 
 volumes:
   pgdata:
+  tsdata:
