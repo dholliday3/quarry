@@ -48,6 +48,8 @@ func Run(t *testing.T, f Factory) {
 		{"QueryTextIsNotSyntax", queryTextIsNotSyntax},
 		{"FetchHidesWhatYouCannotSee", fetchHides},
 		{"StaleFenceIsRefused", staleFence},
+		{"WriteAfterEndSyncIsFenced", writeAfterEndSync},
+		{"SetACLStaysInTenant", setACLStaysInTenant},
 		{"Records", records},
 		{"ContentModeIsKept", contentModeIsKept},
 		{"FailedSourcesBackOff", failedSourcesBackOff},
@@ -544,5 +546,41 @@ func failedSourcesBackOff(t *testing.T, e *engine.Engine) {
 	}
 	if !due() {
 		t.Fatal("asking for a run overrides the wait")
+	}
+}
+
+// A run whose lease was released (not taken over) is fenced too.
+func writeAfterEndSync(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src, err := e.Store.CreateSource(ctx, model.Source{TenantID: Tenant, Kind: "files", Name: "f"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, _, err := e.Store.BeginSync(ctx, src.ID, "a", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Store.EndSync(ctx, f, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Store.DeleteDocuments(ctx, f, Tenant, src.ID, []string{"x"}); !errors.Is(err, store.ErrFenced) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// SetACL with another tenant changes nothing.
+func setACLStaysInTenant(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src := source(t, e, "docs")
+	apply(t, e, src.ID, doc("1", "Plan", "merger plan", "user:ana@example.com"))
+	id := model.DocumentID(src.ID, "1")
+	if err := e.Store.EnsureTenant(ctx, "other", "Other"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Store.SetACL(ctx, store.Fence{}, "other", id, []string{acl.Public}); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("SetACL in another tenant: got %v, want ErrNotFound", err)
+	}
+	if got := indexTitles(t, e, search.Keyword, "merger", []string{acl.Public}); len(got) != 0 {
+		t.Fatalf("another tenant's SetACL opened the document: %v", got)
 	}
 }

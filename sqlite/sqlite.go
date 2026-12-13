@@ -44,6 +44,7 @@ type DB struct {
 	r    *sql.DB
 	lock *os.File
 	vec  *vectors
+	df   dfCache
 
 	// wmu orders writes with their updates to the in-memory vectors.
 	wmu sync.Mutex
@@ -84,7 +85,10 @@ func Open(ctx context.Context, path string, opt Options) (*DB, error) {
 		db.Close()
 		return nil, err
 	}
-	pragmas := "_pragma=busy_timeout(10000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)"
+	// A large page cache and memory-mapped reads keep the file's hot pages
+	// in memory; without them every lookup reads the disk.
+	pragmas := "_pragma=busy_timeout(10000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)" +
+		"&_pragma=cache_size(-65536)&_pragma=mmap_size(1073741824)&_pragma=temp_store(MEMORY)"
 	u := "file:" + (&url.URL{Path: path}).EscapedPath()
 	if db.w, err = sql.Open("sqlite", u+"?_txlock=immediate&_pragma=journal_mode(WAL)&"+pragmas); err != nil {
 		return fail(err)
@@ -128,7 +132,9 @@ func (db *DB) Close() error {
 		errs = append(errs, db.r.Close())
 	}
 	if db.w != nil {
-		// Fold the WAL back into the file so it is one file at rest.
+		// Refresh the planner's statistics, and fold the WAL back into
+		// the file so it is one file at rest.
+		_, _ = db.w.Exec(`PRAGMA optimize`)
 		_, _ = db.w.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 		errs = append(errs, db.w.Close())
 	}
@@ -267,7 +273,9 @@ CREATE TABLE IF NOT EXISTS documents (
 	indexed_at   INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS documents_source ON documents (source_id, external_id);
-CREATE INDEX IF NOT EXISTS documents_tenant ON documents (tenant_id);
+-- No index on tenant_id alone: the planner preferred it to primary-key
+-- lookups and walked a whole tenant for a handful of ids.
+DROP INDEX IF EXISTS documents_tenant;
 
 CREATE TABLE IF NOT EXISTS document_acl (
 	document_id TEXT NOT NULL REFERENCES documents ON DELETE CASCADE,

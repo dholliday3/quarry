@@ -19,7 +19,9 @@ which tier fits.
 | --- | --- | --- |
 | Driver | `modernc.org/sqlite`, pure Go | No CGO: one static binary that cross-compiles. It ships FTS5. The cost is speed: it is SQLite translated to Go, roughly 1.5 to 3 times slower than the C library. |
 | Keyword search | FTS5 with `bm25()`, title weighted 2x, Porter stemming | Real BM25 (inverse document frequency), which Postgres's built-in `ts_rank_cd` lacks. |
-| Permissions on keyword search | Rank with FTS5 alone, then keep passages the caller may see; if too few survive, one query that filters as it ranks | Three times faster than filtering every match when most matches are visible, and a narrow caller (anonymous, one small group, a small tenant in a shared file) never loses a result or pays for repeated deeper rounds. |
+| Permissions on keyword search | Rank with FTS5 alone, then keep passages the caller may see; if too few survive, one query that filters as it ranks. A caller who can see under a quarter of the passages (counted from a cached tally per permission token) goes straight to the filtered query | Three times faster than filtering every match when most matches are visible, and a narrow caller (anonymous, one small group, a small tenant in a shared file) never loses a result or pays for repeated deeper rounds. |
+| Common query words | A word in at least one passage in eight is dropped while a rarer word remains (cached document frequencies) | FTS5 has no early stopping, so a word like "policy" makes it score most of the file. BM25 gives such words almost no weight, so results barely move (nDCG 0.900 to 0.898 at 100,000 documents) while the slowest searches get three times faster. |
+| Page cache | 64 MB cache, 1 GB memory map, lookups by primary key | The defaults (2 MB cache, no map) made fetching a document cost 20 ms at 10,000 documents; now 0.2 ms. |
 | Vector search | Scan over every vector in memory the caller may see, permissions checked before scoring; candidates then re-checked against the file | Filtering first means a restricted user never loses recall, which approximate indexes that filter afterwards can. The re-check covers the moment between a commit and the in-memory update, so an unshared document is never found by vector even then. |
 | Vector precision | 8-bit in memory, top candidates rescored from the stored float32 vectors | A quarter of the memory and about 1.5 times faster, with the same results in every benchmark. `Options.FullPrecision` keeps float32. |
 | Hybrid | Keyword and vector run side by side, fused by reciprocal rank fusion | Same fusion as the Postgres index. |
@@ -39,30 +41,63 @@ it is its own index.
 
 ## Tests
 
-`storetest.Run` is one suite for every backend: 14 checks through the
+`storetest.Run` is one suite for every backend: 22 checks through the
 engine and through the backend's own index (so an index leak shows even
 though the engine re-checks permissions). It covers permissions in every
 search mode, sharing and unsharing, deletes, source deletes, byte-order
 range retains, tenants and embedding models kept apart, query text that
-looks like search syntax, fetch, sync fences, records, and searches racing
-writes. It passes on Postgres (ParadeDB image), SQLite, and SQLite with
+looks like search syntax, fetch, sync fences (including a write after
+`EndSync`), `SetACL` staying inside its tenant, content modes, failed-source
+backoff, records, and searches racing writes. It passes on Postgres (ParadeDB image), SQLite, and SQLite with
 full-precision vectors. `go test ./storetest` runs SQLite always and
 Postgres when `QUARRY_TEST_DATABASE_URL` is set.
 
 ## Benchmark
 
-These numbers come from a SQLite-and-Postgres harness written alongside
-this tier (an earlier version of this PR, commit ab22c89, before `bench`
-and `cmd/quarry-bench` landed). The shared `quarry-bench` will cover SQLite once its runner takes
-a `-backend sqlite`, which needs only `sqlite.Open` in place of the
-Postgres store and index. The harness wrote and searched through each
-backend directly, with identical data and questions. Quality used the
-bundled sample (36 policy documents, 14 questions in other words than the
-answers) plus made-up distractor documents. Every document was in one of
-four groups, and every question was asked again as each one-group person
-and as nobody to count leaks. Embeddings were the offline hashing embedder,
-which behaves like a second keyword matcher: these numbers compare the
-engines and the plumbing, not semantic search.
+### The shared benchmark (`quarry-bench`)
+
+`quarry-bench -backend sqlite` runs the shared benchmark against a SQLite
+file (`-sqlite-path`, default a temporary file), with the same synthetic
+corpus, questions, permission groups and gates as Postgres and Typesense:
+
+```sh
+go run ./cmd/quarry-bench -backend sqlite -docs 100000
+```
+
+Synthetic corpus, hashing embedder at 256 dimensions, 4 concurrent
+searches, one 4-core machine, 13 December 2026, Postgres on the ParadeDB
+image with default settings:
+
+| | SQLite 10k | Postgres 10k | SQLite 100k | Postgres 100k |
+| --- | --- | --- | --- | --- |
+| nDCG@10 keyword | 0.899 | 0.894 | 0.898 | 0.900 |
+| nDCG@10 hybrid | 0.497 | 0.445 | 0.496 | 0.449 |
+| Keyword p50 / p95 | 17.1 / 30.8 ms | 11.4 / 16.8 ms | 17.3 / 48.9 ms | 28.6 / 44.9 ms |
+| Vector p50 / p95 | 9.8 ms | 9.3 ms | 16.0 / 28.5 ms | 12.6 / 19.2 ms |
+| Hybrid p50 / p95 | 25.4 / 40.7 ms | 20.1 / 27.5 ms | 32.8 / 71.3 ms | 35.7 / 51.1 ms |
+| Fetch p50 | 0.2 ms | | | |
+| Permission leaks | 0 | 0 | 0 | 0 |
+| Indexing | | | 1,391 documents/s | 805 documents/s |
+| Disk | | | 660 MiB | |
+
+Both pass the shared 150 ms gates at 100,000 documents. Postgres has the
+steadier tail; SQLite indexes faster and needs no server. Hybrid quality is
+low on both because the hashing embedder adds noise, not meaning.
+
+### The earlier harness
+
+The numbers below come from a SQLite-and-Postgres harness written alongside
+this tier (commit ab22c89, before `bench` and `cmd/quarry-bench` landed),
+kept because they cover 768 dimensions and 290,000 passages. That harness
+wrote and searched through each backend directly, with identical data and
+questions. Quality used the bundled sample (36 policy documents, 14
+questions in other words than the answers) plus made-up distractor
+documents. Every document was in one of four groups, and every question was
+asked again as each one-group person and as nobody to count leaks.
+Embeddings were the offline hashing embedder, which behaves like a second
+keyword matcher: these numbers compare the engines and the plumbing, not
+semantic search. They predate the cache, pruning and routing changes above,
+so keyword times here are higher than SQLite gives today.
 
 Two kinds of distractors:
 
@@ -77,7 +112,7 @@ Run on one 4-core, 15 GB machine on 13 December 2026. Postgres is the
 `paradedb/paradedb` image (pg_search 0.28, pgvector 0.8.7) with default
 settings, on the same machine.
 
-### 50,000 zipf documents (72,760 passages), 768 dimensions
+#### 50,000 zipf documents (72,760 passages), 768 dimensions
 
 | | SQLite | Postgres |
 | --- | --- | --- |
@@ -101,7 +136,7 @@ neighbours first and drops what the person may not see afterwards. Rerun with
 `QUARRY_EMBEDDINGS_URL` before judging Postgres's vector quality. Keeping
 the HNSW index up to date is also why Postgres indexes 12 times slower here.
 
-### 20,000 flat documents (the eval.py recipe), 384 dimensions
+#### 20,000 flat documents (the eval.py recipe), 384 dimensions
 
 | | SQLite | Postgres |
 | --- | --- | --- |
@@ -182,18 +217,13 @@ model; then the sample also measures indexing speed.
 
 ## Open items
 
-- The Postgres store's `checkFence` scans NULL into a bool when a run
-  writes after `EndSync` (lease released, not taken over), so it returns a
-  scan error instead of `ErrFenced`. SQLite wraps the check in `coalesce`;
-  Postgres needs the same, and then `storetest` can check it on both.
-- `SetACL` on Postgres updates by document id alone; SQLite also requires
-  the tenant. Postgres should match.
-
-- `model.Source.ContentMode` is not yet stored by either backend; the
-  SQLite tier keeps full text unless the engine writes an empty body.
 - Typesense and pg_search could be benchmarked with tuned settings; the
   Postgres numbers above are out of the box.
 - The sample test's built-in questions test finding a known document, not
   understanding paraphrase. A model-written question set is the next step.
 - Go has no stable SIMD yet; an assembly or `simd` dot product would make
   the vector scan several times faster and move the limit up.
+- Keyword p95 on SQLite grows faster than on Postgres (49 ms against 45 ms
+  at 100,000 documents, but 31 against 17 at 10,000). If that matters
+  before 100,000 documents, the next step is a smaller FTS5 table (a
+  separate title column only) or `detail=column`.

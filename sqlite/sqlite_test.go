@@ -3,13 +3,11 @@ package sqlite_test
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
 	"sort"
 	"testing"
-	"time"
 
 	"github.com/dholliday3/quarry/acl"
 	"github.com/dholliday3/quarry/chunk"
@@ -194,24 +192,6 @@ func TestDecomposedQueryMatches(t *testing.T) {
 	}
 }
 
-// A write from a run whose lease was released (not just taken over) is
-// fenced too, not a scan error.
-func TestWriteAfterEndSyncIsFenced(t *testing.T) {
-	db := open(t)
-	ctx := context.Background()
-	src := source(t, db, "s")
-	f, _, err := db.BeginSync(ctx, src.ID, "a", time.Minute)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.EndSync(ctx, f, nil); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.DeleteDocuments(ctx, f, tenant, src.ID, []string{"x"}); !errors.Is(err, store.ErrFenced) {
-		t.Fatalf("got %v", err)
-	}
-}
-
 // The vector path checks permissions against the file, so a change the
 // in-memory copy has not seen yet still hides the document. The change is
 // made behind the DB's back to stand for that moment.
@@ -255,5 +235,22 @@ func TestDeleteSourceDropsEveryVector(t *testing.T) {
 	}
 	if err := db.CheckIndex(ctx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Words in most passages are dropped from the query, but a query made only
+// of them still finds something.
+func TestCommonWordsArePrunedNotLost(t *testing.T) {
+	db := open(t)
+	src := source(t, db, "s")
+	for i := range 40 {
+		put(t, db, store.Fence{}, src.ID, fmt.Sprint(i), fmt.Sprint("Note ", i), "the team and the plan", acl.Public)
+	}
+	put(t, db, store.Fence{}, src.ID, "x", "Pelican", "the team saw a pelican", acl.Public)
+	if got := find(t, db, search.Keyword, "the pelican", principal("")); len(got) == 0 || got[0] != "Pelican" && !slices.Contains(got, "Pelican") {
+		t.Fatalf("rare word lost: %v", got)
+	}
+	if got := find(t, db, search.Keyword, "the team", principal("")); len(got) == 0 {
+		t.Fatal("a query of only common words found nothing")
 	}
 }

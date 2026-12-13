@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 
 	"github.com/dholliday3/quarry/search"
@@ -156,11 +157,22 @@ const maxTerms = 128
 // filters as it ranks, so filtering never loses a result and a narrow
 // caller never pays for repeated deeper rounds.
 func (db *DB) keyword(ctx context.Context, q search.Query, n int) ([]search.Hit, error) {
-	match := matchQuery(q.Text)
-	if match == "" {
-		return nil, nil
+	terms, err := db.prune(ctx, queryTerms(q.Text))
+	if err != nil || len(terms) == 0 {
+		return nil, err
 	}
+	match := strings.Join(terms, " OR ")
 	weight := fmt.Sprint(TitleWeight)
+	// A caller who sees a small share of the documents would almost always
+	// fall through to the filtered query, so go there first: FTS5 scores
+	// every match on each query, and two queries would pay that twice.
+	share, err := db.df.visibleShare(ctx, db, q.Tokens)
+	if err != nil {
+		return nil, err
+	}
+	if share < 0.25 {
+		return db.rankVisible(ctx, q, match, weight, n)
+	}
 	depth := n * 4
 	ranked, err := db.rank(ctx, match, weight, depth)
 	if err != nil {
@@ -275,10 +287,10 @@ func (db *DB) visible(ctx context.Context, q search.Query, rs []ranked, n int) (
 	return out, nil
 }
 
-// matchQuery turns free text into an FTS5 query that matches any of its
-// words, as BM25 search usually does. Each word is quoted, so FTS5 syntax
-// in the text (AND, NEAR, column filters, *) is read as words.
-func matchQuery(text string) string {
+// queryTerms turns free text into quoted FTS5 terms, to be matched with OR
+// as BM25 search usually does. Quoting makes FTS5 syntax in the text (AND,
+// NEAR, column filters, *) plain words.
+func queryTerms(text string) []string {
 	// Combining marks stay inside words, so decomposed text ("re\u0301sume\u0301",
 	// common from macOS and PDFs) is one word, as FTS5's tokenizer sees it.
 	words := strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
@@ -296,7 +308,139 @@ func matchQuery(text string) string {
 			break
 		}
 	}
-	return strings.Join(terms, " OR ")
+	return terms
+}
+
+// prune drops query terms found in at least 1/pruneDivisor of the passages,
+// keeping the rarest term if all are that common. Such terms carry little
+// BM25 weight (FTS5's inverse document frequency floors at almost zero for
+// terms in half the passages), but matching them makes FTS5 score a large
+// share of the file, which is most of a keyword search's time for
+// questions full of words like "the" and "how".
+func (db *DB) prune(ctx context.Context, terms []string) ([]string, error) {
+	if len(terms) < 2 {
+		return terms, nil
+	}
+	total, err := db.df.total(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	out := terms[:0:0]
+	rarest, rarestDF := "", int64(-1)
+	for _, t := range terms {
+		n, err := db.df.of(ctx, db, t)
+		if err != nil {
+			return nil, err
+		}
+		if rarestDF < 0 || n < rarestDF {
+			rarest, rarestDF = t, n
+		}
+		if pruneDivisor*n < total {
+			out = append(out, t)
+		}
+	}
+	if len(out) == 0 {
+		out = []string{rarest}
+	}
+	return out, nil
+}
+
+// dfCache remembers how many passages match a term. It is refreshed when
+// the passage count has moved by more than 5% or 30 seconds have passed,
+// so pruning follows the data without a count on every search.
+type dfCache struct {
+	mu    sync.Mutex
+	n     int64
+	at    time.Time
+	terms map[string]int64
+	// docs and byToken count documents in all and per permission token,
+	// to estimate how much of the file a caller may see.
+	docs    int64
+	byToken map[string]int64
+}
+
+// visibleShare estimates the share of documents the tokens may see: the
+// sum of each token's documents, so an overestimate when they overlap.
+func (c *dfCache) visibleShare(ctx context.Context, db *DB, tokens []string) (float64, error) {
+	if _, err := c.total(ctx, db); err != nil {
+		return 0, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.byToken == nil {
+		rows, err := db.r.QueryContext(ctx, `SELECT token, count(*) FROM document_acl GROUP BY token`)
+		if err != nil {
+			return 0, err
+		}
+		defer rows.Close()
+		by := map[string]int64{}
+		for rows.Next() {
+			var t string
+			var n int64
+			if err := rows.Scan(&t, &n); err != nil {
+				return 0, err
+			}
+			by[t] = n
+		}
+		if err := rows.Err(); err != nil {
+			return 0, err
+		}
+		if err := db.r.QueryRowContext(ctx, `SELECT count(*) FROM documents`).Scan(&c.docs); err != nil {
+			return 0, err
+		}
+		c.byToken = by
+	}
+	if c.docs == 0 {
+		return 1, nil
+	}
+	var seen int64
+	for _, t := range tokens {
+		seen += c.byToken[t]
+	}
+	return min(1, float64(seen)/float64(c.docs)), nil
+}
+
+func (c *dfCache) total(ctx context.Context, db *DB) (int64, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.terms != nil && time.Since(c.at) < 30*time.Second {
+		return c.n, nil
+	}
+	var n int64
+	if err := db.r.QueryRowContext(ctx, `SELECT count(*) FROM passages`).Scan(&n); err != nil {
+		return 0, err
+	}
+	if c.terms == nil || 20*abs(n-c.n) > c.n || time.Since(c.at) >= 30*time.Second {
+		c.terms = map[string]int64{}
+		c.byToken = nil
+	}
+	c.n, c.at = n, time.Now()
+	return n, nil
+}
+
+func (c *dfCache) of(ctx context.Context, db *DB, term string) (int64, error) {
+	c.mu.Lock()
+	n, ok := c.terms[term]
+	c.mu.Unlock()
+	if ok {
+		return n, nil
+	}
+	if err := db.r.QueryRowContext(ctx, `SELECT count(*) FROM passages_fts WHERE passages_fts MATCH ?`, term).Scan(&n); err != nil {
+		return 0, err
+	}
+	c.mu.Lock()
+	if c.terms != nil {
+		c.terms[term] = n
+	}
+	c.mu.Unlock()
+	return n, nil
+}
+
+func abs(x int64) int64 {
+	if x < 0 {
+		return -x
+	}
+	return x
 }
 
 // Stats is what the database holds and costs.
@@ -344,3 +488,33 @@ func (db *DB) CheckIndex(ctx context.Context) error {
 	}
 	return nil
 }
+
+// SourceSize is what one source holds in the file.
+type SourceSize struct {
+	Documents     int64
+	Passages      int64
+	DocumentBytes int64 // stored document fields, full text included
+	PassageBytes  int64 // passage text and stored vectors
+}
+
+// SourceSizes measures one source, for benchmarks and the advisor.
+func (db *DB) SourceSizes(ctx context.Context, sourceID string) (SourceSize, error) {
+	var s SourceSize
+	err := db.r.QueryRowContext(ctx, `SELECT
+			(SELECT count(*) FROM documents WHERE source_id = ?1),
+			(SELECT count(*) FROM passages WHERE source_id = ?1),
+			(SELECT coalesce(sum(length(id) + length(external_id) + length(title) + length(url) + length(author)
+				+ length(content_hash) + length(acl) + length(CAST(body AS BLOB))), 0) FROM documents WHERE source_id = ?1),
+			(SELECT coalesce(sum(length(CAST(text AS BLOB)) + coalesce(length(embedding), 0)), 0) FROM passages WHERE source_id = ?1)`,
+		sourceID).Scan(&s.Documents, &s.Passages, &s.DocumentBytes, &s.PassageBytes)
+	return s, err
+}
+
+// pruneDivisor: a query term found in at least 1/pruneDivisor of the
+// passages is dropped (keeping the rarest term). Above half, FTS5's BM25
+// gives such a term almost no weight anyway; between an eighth and a half
+// its weight is small next to rarer words. On the shared synthetic
+// benchmark at 100k passages, dropping from an eighth (rather than half)
+// left keyword nDCG@10 at 0.898 against 0.900 and cut keyword p95 from 150
+// to 49 ms and hybrid p95 from 246 to 71 ms.
+const pruneDivisor = 8

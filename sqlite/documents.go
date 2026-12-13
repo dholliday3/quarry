@@ -138,7 +138,7 @@ func (db *DB) SetACL(ctx context.Context, f store.Fence, tenantID, docID string,
 			return err
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
-			return nil
+			return store.ErrNotFound
 		}
 		if err := writeACL(ctx, tx, docID, acl); err != nil {
 			return err
@@ -200,10 +200,12 @@ func (db *DB) deleteDocs(ctx context.Context, f store.Fence, query string, args 
 func (db *DB) Documents(ctx context.Context, tenantID string, ids []string, withBody bool) (map[string]model.Document, error) {
 	body := "''"
 	if withBody {
-		body = "body"
+		body = "d.body"
 	}
-	rows, err := db.r.QueryContext(ctx, `SELECT id, source_id, external_id, title, url, author, updated_at, acl, `+body+`
-		FROM documents WHERE tenant_id = ? AND id IN (SELECT value FROM json_each(?))`, tenantID, list(ids))
+	// Look up each id by primary key; the + keeps the planner from walking
+	// the tenant's documents instead.
+	rows, err := db.r.QueryContext(ctx, `SELECT d.id, d.source_id, d.external_id, d.title, d.url, d.author, d.updated_at, d.acl, `+body+`
+		FROM documents d WHERE d.id IN (SELECT value FROM json_each(?)) AND +d.tenant_id = ?`, list(ids), tenantID)
 	if err != nil {
 		return nil, err
 	}
