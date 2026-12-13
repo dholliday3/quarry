@@ -1,0 +1,259 @@
+package sqlite_test
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"sort"
+	"testing"
+	"time"
+
+	"github.com/dholliday3/quarry/acl"
+	"github.com/dholliday3/quarry/chunk"
+	"github.com/dholliday3/quarry/embed"
+	"github.com/dholliday3/quarry/model"
+	"github.com/dholliday3/quarry/search"
+	"github.com/dholliday3/quarry/sqlite"
+	"github.com/dholliday3/quarry/store"
+)
+
+const tenant = "default"
+
+var emb = embed.Hash{Dims: 64}
+
+func open(t testing.TB) *sqlite.DB {
+	t.Helper()
+	return openAt(t, filepath.Join(t.TempDir(), "quarry.db"))
+}
+
+func openAt(t testing.TB, path string) *sqlite.DB {
+	t.Helper()
+	db, err := sqlite.Open(context.Background(), path, sqlite.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if err := db.EnsureTenant(context.Background(), tenant, "Test"); err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
+
+func source(t testing.TB, db *sqlite.DB, name string) model.Source {
+	t.Helper()
+	src, err := db.CreateSource(context.Background(), model.Source{TenantID: tenant, Kind: "push", Name: name})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return src
+}
+
+// put writes a document the way the engine does: chunked, embedded.
+func put(t testing.TB, db *sqlite.DB, f store.Fence, sourceID, extID, title, text string, tokens ...string) string {
+	t.Helper()
+	d := model.Document{ID: model.DocumentID(sourceID, extID), TenantID: tenant, SourceID: sourceID, ExternalID: extID,
+		Title: title, ACL: acl.Normalize(tokens), Body: text, ContentHash: title + text}
+	var ps []model.Passage
+	for _, c := range chunk.Text(title + "\n\n" + text) {
+		ps = append(ps, model.Passage{Text: c, Embedding: emb.One(c)})
+	}
+	if err := db.PutDocument(context.Background(), f, d, ps, emb.Model()); err != nil {
+		t.Fatal(err)
+	}
+	return d.ID
+}
+
+func find(t testing.TB, db *sqlite.DB, mode search.Mode, text string, tokens []string, sources ...string) []string {
+	t.Helper()
+	hits, err := db.Search(context.Background(), search.Query{TenantID: tenant, Text: text, Vector: emb.One(text), Model: emb.Model(),
+		Tokens: tokens, SourceIDs: sources, Limit: 20, Mode: mode})
+	if err != nil {
+		t.Fatal(err)
+	}
+	docs, err := db.Documents(context.Background(), tenant, docIDs(hits), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var titles []string
+	seen := map[string]bool{}
+	for _, h := range hits {
+		if !seen[h.DocumentID] {
+			seen[h.DocumentID] = true
+			titles = append(titles, docs[h.DocumentID].Title)
+		}
+	}
+	sort.Strings(titles)
+	return titles
+}
+
+func docIDs(hits []search.Hit) []string {
+	var ids []string
+	for _, h := range hits {
+		ids = append(ids, h.DocumentID)
+	}
+	return ids
+}
+
+var modes = []search.Mode{search.Hybrid, search.Keyword, search.Vector}
+
+func principal(email string) []string {
+	if email == "" {
+		return acl.Anonymous().Tokens
+	}
+	return acl.ForEmail(email).Tokens
+}
+
+func TestDeletesLeaveNoTrace(t *testing.T) {
+	db := open(t)
+	ctx := context.Background()
+	a, b := source(t, db, "a"), source(t, db, "b")
+	put(t, db, store.Fence{}, a.ID, "1", "Alpha one", "zebra", acl.Public)
+	put(t, db, store.Fence{}, a.ID, "2", "Alpha two", "zebra", acl.Public)
+	put(t, db, store.Fence{}, a.ID, "3", "Alpha three", "zebra", acl.Public)
+	put(t, db, store.Fence{}, b.ID, "1", "Beta one", "zebra", acl.Public)
+	pub := principal("")
+
+	if n, err := db.DeleteDocuments(ctx, store.Fence{}, tenant, a.ID, []string{"1", "missing"}); err != nil || n != 1 {
+		t.Fatalf("delete: %d %v", n, err)
+	}
+	if n, err := db.Retain(ctx, store.Fence{}, tenant, a.ID, []string{"3"}, "", ""); err != nil || n != 1 {
+		t.Fatalf("retain: %d %v", n, err)
+	}
+	for _, mode := range modes {
+		if got := find(t, db, mode, "zebra", pub); !slices.Equal(got, []string{"Alpha three", "Beta one"}) {
+			t.Errorf("%s after delete and retain: %v", mode, got)
+		}
+	}
+	if err := db.DeleteSource(ctx, tenant, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range modes {
+		if got := find(t, db, mode, "zebra", pub); !slices.Equal(got, []string{"Beta one"}) {
+			t.Errorf("%s after deleting the source: %v", mode, got)
+		}
+	}
+	st, err := db.Stats(ctx)
+	if err != nil || st.Documents != 1 || st.Passages != 1 || st.VectorsLoaded != 1 {
+		t.Fatalf("stats %+v %v", st, err)
+	}
+	// The FTS index must hold exactly the live passages.
+	if err := db.CheckIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReopenLoadsVectorsFromTheFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "q.db")
+	ctx := context.Background()
+	db, err := sqlite.Open(ctx, path, sqlite.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.EnsureTenant(ctx, tenant, "T")
+	src, _ := db.CreateSource(ctx, model.Source{TenantID: tenant, Kind: "push", Name: "s"})
+	put(t, db, store.Fence{}, src.ID, "1", "Persisted", "narwhal tusks", acl.Public)
+	put(t, db, store.Fence{}, src.ID, "2", "Hidden", "narwhal tusks", "user:ana@example.com")
+	if _, err := sqlite.Open(ctx, path, sqlite.Options{}); err == nil {
+		t.Fatal("a second open of the same file should fail while the first holds it")
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db = openAt(t, path)
+	if got := find(t, db, search.Vector, "narwhal tusks", principal("")); !slices.Equal(got, []string{"Persisted"}) {
+		t.Fatalf("after reopening: %v", got)
+	}
+}
+
+// When the best keyword matches are all hidden from the caller, the search
+// must rank deeper rather than come back short.
+func TestKeywordRanksDeeperPastHiddenMatches(t *testing.T) {
+	db := open(t)
+	src := source(t, db, "s")
+	for i := range 400 {
+		put(t, db, store.Fence{}, src.ID, fmt.Sprint("h", i), "Quokka quokka", "quokka quokka quokka", "user:ana@example.com")
+	}
+	put(t, db, store.Fence{}, src.ID, "p", "Wildlife list", "a single quokka among many other animals listed here", acl.Public)
+	hits, err := db.Search(context.Background(), search.Query{TenantID: tenant, Text: "quokka", Tokens: principal("bob@example.com"), Limit: 5, Mode: search.Keyword})
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("bob should find the one public match: %v %v", hits, err)
+	}
+}
+
+func TestDecomposedQueryMatches(t *testing.T) {
+	db := open(t)
+	src := source(t, db, "s")
+	put(t, db, store.Fence{}, src.ID, "1", "CV", "my résumé and a naïve plan", acl.Public)
+	for _, q := range []string{"résumé", "résumé", "naïve"} {
+		if got := find(t, db, search.Keyword, q, principal("")); !slices.Equal(got, []string{"CV"}) {
+			t.Errorf("%q: %v", q, got)
+		}
+	}
+}
+
+// A write from a run whose lease was released (not just taken over) is
+// fenced too, not a scan error.
+func TestWriteAfterEndSyncIsFenced(t *testing.T) {
+	db := open(t)
+	ctx := context.Background()
+	src := source(t, db, "s")
+	f, _, err := db.BeginSync(ctx, src.ID, "a", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EndSync(ctx, f, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.DeleteDocuments(ctx, f, tenant, src.ID, []string{"x"}); !errors.Is(err, store.ErrFenced) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// The vector path checks permissions against the file, so a change the
+// in-memory copy has not seen yet still hides the document. The change is
+// made behind the DB's back to stand for that moment.
+func TestVectorSearchRechecksPermissionsInTheFile(t *testing.T) {
+	for _, full := range []bool{false, true} {
+		path := filepath.Join(t.TempDir(), "q.db")
+		db, err := sqlite.Open(context.Background(), path, sqlite.Options{FullPrecision: full})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		db.EnsureTenant(context.Background(), tenant, "T")
+		src := source(t, db, "s")
+		id := put(t, db, store.Fence{}, src.ID, "1", "Plan", "merger plan", acl.Public)
+		raw, err := sql.Open("sqlite", "file:"+path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := raw.Exec(`DELETE FROM document_acl WHERE document_id = ?`, id); err != nil {
+			t.Fatal(err)
+		}
+		raw.Close()
+		if got := find(t, db, search.Vector, "merger plan", principal("bob@example.com")); len(got) != 0 {
+			t.Errorf("full precision %v: found %v after the file revoked it", full, got)
+		}
+	}
+}
+
+func TestDeleteSourceDropsEveryVector(t *testing.T) {
+	db := open(t)
+	ctx := context.Background()
+	db.EnsureTenant(ctx, "other", "O")
+	src := source(t, db, "s")
+	// A document written under another tenant than its source's.
+	d := model.Document{ID: "odd", TenantID: "other", SourceID: src.ID, ExternalID: "odd", Title: "Odd", ACL: []string{acl.Public}, ContentHash: "h"}
+	if err := db.PutDocument(ctx, store.Fence{}, d, []model.Passage{{Text: "odd", Embedding: emb.One("odd")}}, emb.Model()); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.DeleteSource(ctx, tenant, src.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CheckIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+}

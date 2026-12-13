@@ -1,0 +1,333 @@
+// Package sqlite is Quarry's small tier: one file holds tenants, tokens,
+// sources, documents, passages, embeddings and permissions, and one process
+// both stores and searches it. There is no server to run.
+//
+// Keyword search is SQLite's FTS5 with its bm25() ranking. Vector search
+// compares the query with every passage the caller may see: embeddings are
+// stored as float32 blobs and held in memory as 8-bit vectors, and the best
+// candidates are rescored exactly from the file. Both lists are fused by
+// reciprocal rank fusion, as the Postgres backend does.
+//
+// The type is a store.Backend, method for method the same as the Postgres
+// store, and a search.Index itself (see docs/sqlite-tier.md).
+//
+// Only one process may open a file at a time: the in-memory vectors would
+// go stale if another process wrote to it, so Open takes a lock on the file
+// (on Unix and Windows) and fails if another process holds it.
+package sqlite
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	_ "modernc.org/sqlite" // pure-Go SQLite with FTS5; no CGO
+
+	"github.com/dholliday3/quarry/store"
+)
+
+// DB is one Quarry database file.
+type DB struct {
+	path string
+	// w has a single connection: SQLite allows one writer, and a single
+	// connection makes "commit, then update the vectors" one ordered step.
+	w *sql.DB
+	// r serves reads concurrently (WAL mode).
+	r    *sql.DB
+	lock *os.File
+	vec  *vectors
+
+	// wmu orders writes with their updates to the in-memory vectors.
+	wmu sync.Mutex
+}
+
+// Options tunes Open. The zero value is fine.
+type Options struct {
+	// ReadConns is how many connections serve searches; default GOMAXPROCS.
+	ReadConns int
+	// Workers is how many goroutines share a vector search; default
+	// GOMAXPROCS.
+	Workers int
+	// FullPrecision keeps float32 vectors in memory instead of 8-bit ones
+	// rescored from the file: four times the memory, a few times slower,
+	// for no measurable gain in the benchmarks (docs/sqlite-tier.md).
+	FullPrecision bool
+}
+
+func (o Options) workers() int {
+	if o.Workers > 0 {
+		return o.Workers
+	}
+	return runtime.GOMAXPROCS(0)
+}
+
+// Open opens (creating if needed) the database file at path and loads its
+// embeddings into memory.
+func Open(ctx context.Context, path string, opt Options) (*DB, error) {
+	if path == "" || path == ":memory:" || strings.HasPrefix(path, "file:") {
+		return nil, fmt.Errorf("sqlite: give a file path, not %q", path)
+	}
+	lock, err := lockFile(path + ".lock")
+	if err != nil {
+		return nil, err
+	}
+	db := &DB{path: path, lock: lock}
+	fail := func(err error) (*DB, error) {
+		db.Close()
+		return nil, err
+	}
+	pragmas := "_pragma=busy_timeout(10000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)"
+	u := "file:" + (&url.URL{Path: path}).EscapedPath()
+	if db.w, err = sql.Open("sqlite", u+"?_txlock=immediate&_pragma=journal_mode(WAL)&"+pragmas); err != nil {
+		return fail(err)
+	}
+	db.w.SetMaxOpenConns(1)
+	db.w.SetConnMaxIdleTime(0)
+	db.w.SetConnMaxLifetime(0)
+	var version int
+	if err := db.w.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
+		return fail(err)
+	}
+	if version > schemaVersion {
+		return fail(fmt.Errorf("sqlite: %s was written by a newer Quarry (schema %d, this build knows %d)", path, version, schemaVersion))
+	}
+	if _, err := db.w.ExecContext(ctx, schema+fmt.Sprintf("PRAGMA user_version = %d;", schemaVersion)); err != nil {
+		return fail(fmt.Errorf("sqlite: migrate: %w", err))
+	}
+	if db.r, err = sql.Open("sqlite", u+"?_pragma=query_only(1)&"+pragmas); err != nil {
+		return fail(err)
+	}
+	n := opt.ReadConns
+	if n <= 0 {
+		n = runtime.GOMAXPROCS(0)
+	}
+	db.r.SetMaxOpenConns(n)
+	db.r.SetMaxIdleConns(n)
+	db.vec = newVectors(opt.workers(), !opt.FullPrecision)
+	if err := db.loadVectors(ctx); err != nil {
+		return fail(err)
+	}
+	return db, nil
+}
+
+// Path is the database file.
+func (db *DB) Path() string { return db.path }
+
+// Close releases the file.
+func (db *DB) Close() error {
+	var errs []error
+	if db.r != nil {
+		errs = append(errs, db.r.Close())
+	}
+	if db.w != nil {
+		// Fold the WAL back into the file so it is one file at rest.
+		_, _ = db.w.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+		errs = append(errs, db.w.Close())
+	}
+	if db.lock != nil {
+		errs = append(errs, unlockFile(db.lock))
+	}
+	return errors.Join(errs...)
+}
+
+// write runs fn in an immediate transaction, then, only if it committed,
+// applies its changes to the in-memory vectors.
+func (db *DB) write(ctx context.Context, fn func(tx *sql.Tx, ch *change) error) error {
+	db.wmu.Lock()
+	defer db.wmu.Unlock()
+	tx, err := db.w.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	ch := &change{}
+	if err := fn(tx, ch); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	db.vec.apply(ch)
+	return nil
+}
+
+func checkFence(ctx context.Context, tx *sql.Tx, f store.Fence) error {
+	if f.Run == 0 {
+		return nil
+	}
+	var ok bool
+	err := tx.QueryRowContext(ctx, `SELECT coalesce(lease_run = ? AND lease_until > ?, 0) FROM sources WHERE id = ?`,
+		f.Run, nowMS(), f.SourceID).Scan(&ok)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && !ok) {
+		return store.ErrFenced
+	}
+	return err
+}
+
+func notFound(err error) error {
+	if errors.Is(err, sql.ErrNoRows) {
+		return store.ErrNotFound
+	}
+	return err
+}
+
+func isUnique(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed")
+}
+
+func nowMS() int64 { return time.Now().UnixMilli() }
+
+func msTime(ms sql.NullInt64) *time.Time {
+	if !ms.Valid {
+		return nil
+	}
+	t := time.UnixMilli(ms.Int64).UTC()
+	return &t
+}
+
+// list passes a Go slice as one JSON parameter, read with json_each.
+func list[T any](xs []T) string {
+	if xs == nil {
+		return "[]"
+	}
+	b, _ := json.Marshal(xs)
+	return string(b)
+}
+
+func affected(res sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return store.ErrNotFound
+	}
+	return err
+}
+
+// schemaVersion is stored in PRAGMA user_version, for future migrations.
+const schemaVersion = 1
+
+const schema = `
+CREATE TABLE IF NOT EXISTS tenants (
+	id   TEXT PRIMARY KEY,
+	name TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tokens (
+	id         TEXT PRIMARY KEY,
+	tenant_id  TEXT NOT NULL REFERENCES tenants ON DELETE CASCADE,
+	hash       BLOB NOT NULL UNIQUE,
+	kind       TEXT NOT NULL,
+	principal  TEXT NOT NULL DEFAULT '',
+	source_id  TEXT NOT NULL DEFAULT '',
+	label      TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL,
+	revoked_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS sources (
+	id                TEXT PRIMARY KEY,
+	tenant_id         TEXT NOT NULL REFERENCES tenants ON DELETE CASCADE,
+	kind              TEXT NOT NULL,
+	name              TEXT NOT NULL,
+	config            TEXT NOT NULL DEFAULT '{}',
+	cursor            TEXT NOT NULL DEFAULT '',
+	last_sync_at      INTEGER,
+	last_error        TEXT NOT NULL DEFAULT '',
+	sync_requested_at INTEGER,
+	lease_holder      TEXT NOT NULL DEFAULT '',
+	lease_run         INTEGER NOT NULL DEFAULT 0,
+	lease_until       INTEGER,
+	content_mode      TEXT NOT NULL DEFAULT 'full',
+	failures          INTEGER NOT NULL DEFAULT 0, -- failed runs since the last good one
+	failed_at         INTEGER,
+	UNIQUE (tenant_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS documents (
+	id           TEXT PRIMARY KEY,
+	tenant_id    TEXT NOT NULL REFERENCES tenants ON DELETE CASCADE,
+	source_id    TEXT NOT NULL REFERENCES sources ON DELETE CASCADE,
+	external_id  TEXT NOT NULL,
+	title        TEXT NOT NULL,
+	url          TEXT NOT NULL DEFAULT '',
+	author       TEXT NOT NULL DEFAULT '',
+	updated_at   INTEGER NOT NULL DEFAULT 0,
+	content_hash TEXT NOT NULL,
+	acl          TEXT NOT NULL, -- JSON array; document_acl is the same, for filtering
+	body         TEXT NOT NULL DEFAULT '',
+	indexed_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS documents_source ON documents (source_id, external_id);
+CREATE INDEX IF NOT EXISTS documents_tenant ON documents (tenant_id);
+
+CREATE TABLE IF NOT EXISTS document_acl (
+	document_id TEXT NOT NULL REFERENCES documents ON DELETE CASCADE,
+	token       TEXT NOT NULL,
+	PRIMARY KEY (document_id, token)
+) WITHOUT ROWID;
+
+-- AUTOINCREMENT: a passage id is never reused, as in Postgres.
+CREATE TABLE IF NOT EXISTS passages (
+	id          INTEGER PRIMARY KEY AUTOINCREMENT,
+	tenant_id   TEXT NOT NULL,
+	document_id TEXT NOT NULL REFERENCES documents ON DELETE CASCADE,
+	source_id   TEXT NOT NULL,
+	ordinal     INTEGER NOT NULL,
+	text        TEXT NOT NULL,
+	model       TEXT NOT NULL DEFAULT '',
+	dims        INTEGER NOT NULL DEFAULT 0,
+	embedding   BLOB -- little-endian float32
+);
+CREATE INDEX IF NOT EXISTS passages_document ON passages (document_id);
+
+-- Contentless: the text lives in passages; FTS5 keeps only its index.
+CREATE VIRTUAL TABLE IF NOT EXISTS passages_fts USING fts5(
+	title, text,
+	content = '', contentless_delete = 1,
+	tokenize = 'porter unicode61 remove_diacritics 2'
+);
+-- Cascaded deletes fire this too, so the index never keeps a dead passage.
+CREATE TRIGGER IF NOT EXISTS passages_fts_delete AFTER DELETE ON passages BEGIN
+	DELETE FROM passages_fts WHERE rowid = old.id;
+END;
+
+CREATE TABLE IF NOT EXISTS group_members (
+	tenant_id TEXT NOT NULL REFERENCES tenants ON DELETE CASCADE,
+	source_id TEXT NOT NULL REFERENCES sources ON DELETE CASCADE,
+	grp       TEXT NOT NULL,
+	email     TEXT NOT NULL,
+	PRIMARY KEY (tenant_id, email, grp, source_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS group_members_group ON group_members (source_id, grp);
+
+CREATE TABLE IF NOT EXISTS people (
+	tenant_id TEXT NOT NULL REFERENCES tenants ON DELETE CASCADE,
+	email     TEXT NOT NULL,
+	name      TEXT NOT NULL,
+	PRIMARY KEY (tenant_id, email)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS secrets (
+	tenant_id  TEXT NOT NULL REFERENCES tenants ON DELETE CASCADE,
+	name       TEXT NOT NULL,
+	nonce      BLOB NOT NULL,
+	ciphertext BLOB NOT NULL,
+	PRIMARY KEY (tenant_id, name)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS partitions (
+	tenant_id TEXT NOT NULL REFERENCES tenants ON DELETE CASCADE,
+	partition TEXT NOT NULL,
+	email     TEXT NOT NULL,
+	PRIMARY KEY (tenant_id, partition)
+) WITHOUT ROWID;
+`

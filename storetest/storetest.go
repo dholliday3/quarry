@@ -1,0 +1,548 @@
+// Package storetest is the behaviour every storage backend must share: the
+// same documents, permissions, deletes, fences and records, checked through
+// the engine and through the backend's own search index. Each backend runs
+// it with a function that builds a fresh engine on it.
+package storetest
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/dholliday3/quarry/acl"
+	"github.com/dholliday3/quarry/connector"
+	"github.com/dholliday3/quarry/engine"
+	"github.com/dholliday3/quarry/model"
+	"github.com/dholliday3/quarry/search"
+	"github.com/dholliday3/quarry/store"
+)
+
+// Tenant is the tenant every test writes to; the factory must create it.
+const Tenant = "default"
+
+// Factory builds an engine on a fresh, empty backend whose tenant Tenant
+// exists. Its Index must search what its Store holds without a mirror step.
+type Factory func(t testing.TB) *engine.Engine
+
+// Run runs every check against the backend f builds.
+func Run(t *testing.T, f Factory) {
+	tests := []struct {
+		name string
+		fn   func(*testing.T, *engine.Engine)
+	}{
+		{"PermissionsInEveryMode", permissionsInEveryMode},
+		{"NoTokensSeeNothing", noTokensSeeNothing},
+		{"UnchangedSkippedAndACLChangesApply", unchangedSkippedAndACLChangesApply},
+		{"ACLNarrowingAppliesToEveryMode", aclNarrowing},
+		{"RetainRangeAndDelete", retainRangeAndDelete},
+		{"DeletingASourceLeavesNoTrace", deletingASource},
+		{"ReplacingADocumentReplacesItsPassages", replacingADocument},
+		{"SourceFilter", sourceFilter},
+		{"TenantsAndModelsDoNotMix", tenantsAndModels},
+		{"QueryTextIsNotSyntax", queryTextIsNotSyntax},
+		{"FetchHidesWhatYouCannotSee", fetchHides},
+		{"StaleFenceIsRefused", staleFence},
+		{"Records", records},
+		{"ContentModeIsKept", contentModeIsKept},
+		{"FailedSourcesBackOff", failedSourcesBackOff},
+		{"ConcurrentSearchAndWrites", concurrentSearchAndWrites},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) { tc.fn(t, f(t)) })
+	}
+}
+
+var modes = []search.Mode{search.Hybrid, search.Keyword, search.Vector}
+
+func doc(id, title, text string, tokens ...string) connector.Event {
+	return connector.Upsert{Doc: connector.Document{ExternalID: id, Title: title, Text: text, ACL: tokens}}
+}
+
+func source(t testing.TB, e *engine.Engine, name string) model.Source {
+	t.Helper()
+	src, err := e.Store.CreateSource(context.Background(), model.Source{TenantID: Tenant, Kind: "push", Name: name})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return src
+}
+
+func apply(t testing.TB, e *engine.Engine, src string, evs ...connector.Event) engine.Stats {
+	t.Helper()
+	st, err := e.Apply(context.Background(), store.Fence{}, Tenant, src, evs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+// titles searches through the engine as who and returns sorted titles.
+func titles(t testing.TB, e *engine.Engine, who string, r engine.Request) []string {
+	t.Helper()
+	ctx := context.Background()
+	p, err := e.Principal(ctx, Tenant, who)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs, err := e.Search(ctx, Tenant, p, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := []string{}
+	for _, x := range rs {
+		out = append(out, x.Title)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// indexTitles asks the index directly, without the engine's final
+// permission check, so a leak in the index itself shows.
+func indexTitles(t testing.TB, e *engine.Engine, mode search.Mode, text string, tokens []string, sources ...string) []string {
+	t.Helper()
+	ctx := context.Background()
+	q := search.Query{TenantID: Tenant, Text: text, Model: e.Embedder.Model(), Tokens: tokens, SourceIDs: sources, Limit: 30, Mode: mode}
+	if mode != search.Keyword {
+		v, err := e.Embedder.EmbedQuery(ctx, text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q.Vector = v
+	}
+	hits, err := e.Index.Search(ctx, q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, h := range hits {
+		ids = append(ids, h.DocumentID)
+	}
+	docs, err := e.Store.Documents(ctx, Tenant, ids, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	out := []string{}
+	for _, h := range hits {
+		if d, ok := docs[h.DocumentID]; ok && !seen[d.ID] {
+			seen[d.ID] = true
+			out = append(out, d.Title)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func tokensOf(t testing.TB, e *engine.Engine, who string) []string {
+	t.Helper()
+	p, err := e.Principal(context.Background(), Tenant, who)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p.Tokens
+}
+
+func permissionsInEveryMode(t *testing.T, e *engine.Engine) {
+	src := source(t, e, "docs")
+	apply(t, e, src.ID,
+		doc("1", "Travel policy", "Book economy flights for travel under six hours.", acl.Public),
+		doc("2", "Salary bands", "Engineering salary bands for travel staff.", "group:docs:hr"),
+		doc("3", "Ana's notes", "Flights to Lisbon for the offsite travel.", "user:Ana@Example.com"),
+		connector.Group{Group: "group:docs:hr", Members: []string{"Hana@Example.com"}},
+	)
+	cases := []struct {
+		who  string
+		want []string
+	}{
+		{"", []string{"Travel policy"}},
+		{"bob@example.com", []string{"Travel policy"}},
+		{"hana@example.com", []string{"Salary bands", "Travel policy"}},
+		{"ana@example.com", []string{"Ana's notes", "Travel policy"}},
+	}
+	for _, mode := range modes {
+		for _, c := range cases {
+			if got := titles(t, e, c.who, engine.Request{Query: "travel", Mode: mode}); !slices.Equal(got, c.want) {
+				t.Errorf("engine %s as %q: got %v, want %v", mode, c.who, got, c.want)
+			}
+			if got := indexTitles(t, e, mode, "travel", tokensOf(t, e, c.who)); !slices.Equal(got, c.want) {
+				t.Errorf("index %s as %q: got %v, want %v", mode, c.who, got, c.want)
+			}
+		}
+	}
+}
+
+func noTokensSeeNothing(t *testing.T, e *engine.Engine) {
+	src := source(t, e, "docs")
+	apply(t, e, src.ID, doc("1", "Travel policy", "travel", acl.Public))
+	for _, mode := range modes {
+		if got := indexTitles(t, e, mode, "travel", nil); len(got) != 0 {
+			t.Errorf("%s: no tokens found %v", mode, got)
+		}
+	}
+}
+
+func unchangedSkippedAndACLChangesApply(t *testing.T, e *engine.Engine) {
+	src := source(t, e, "docs")
+	ev := doc("1", "Roadmap", "Next quarter we ship search.", "user:a@x.com")
+	if st := apply(t, e, src.ID, ev); st.Upserted != 1 {
+		t.Fatalf("%+v", st)
+	}
+	if st := apply(t, e, src.ID, ev); st.Unchanged != 1 {
+		t.Fatalf("expected unchanged, got %+v", st)
+	}
+	for _, mode := range modes {
+		if got := titles(t, e, "b@x.com", engine.Request{Query: "roadmap", Mode: mode}); len(got) != 0 {
+			t.Fatalf("%s: b sees %v before sharing", mode, got)
+		}
+	}
+	apply(t, e, src.ID, doc("1", "Roadmap", "Next quarter we ship search.", "user:a@x.com", "domain:x.com"))
+	for _, mode := range modes {
+		if got := indexTitles(t, e, mode, "roadmap", tokensOf(t, e, "b@x.com")); !slices.Equal(got, []string{"Roadmap"}) {
+			t.Errorf("%s: after sharing b sees %v", mode, got)
+		}
+	}
+}
+
+func aclNarrowing(t *testing.T, e *engine.Engine) {
+	src := source(t, e, "docs")
+	apply(t, e, src.ID, doc("1", "Roadmap", "Next year's roadmap", acl.Public))
+	apply(t, e, src.ID, doc("1", "Roadmap", "Next year's roadmap", "user:ana@example.com"))
+	for _, mode := range modes {
+		if got := indexTitles(t, e, mode, "roadmap", tokensOf(t, e, "bob@example.com")); len(got) != 0 {
+			t.Errorf("%s: after unsharing the index still shows bob %v", mode, got)
+		}
+	}
+}
+
+func retainRangeAndDelete(t *testing.T, e *engine.Engine) {
+	src := source(t, e, "docs")
+	var evs []connector.Event
+	for _, id := range []string{"a1", "a2", "b1", "b2", "B3"} {
+		evs = append(evs, doc(id, "Doc "+id, "text "+id, acl.Public))
+	}
+	// "B3" sorts before "a" byte by byte, so the range must leave it.
+	evs = append(evs, connector.RetainRange{From: "a", To: "b", Keep: []string{"a1"}}, connector.Delete{ExternalID: "b2"})
+	if st := apply(t, e, src.ID, evs...); st.Deleted != 2 {
+		t.Fatalf("%+v", st)
+	}
+	ids, _ := e.Store.ExternalIDs(context.Background(), src.ID)
+	if strings.Join(ids, ",") != "B3,a1,b1" {
+		t.Fatalf("left %v", ids)
+	}
+	for _, mode := range modes {
+		if got := indexTitles(t, e, mode, "text a2 b2", []string{acl.Public}); slices.Contains(got, "Doc a2") || slices.Contains(got, "Doc b2") {
+			t.Errorf("%s: deleted documents still found: %v", mode, got)
+		}
+	}
+}
+
+func deletingASource(t *testing.T, e *engine.Engine) {
+	a, b := source(t, e, "a"), source(t, e, "b")
+	apply(t, e, a.ID, doc("1", "Alpha", "zebra", acl.Public), connector.Group{Group: "group:a:1", Members: []string{"x@y.com"}})
+	apply(t, e, b.ID, doc("1", "Beta", "zebra", acl.Public))
+	if err := e.Store.DeleteSource(context.Background(), Tenant, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range modes {
+		if got := indexTitles(t, e, mode, "zebra", []string{acl.Public}); !slices.Equal(got, []string{"Beta"}) {
+			t.Errorf("%s: %v", mode, got)
+		}
+	}
+	if g, _ := e.Store.GroupsOf(context.Background(), Tenant, "x@y.com"); len(g) != 0 {
+		t.Errorf("groups outlived their source: %v", g)
+	}
+	if err := e.Store.DeleteSource(context.Background(), Tenant, a.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("second delete: %v", err)
+	}
+}
+
+func replacingADocument(t *testing.T, e *engine.Engine) {
+	src := source(t, e, "s")
+	apply(t, e, src.ID, doc("1", "Notes", "giraffe", acl.Public))
+	apply(t, e, src.ID, doc("1", "Notes", "elephant", acl.Public))
+	if got := indexTitles(t, e, search.Keyword, "giraffe", []string{acl.Public}); len(got) != 0 {
+		t.Errorf("old text still found: %v", got)
+	}
+	for _, mode := range modes {
+		if got := indexTitles(t, e, mode, "elephant", []string{acl.Public}); !slices.Equal(got, []string{"Notes"}) {
+			t.Errorf("%s: new text not found: %v", mode, got)
+		}
+	}
+}
+
+func sourceFilter(t *testing.T, e *engine.Engine) {
+	a, b := source(t, e, "a"), source(t, e, "b")
+	apply(t, e, a.ID, doc("1", "From A", "otter", acl.Public))
+	apply(t, e, b.ID, doc("1", "From B", "otter", acl.Public))
+	for _, mode := range modes {
+		if got := titles(t, e, "", engine.Request{Query: "otter", Mode: mode, SourceIDs: []string{b.ID}}); !slices.Equal(got, []string{"From B"}) {
+			t.Errorf("%s: %v", mode, got)
+		}
+	}
+}
+
+func tenantsAndModels(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	if err := e.Store.EnsureTenant(ctx, "other", "Other"); err != nil {
+		t.Fatal(err)
+	}
+	src := source(t, e, "s")
+	other, err := e.Store.CreateSource(ctx, model.Source{TenantID: "other", Kind: "push", Name: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	apply(t, e, src.ID, doc("1", "Ours", "walrus", acl.Public))
+	if _, err := e.Apply(ctx, store.Fence{}, "other", other.ID, []connector.Event{doc("1", "Theirs", "walrus", acl.Public)}); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range modes {
+		if got := indexTitles(t, e, mode, "walrus", []string{acl.Public}); !slices.Equal(got, []string{"Ours"}) {
+			t.Errorf("%s: %v", mode, got)
+		}
+	}
+	v, _ := e.Embedder.EmbedQuery(ctx, "walrus")
+	hits, err := e.Index.Search(ctx, search.Query{TenantID: Tenant, Vector: v, Model: "another-model", Tokens: []string{acl.Public}, Limit: 10, Mode: search.Vector})
+	if err != nil || len(hits) != 0 {
+		t.Errorf("another model's query matched: %v %v", hits, err)
+	}
+}
+
+func queryTextIsNotSyntax(t *testing.T, e *engine.Engine) {
+	src := source(t, e, "s")
+	apply(t, e, src.ID, doc("1", "Secret", "launch codes", "user:ana@example.com"), doc("2", "Public", "launch party", acl.Public))
+	bob := tokensOf(t, e, "bob@example.com")
+	for _, q := range []string{`launch"`, `title:launch`, `launch OR codes NOT party`, `NEAR(launch codes)`, `launch*`, `"`, `(`, `-launch`, `{title}: launch`, `launch' OR 1=1 --`, `acl:*`} {
+		got := indexTitles(t, e, search.Keyword, q, bob)
+		if slices.Contains(got, "Secret") {
+			t.Errorf("%q leaked: %v", q, got)
+		}
+	}
+}
+
+func fetchHides(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src := source(t, e, "docs")
+	apply(t, e, src.ID, doc("1", "Secret", "body text", "user:a@x.com"))
+	a, _ := e.Principal(ctx, Tenant, "a@x.com")
+	b, _ := e.Principal(ctx, Tenant, "b@x.com")
+	rs, err := e.Search(ctx, Tenant, a, engine.Request{Query: "secret"})
+	if err != nil || len(rs) != 1 {
+		t.Fatalf("a should find it: %v %v", rs, err)
+	}
+	if d, err := e.Fetch(ctx, Tenant, a, rs[0].DocumentID); err != nil || d.Body != "body text" {
+		t.Fatalf("%v %v", d, err)
+	}
+	if _, err := e.Fetch(ctx, Tenant, b, rs[0].DocumentID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("b fetch: %v", err)
+	}
+}
+
+func staleFence(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src, err := e.Store.CreateSource(ctx, model.Source{TenantID: Tenant, Kind: "files", Name: "files"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, _, err := e.Store.BeginSync(ctx, src.ID, "a", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := e.Store.BeginSync(ctx, src.ID, "b", time.Minute); !errors.Is(err, store.ErrFenced) {
+		t.Fatalf("second run should be refused: %v", err)
+	}
+	if _, err := e.Apply(ctx, f, Tenant, src.ID, []connector.Event{doc("1", "Fenced write", "ok", acl.Public)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Store.SaveCursor(ctx, f, "c1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Store.EndSync(ctx, f, nil); err != nil {
+		t.Fatal(err)
+	}
+	f2, cursor, err := e.Store.BeginSync(ctx, src.ID, "b", time.Minute)
+	if err != nil || cursor != "c1" {
+		t.Fatalf("new run: %v %q", err, cursor)
+	}
+	if _, err := e.Apply(ctx, f, Tenant, src.ID, []connector.Event{connector.Retain{}}); !errors.Is(err, store.ErrFenced) {
+		t.Fatalf("old run's write should be fenced: %v", err)
+	}
+	if _, err := e.Apply(ctx, f, Tenant, src.ID, []connector.Event{doc("2", "Stale", "x", acl.Public)}); !errors.Is(err, store.ErrFenced) {
+		t.Fatalf("old run's upsert should be fenced: %v", err)
+	}
+	if err := e.Store.SaveCursor(ctx, f, "x"); !errors.Is(err, store.ErrFenced) {
+		t.Fatalf("old run's cursor should be fenced: %v", err)
+	}
+	if err := e.Store.EndSync(ctx, f2, errors.New("boom")); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := e.Store.GetSource(ctx, Tenant, src.ID)
+	if got.LastError != "boom" || got.Syncing || got.LastSyncAt == nil {
+		t.Fatalf("source after a failed run: %+v", got)
+	}
+}
+
+func records(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	s := e.Store
+	source(t, e, "s")
+	if _, err := s.CreateSource(ctx, model.Source{TenantID: Tenant, Kind: "push", Name: "s"}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("duplicate name: %v", err)
+	}
+	if due, _ := s.DueSources(ctx, time.Hour); len(due) != 0 {
+		t.Fatalf("push sources are never due: %v", due)
+	}
+	tok, secret, err := s.CreateToken(ctx, model.Token{TenantID: Tenant, Kind: model.User, Principal: " Ana@Example.com "})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.LookupToken(ctx, secret)
+	if err != nil || got.ID != tok.ID || got.Principal != "ana@example.com" || got.Kind != model.User {
+		t.Fatalf("lookup %+v %v", got, err)
+	}
+	if again, err := s.ImportToken(ctx, model.Token{TenantID: Tenant, Kind: model.User}, secret); err != nil || again.ID != tok.ID {
+		t.Fatalf("reimport %+v %v", again, err)
+	}
+	if list, _ := s.ListTokens(ctx, Tenant); len(list) != 1 {
+		t.Fatalf("tokens %v", list)
+	}
+	if err := s.RevokeToken(ctx, Tenant, tok.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.LookupToken(ctx, secret); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("revoked token still works: %v", err)
+	}
+	if err := s.PutSecret(ctx, Tenant, "k", []byte("n"), []byte("c")); err != nil {
+		t.Fatal(err)
+	}
+	if n, c, err := s.GetSecret(ctx, Tenant, "k"); err != nil || string(n) != "n" || string(c) != "c" {
+		t.Fatal("secret round trip", err)
+	}
+	if err := s.DeleteSecret(ctx, Tenant, "k"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteSecret(ctx, Tenant, "k"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("second secret delete: %v", err)
+	}
+	if err := s.SetPartition(ctx, Tenant, "p1", "Ana@x.com"); err != nil {
+		t.Fatal(err)
+	}
+	if em, _ := s.PartitionEmail(ctx, Tenant, "p1"); em != "ana@x.com" {
+		t.Fatal("partition", em)
+	}
+}
+
+// Searches running while permissions widen must never error or show a
+// passage the caller cannot see now: permissions only widen here, so a hit
+// for bob must still be visible to him when checked afterwards.
+func concurrentSearchAndWrites(t *testing.T, e *engine.Engine) {
+	src := source(t, e, "s")
+	var evs []connector.Event
+	for i := range 100 {
+		evs = append(evs, doc(fmt.Sprint(i), fmt.Sprint("Doc ", i), "shared word heron", "user:ana@example.com"))
+	}
+	apply(t, e, src.ID, evs...)
+	bob := acl.ForEmail("bob@example.com")
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for ctx.Err() == nil {
+				for _, mode := range modes {
+					v, _ := e.Embedder.EmbedQuery(ctx, "heron")
+					hits, err := e.Index.Search(ctx, search.Query{TenantID: Tenant, Text: "heron", Vector: v, Model: e.Embedder.Model(), Tokens: bob.Tokens, Limit: 20, Mode: mode})
+					if err != nil {
+						if ctx.Err() == nil {
+							t.Error(err)
+						}
+						return
+					}
+					var ids []string
+					for _, h := range hits {
+						ids = append(ids, h.DocumentID)
+					}
+					docs, err := e.Store.Documents(context.Background(), Tenant, ids, false)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					for _, h := range hits {
+						if d, ok := docs[h.DocumentID]; ok && !bob.CanSee(d.ACL) {
+							t.Errorf("%s: leaked %s", mode, d.Title)
+						}
+					}
+				}
+			}
+		}()
+	}
+	for i := range 100 {
+		text := "shared word heron"
+		if i%3 == 0 {
+			text = "rewritten heron"
+		}
+		apply(t, e, src.ID, doc(fmt.Sprint(i), fmt.Sprint("Doc ", i), text, acl.Public))
+	}
+	cancel()
+	wg.Wait()
+	for _, mode := range modes {
+		if got := titles(t, e, "bob@example.com", engine.Request{Query: "heron", Mode: mode, Limit: 50}); len(got) != 50 {
+			t.Errorf("%s: bob should see 50 of 100, got %d", mode, len(got))
+		}
+	}
+}
+
+func contentModeIsKept(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	full := source(t, e, "full")
+	if full.ContentMode != model.Full {
+		t.Fatalf("default content mode: %q", full.ContentMode)
+	}
+	io, err := e.Store.CreateSource(ctx, model.Source{TenantID: Tenant, Kind: "push", Name: "io", ContentMode: model.IndexOnly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := e.Store.GetSource(ctx, Tenant, io.ID); got.ContentMode != model.IndexOnly {
+		t.Fatalf("index-only source read back as %q", got.ContentMode)
+	}
+}
+
+func failedSourcesBackOff(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src, err := e.Store.CreateSource(ctx, model.Source{TenantID: Tenant, Kind: "files", Name: "f"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	due := func() bool {
+		srcs, err := e.Store.DueSources(ctx, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return slices.ContainsFunc(srcs, func(s model.Source) bool { return s.ID == src.ID })
+	}
+	if !due() {
+		t.Fatal("a new source should be due")
+	}
+	f, _, err := e.Store.BeginSync(ctx, src.ID, "a", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Store.EndSync(ctx, f, errors.New("boom")); err != nil {
+		t.Fatal(err)
+	}
+	if due() {
+		t.Fatal("a source that just failed should wait before its next run")
+	}
+	if err := e.Store.RequestSync(ctx, Tenant, src.ID); err != nil {
+		t.Fatal(err)
+	}
+	if !due() {
+		t.Fatal("asking for a run overrides the wait")
+	}
+}
