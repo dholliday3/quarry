@@ -11,13 +11,15 @@ import (
 )
 
 const sourceCols = `id, tenant_id, kind, name, config, cursor, last_sync_at, last_error,
-	lease_until IS NOT NULL AND lease_until > now(), sync_requested_at IS NOT NULL`
+	lease_until IS NOT NULL AND lease_until > now(), sync_requested_at IS NOT NULL, content_mode`
 
 func scanSource(row pgx.Row) (model.Source, error) {
 	var src model.Source
 	var cfg []byte
+	var mode string
 	err := row.Scan(&src.ID, &src.TenantID, &src.Kind, &src.Name, &cfg, &src.Cursor,
-		&src.LastSyncAt, &src.LastError, &src.Syncing, &src.SyncRequested)
+		&src.LastSyncAt, &src.LastError, &src.Syncing, &src.SyncRequested, &mode)
+	src.ContentMode = model.ContentMode(mode)
 	src.Config = json.RawMessage(cfg)
 	return src, err
 }
@@ -30,8 +32,11 @@ func (s *Store) CreateSource(ctx context.Context, src model.Source) (model.Sourc
 	if len(src.Config) == 0 {
 		src.Config = json.RawMessage("{}")
 	}
-	_, err := s.Pool.Exec(ctx, `INSERT INTO sources (id, tenant_id, kind, name, config, sync_requested_at) VALUES ($1, $2, $3, $4, $5, now())`,
-		src.ID, src.TenantID, src.Kind, src.Name, []byte(src.Config))
+	if src.ContentMode == "" {
+		src.ContentMode = model.Full
+	}
+	_, err := s.Pool.Exec(ctx, `INSERT INTO sources (id, tenant_id, kind, name, config, content_mode, sync_requested_at) VALUES ($1, $2, $3, $4, $5, $6, now())`,
+		src.ID, src.TenantID, src.Kind, src.Name, []byte(src.Config), string(src.ContentMode))
 	if isUnique(err) {
 		return src, ErrConflict
 	}

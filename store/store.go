@@ -148,6 +148,8 @@ CREATE TABLE IF NOT EXISTS sources (
 	UNIQUE (tenant_id, name)
 );
 
+ALTER TABLE sources ADD COLUMN IF NOT EXISTS content_mode text NOT NULL DEFAULT 'full';
+
 CREATE TABLE IF NOT EXISTS documents (
 	id           text PRIMARY KEY,
 	tenant_id    text NOT NULL REFERENCES tenants ON DELETE CASCADE,

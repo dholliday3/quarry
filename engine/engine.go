@@ -32,6 +32,10 @@ type Engine struct {
 	// Reranker, when set, reorders the best passages of each search.
 	Reranker rerank.Reranker
 	Log      *slog.Logger
+	// LiveFetch reads items of index-only sources from the source itself.
+	LiveFetch func(ctx context.Context, src model.Source) (connector.Fetcher, error)
+
+	cache liveCache
 }
 
 // dimsEnsurer is implemented by indexes that build a vector index per size.
@@ -59,13 +63,17 @@ func (s *Stats) Add(o Stats) {
 // Apply applies events in order for one source.
 func (e *Engine) Apply(ctx context.Context, f store.Fence, tenantID, sourceID string, events []connector.Event) (Stats, error) {
 	var st Stats
+	src, err := e.Store.GetSource(ctx, tenantID, sourceID)
+	if err != nil {
+		return st, fmt.Errorf("source %s: %w", sourceID, err)
+	}
 	// Upserts in a row are written together so their embeddings batch.
 	var pending []connector.Document
 	flush := func() error {
 		if len(pending) == 0 {
 			return nil
 		}
-		up, same, err := e.upsert(ctx, f, tenantID, sourceID, pending)
+		up, same, err := e.upsert(ctx, f, src, pending)
 		st.Upserted += up
 		st.Unchanged += same
 		pending = pending[:0]
@@ -144,7 +152,8 @@ func sameStrings(a, b []string) bool {
 	return true
 }
 
-func (e *Engine) upsert(ctx context.Context, f store.Fence, tenantID, sourceID string, docs []connector.Document) (upserted, unchanged int, err error) {
+func (e *Engine) upsert(ctx context.Context, f store.Fence, src model.Source, docs []connector.Document) (upserted, unchanged int, err error) {
+	tenantID, sourceID := src.TenantID, src.ID
 	preps := make([]prepared, 0, len(docs))
 	ids := make([]string, 0, len(docs))
 	for _, d := range docs {
@@ -215,6 +224,11 @@ func (e *Engine) upsert(ctx context.Context, f store.Fence, tenantID, sourceID s
 			}
 			upserted++
 		case "new":
+			if src.ContentMode == model.IndexOnly {
+				// Passages keep the text search needs; the whole document is
+				// read live from the source when fetched.
+				p.doc.Body = ""
+			}
 			passages := make([]model.Passage, len(p.chunks))
 			for i, c := range p.chunks {
 				passages[i] = model.Passage{Text: c, Embedding: vectors[next]}
@@ -377,7 +391,9 @@ func (e *Engine) results(ctx context.Context, tenantID string, p acl.Principal, 
 	return out, nil
 }
 
-// Fetch returns a document's full text, if p may see it.
+// Fetch returns a document's full text, if p may see it. For an
+// index-only source the text is read live from the source, and the source's
+// current permissions must allow p too.
 func (e *Engine) Fetch(ctx context.Context, tenantID string, p acl.Principal, id string) (model.Document, error) {
 	docs, err := e.Store.Documents(ctx, tenantID, []string{id}, true)
 	if err != nil {
@@ -386,6 +402,45 @@ func (e *Engine) Fetch(ctx context.Context, tenantID string, p acl.Principal, id
 	d, ok := docs[id]
 	if !ok || !p.CanSee(d.ACL) {
 		return model.Document{}, store.ErrNotFound
+	}
+	src, err := e.Store.GetSource(ctx, tenantID, d.SourceID)
+	if err != nil {
+		return model.Document{}, err
+	}
+	if src.ContentMode != model.IndexOnly {
+		return d, nil
+	}
+	live, ok := e.cache.get(id)
+	if !ok {
+		if e.LiveFetch == nil {
+			return model.Document{}, errors.New("live fetch is not configured")
+		}
+		f, err := e.LiveFetch(ctx, src)
+		if err != nil {
+			return model.Document{}, err
+		}
+		got, err := f.Fetch(ctx, d.ExternalID)
+		if errors.Is(err, connector.ErrGone) {
+			return model.Document{}, store.ErrNotFound
+		}
+		if err != nil {
+			return model.Document{}, fmt.Errorf("read from source: %w", err)
+		}
+		text := got.Text
+		if text == "" && got.File != nil {
+			if text, err = parse.Extract(got.File.Name, got.File.Content); err != nil {
+				return model.Document{}, err
+			}
+		}
+		live = cached{acl: acl.Normalize(got.ACL), title: got.Title, body: parse.Normalize(text)}
+		e.cache.put(id, live)
+	}
+	if !p.CanSee(live.acl) {
+		return model.Document{}, store.ErrNotFound
+	}
+	d.Body = live.body
+	if live.title != "" {
+		d.Title = live.title
 	}
 	return d, nil
 }
