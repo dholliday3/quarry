@@ -1,0 +1,46 @@
+{
+  "gates": [
+    {
+      "name": "SciFact keyword matches published BM25",
+      "metric": "keyword.ndcg@10", "op": ">=", "value": 0.655,
+      "when": {"dataset": "scifact"},
+      "note": "BEIR BM25 nDCG@10 0.665, less 0.01"
+    },
+    {
+      "name": "NFCorpus keyword matches published BM25",
+      "metric": "keyword.ndcg@10", "op": ">=", "value": 0.315,
+      "when": {"dataset": "nfcorpus"},
+      "note": "BEIR BM25 nDCG@10 0.325, less 0.01"
+    },
+    {
+      "name": "FiQA keyword matches published BM25",
+      "metric": "keyword.ndcg@10", "op": ">=", "value": 0.226,
+      "when": {"dataset": "fiqa"},
+      "note": "BEIR BM25 nDCG@10 0.236, less 0.01"
+    },
+    {
+      "name": "Hybrid beats keyword by 0.02",
+      "metric": "hybrid.ndcg@10", "op": ">=", "ref": "keyword.ndcg@10", "value": 0.02,
+      "when": {"embedder": "model"},
+      "note": "Only meaningful with a real embedding model; the hash embedder is a second keyword matcher"
+    },
+    {
+      "name": "Hybrid p95 under 150 ms at 100k passages",
+      "metric": "hybrid.p95_ms", "op": "<=", "value": 150,
+      "when": {"min_passages": 100000}
+    },
+    {
+      "name": "Keyword p95 under 150 ms at 100k passages",
+      "metric": "keyword.p95_ms", "op": "<=", "value": 150,
+      "when": {"min_passages": 100000}
+    },
+    {
+      "name": "No permission leaks",
+      "metric": "permissions.leaks", "op": "<=", "value": 0
+    },
+    {
+      "name": "No failed searches",
+      "metric": "hybrid.errors", "op": "<=", "value": 0
+    }
+  ]
+}

@@ -1,0 +1,222 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/google/jsonschema-go/jsonschema"
+	"github.com/modelcontextprotocol/go-sdk/auth"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/dholliday3/quarry/engine"
+	"github.com/dholliday3/quarry/model"
+	"github.com/dholliday3/quarry/store"
+)
+
+const mcpInstructions = "Search the company's connected tools (chat, docs, files) with `search`, then read a whole document with `fetch` when a passage is not enough. Results only include what the person you act for can open at the source. Cite the link of anything you rely on."
+
+// Version is reported to MCP clients.
+var Version = "dev"
+
+// errToolInternal is what a tool reports when something inside failed; the
+// detail is logged, not shown.
+var errToolInternal = errors.New("the tool failed inside Quarry; try again")
+
+type ctxKey int
+
+const callerKey ctxKey = iota
+
+// mcpHandler serves MCP over Streamable HTTP, stateless, with JSON
+// responses. Every request is authenticated like the rest of the API; the
+// caller reaches tool handlers through the SDK's token info.
+func (s *server) mcpHandler() http.Handler {
+	srv := mcp.NewServer(&mcp.Implementation{Name: "quarry", Title: "Quarry", Version: Version},
+		&mcp.ServerOptions{Instructions: mcpInstructions, Logger: s.Log})
+	readOnly := &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: new(bool)}
+	object := &jsonschema.Schema{Type: "object"}
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "search",
+		Title:       "Search company knowledge",
+		Description: "Search the company's connected sources (Slack, Drive, files and others) for passages relevant to a question. Returns titles, links, dates and passages, best first, limited to what the current person may see.",
+		InputSchema: &jsonschema.Schema{
+			Type: "object",
+			Properties: map[string]*jsonschema.Schema{
+				"query": {Type: "string", Description: "What to look for, in natural language or keywords."},
+				"limit": {Type: "integer", Description: "How many documents to return (1 to 50, default 10).", Minimum: new(float64(1)), Maximum: new(float64(engine.MaxLimit))},
+				"mode":  {Type: "string", Description: "hybrid (default), keyword or vector.", Enum: []any{"hybrid", "keyword", "vector"}},
+			},
+			Required:             []string{"query"},
+			AdditionalProperties: &jsonschema.Schema{Not: &jsonschema.Schema{}},
+		},
+		OutputSchema: object,
+		Annotations:  readOnly,
+	}, s.mcpSearch)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "fetch",
+		Title:       "Read a document",
+		Description: "Read the full text of one document returned by search, by its id.",
+		InputSchema: &jsonschema.Schema{
+			Type:                 "object",
+			Properties:           map[string]*jsonschema.Schema{"id": {Type: "string", Description: "The document id from a search result."}},
+			Required:             []string{"id"},
+			AdditionalProperties: &jsonschema.Schema{Not: &jsonschema.Schema{}},
+		},
+		OutputSchema: object,
+		Annotations:  readOnly,
+	}, s.mcpFetch)
+
+	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, &mcp.StreamableHTTPOptions{
+		Stateless:    true,
+		JSONResponse: true,
+		Logger:       s.Log,
+		// Every request carries a bearer token, which a page in a browser
+		// cannot add, so a rebinding attack gains nothing; the check would
+		// only refuse Quarry behind a proxy on the same host.
+		DisableLocalhostProtection: true,
+		MaxRequestBodyBytes:        s.MaxBody,
+	})
+	// The SDK's bearer middleware carries our caller into tool handlers.
+	verify := func(ctx context.Context, _ string, r *http.Request) (*auth.TokenInfo, error) {
+		c, ok := r.Context().Value(callerKey).(*caller)
+		if !ok {
+			return nil, auth.ErrInvalidToken
+		}
+		return &auth.TokenInfo{UserID: c.token.ID, Extra: map[string]any{"caller": c}}, nil
+	}
+	withToken := auth.RequireBearerToken(verify, &auth.RequireBearerTokenOptions{AllowMissingExpiration: true})(h)
+
+	kinds := []model.TokenKind{model.Admin, model.Service, model.User}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := s.authenticate(r)
+		if err == nil {
+			err = allow(c, kinds)
+		}
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		withToken.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), callerKey, c)))
+	})
+}
+
+func mcpCaller(req *mcp.CallToolRequest) (*caller, error) {
+	if req.Extra != nil && req.Extra.TokenInfo != nil {
+		if c, ok := req.Extra.TokenInfo.Extra["caller"].(*caller); ok {
+			return c, nil
+		}
+	}
+	return nil, errors.New("not authenticated")
+}
+
+type searchArgs struct {
+	Query string `json:"query"`
+	Limit int    `json:"limit,omitempty"`
+	Mode  string `json:"mode,omitempty"`
+}
+
+type searchOutput struct {
+	Results []engine.Result `json:"results"`
+}
+
+func (s *server) mcpSearch(ctx context.Context, req *mcp.CallToolRequest, args searchArgs) (*mcp.CallToolResult, searchOutput, error) {
+	c, err := mcpCaller(req)
+	if err != nil {
+		return nil, searchOutput{}, err
+	}
+	out, err := s.toolSearch(ctx, c, args)
+	if err != nil {
+		return nil, out, err
+	}
+	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: searchText(out.Results)}}}, out, nil
+}
+
+// toolSearch runs the search tool for MCP and /oc/memory. Its errors are
+// safe to show: anything internal is logged and replaced.
+func (s *server) toolSearch(ctx context.Context, c *caller, args searchArgs) (searchOutput, error) {
+	if strings.TrimSpace(args.Query) == "" {
+		return searchOutput{}, errors.New("query is required")
+	}
+	req, err := searchBody{Query: args.Query, Limit: args.Limit, Mode: args.Mode}.request()
+	if err != nil {
+		return searchOutput{}, errors.New(err.(*apiError).message)
+	}
+	ctx, cancel := context.WithTimeout(ctx, defaultTimeout)
+	defer cancel()
+	results, err := s.Engine.Search(ctx, c.tenant, c.principal, req)
+	if err != nil {
+		s.Log.Error("search tool failed", "error", err)
+		return searchOutput{}, errToolInternal
+	}
+	return searchOutput{Results: results}, nil
+}
+
+func searchText(results []engine.Result) string {
+	if len(results) == 0 {
+		return "No results the current person can see."
+	}
+	var b strings.Builder
+	for i, r := range results {
+		if i > 0 {
+			b.WriteString("\n\n")
+		}
+		fmt.Fprintf(&b, "%d. %s\n   id: %s | source: %s", i+1, r.Title, r.DocumentID, r.SourceID)
+		if r.UpdatedAt > 0 {
+			fmt.Fprintf(&b, " | updated: %s", unixDate(r.UpdatedAt))
+		}
+		if r.URL != "" {
+			fmt.Fprintf(&b, "\n   link: %s", r.URL)
+		}
+		for _, p := range r.Passages {
+			fmt.Fprintf(&b, "\n   %s", strings.Join(strings.Fields(p.Text), " "))
+		}
+	}
+	return b.String()
+}
+
+func unixDate(sec int64) string { return time.Unix(sec, 0).UTC().Format(time.RFC3339) }
+
+type fetchArgs struct {
+	ID string `json:"id"`
+}
+
+func (s *server) mcpFetch(ctx context.Context, req *mcp.CallToolRequest, args fetchArgs) (*mcp.CallToolResult, documentView, error) {
+	c, err := mcpCaller(req)
+	if err != nil {
+		return nil, documentView{}, err
+	}
+	doc, err := s.toolFetch(ctx, c, args)
+	if err != nil {
+		return nil, doc, err
+	}
+	var b strings.Builder
+	b.WriteString(doc.Title + "\n")
+	if doc.URL != "" {
+		b.WriteString("link: " + doc.URL + "\n")
+	}
+	b.WriteString("source: " + doc.SourceID + "\n\n" + doc.Text)
+	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: b.String()}}}, doc, nil
+}
+
+func (s *server) toolFetch(ctx context.Context, c *caller, args fetchArgs) (documentView, error) {
+	id := strings.TrimSpace(args.ID)
+	if id == "" {
+		return documentView{}, errors.New("id is required")
+	}
+	ctx, cancel := context.WithTimeout(ctx, defaultTimeout)
+	defer cancel()
+	d, err := s.Engine.Fetch(ctx, c.tenant, c.principal, id)
+	if errors.Is(err, store.ErrNotFound) {
+		return documentView{}, fmt.Errorf("no document %s that the current person can open", id)
+	}
+	if err != nil {
+		s.Log.Error("fetch tool failed", "document", id, "error", err)
+		return documentView{}, errToolInternal
+	}
+	return viewDocument(d), nil
+}
