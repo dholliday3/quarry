@@ -147,10 +147,11 @@ async fn changes(
         .filter(|(seq, _, s, _)| *seq >= from && *s == who)
         .map(|(_, id, _, removed)| {
             let f = w.files.iter().find(|(i, _)| i == id).map(|(_, f)| f);
-            if *removed || f.is_none() {
-                json!({ "fileId": id, "removed": true })
-            } else {
-                json!({ "fileId": id, "removed": false, "file": meta(id, f.unwrap(), true) })
+            match f {
+                Some(f) if !*removed => {
+                    json!({ "fileId": id, "removed": false, "file": meta(id, f, true) })
+                }
+                _ => json!({ "fileId": id, "removed": true }),
             }
         })
         .collect();
