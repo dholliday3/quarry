@@ -60,6 +60,7 @@ func Run(t *testing.T, f Factory) {
 		{"FailedSourcesBackOff", failedSourcesBackOff},
 		{"ConcurrentSearchAndWrites", concurrentSearchAndWrites},
 		{"UpgradeYieldsToConcurrentChanges", upgradeYields},
+		{"ZeroMinSimilarityKeepsEveryMatch", zeroMinSimilarity},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) { tc.fn(t, f(t)) })
@@ -823,5 +824,54 @@ func upgradeYields(t *testing.T, e *engine.Engine) {
 	// The rebuilt documents are current: syncing them again changes nothing.
 	if st := apply(t, e, src.ID, doc("a", "Alpha", "zebra alpha", "user:ana@example.com"), doc("c", "Gamma", "zebra gamma", acl.Public)); st.Unchanged != 2 {
 		t.Errorf("after the upgrade: %+v", st)
+	}
+}
+
+// compass embeds east, west and north as unit vectors: west points away
+// from east (cosine -1), north across it (cosine 0).
+type compass struct{}
+
+func (compass) Model() string { return "compass" }
+
+func (c compass) EmbedPassages(_ context.Context, texts []string) ([][]float32, error) {
+	out := make([][]float32, len(texts))
+	for i, t := range texts {
+		out[i] = c.one(t)
+	}
+	return out, nil
+}
+
+func (c compass) EmbedQuery(_ context.Context, text string) ([]float32, error) {
+	return c.one(text), nil
+}
+
+func (compass) one(text string) []float32 {
+	v := make([]float32, 8)
+	switch t := strings.ToLower(text); {
+	case strings.Contains(t, "east"):
+		v[0] = 1
+	case strings.Contains(t, "west"):
+		v[0] = -1
+	default:
+		v[1] = 1
+	}
+	return v
+}
+
+// A zero MinSimilarity sets no threshold: even a vector pointing away from
+// the query is a match, ranked last. A threshold drops it.
+func zeroMinSimilarity(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	e.Embedder = compass{}
+	src := source(t, e, "s")
+	apply(t, e, src.ID, doc("1", "East", "east", acl.Public), doc("2", "West", "west", acl.Public), doc("3", "North", "north", acl.Public))
+	q := search.Query{TenantID: Tenant, Text: "east", Vector: compass{}.one("east"), Model: "compass", Tokens: []string{acl.Public}, Limit: 10, Mode: search.Vector}
+	hits, err := e.Index.Search(ctx, q)
+	if err != nil || len(hits) != 3 {
+		t.Fatalf("with no threshold: %v %v", hits, err)
+	}
+	q.MinSimilarity = 0.5
+	if hits, err = e.Index.Search(ctx, q); err != nil || len(hits) != 1 {
+		t.Fatalf("with a threshold: %v %v", hits, err)
 	}
 }
