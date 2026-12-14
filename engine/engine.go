@@ -185,7 +185,7 @@ func (e *Engine) Apply(ctx context.Context, f store.Fence, tenantID, sourceID st
 
 // passageFormat names how passages and their vectors are built. Changing
 // it changes every content hash, so the next sync re-embeds everything.
-const passageFormat = "passages-v2"
+var passageFormat = "passages-v2"
 
 // maxContextBytes caps the title and source label repeated in each vector.
 const maxContextBytes = 300

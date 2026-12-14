@@ -1,0 +1,80 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// Meta is a small key-value table for Quarry's own bookkeeping, such as
+// which upgrades have run.
+type Meta interface {
+	// Meta returns the value, or "" when unset.
+	Meta(ctx context.Context, key string) (string, error)
+	SetMeta(ctx context.Context, key, value string) error
+	// ResetCursor makes the source's next sync start from scratch, and asks
+	// for that sync now.
+	ResetCursor(ctx context.Context, tenantID, sourceID string) error
+}
+
+var _ Meta = (*Store)(nil)
+
+func (s *Store) Meta(ctx context.Context, key string) (string, error) {
+	var v string
+	err := s.Pool.QueryRow(ctx, `SELECT value FROM quarry_meta WHERE key = $1`, key).Scan(&v)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return v, err
+}
+
+func (s *Store) SetMeta(ctx context.Context, key, value string) error {
+	_, err := s.Pool.Exec(ctx, `INSERT INTO quarry_meta (key, value) VALUES ($1, $2)
+		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, key, value)
+	return err
+}
+
+func (s *Store) ResetCursor(ctx context.Context, tenantID, sourceID string) error {
+	tag, err := s.Pool.Exec(ctx, `UPDATE sources SET cursor = '', sync_requested_at = COALESCE(sync_requested_at, now())
+		WHERE tenant_id = $1 AND id = $2`, tenantID, sourceID)
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return err
+}
+
+const metaPassageMeta = "passages.updated_at_author"
+
+// BackfillPassageMeta copies each document's update time and author onto
+// its passages, for passages written before passages carried them. It runs
+// once, in batches of short transactions so searches and syncs carry on,
+// then vacuums so the vector index drops the old row versions.
+func (s *Store) BackfillPassageMeta(ctx context.Context) (int64, error) {
+	if done, err := s.Meta(ctx, metaPassageMeta); err != nil || done == "done" {
+		return 0, err
+	}
+	var top int64
+	if err := s.Pool.QueryRow(ctx, `SELECT COALESCE(max(id), 0) FROM passages`).Scan(&top); err != nil {
+		return 0, err
+	}
+	const batch = 5000
+	var updated int64
+	for lo := int64(0); lo < top; lo += batch {
+		tag, err := s.Pool.Exec(ctx, `UPDATE passages p SET updated_at = d.updated_at, author = d.author
+			FROM documents d
+			WHERE d.id = p.document_id AND p.id > $1 AND p.id <= $2
+			  AND (p.updated_at <> d.updated_at OR p.author <> d.author)`, lo, lo+batch)
+		if err != nil {
+			return updated, fmt.Errorf("backfill passages %d-%d: %w", lo, lo+batch, err)
+		}
+		updated += tag.RowsAffected()
+	}
+	if updated > 0 {
+		if _, err := s.Pool.Exec(ctx, `VACUUM (ANALYZE) passages`); err != nil {
+			return updated, fmt.Errorf("vacuum passages: %w", err)
+		}
+	}
+	return updated, s.SetMeta(ctx, metaPassageMeta, "done")
+}

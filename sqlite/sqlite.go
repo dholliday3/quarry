@@ -315,6 +315,11 @@ CREATE TRIGGER IF NOT EXISTS passages_fts_delete AFTER DELETE ON passages BEGIN
 	DELETE FROM passages_fts WHERE rowid = old.id;
 END;
 
+CREATE TABLE IF NOT EXISTS quarry_meta (
+	key   TEXT PRIMARY KEY,
+	value TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS sync_runs (
 	id          INTEGER PRIMARY KEY,
 	tenant_id   TEXT NOT NULL REFERENCES tenants ON DELETE CASCADE,

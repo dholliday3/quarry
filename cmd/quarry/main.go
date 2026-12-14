@@ -116,6 +116,14 @@ func open(ctx context.Context) (*app, error) {
 		}
 		st.Outbox = true
 		a.mirror, index = m, m
+		if m.FieldsAdded() {
+			// Older passages in the collection lack the date and author
+			// fields; queue every document so the mirror rewrites them.
+			log.Info("typesense: added date and author fields; rewriting every passage in the background")
+			if err := st.EnqueueAll(ctx); err != nil {
+				return nil, err
+			}
+		}
 	default:
 		ix, err := pgsearch.Open(ctx, st.Pool, cfg.RequireBM25)
 		if err != nil {
@@ -160,6 +168,24 @@ func open(ctx context.Context) (*app, error) {
 	return a, nil
 }
 
+// upgrade finishes data upgrades in the background, while the server
+// already answers: passages get their documents' dates and authors, then
+// every passage is rebuilt if the passage format changed.
+func (a *app) upgrade(ctx context.Context) {
+	start := time.Now()
+	if n, err := a.store.BackfillPassageMeta(ctx); err != nil {
+		if ctx.Err() == nil {
+			a.log.Error("upgrade: filling passage dates and authors failed; it is retried on the next start", "error", err)
+		}
+		return
+	} else if n > 0 {
+		a.log.Info("upgrade: filled passage dates and authors", "passages", n, "took", time.Since(start))
+	}
+	if err := a.engine.Upgrade(ctx, a.cfg.Tenant); err != nil && ctx.Err() == nil {
+		a.log.Error("upgrade: rebuilding passages failed; it is retried on the next start", "error", err)
+	}
+}
+
 func serve(ctx context.Context) error {
 	if err := isolatePDF(); err != nil {
 		return err
@@ -178,6 +204,7 @@ func serve(ctx context.Context) error {
 		WriteTimeout:      6 * time.Minute,
 		IdleTimeout:       2 * time.Minute,
 	}
+	go a.upgrade(ctx)
 	go a.runner.Run(ctx)
 	if a.mirror != nil {
 		go a.engine.RunMirror(ctx, a.mirror)

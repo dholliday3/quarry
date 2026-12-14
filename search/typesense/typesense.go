@@ -111,6 +111,8 @@ type Index struct {
 	dims int
 	// checked is when dims was last read from Typesense.
 	checked time.Time
+	// fieldsAdded: Open added the filter fields to an older collection.
+	fieldsAdded bool
 
 	// Switches the evaluation in hybrid_eval_test.go turns: whether
 	// HybridNative scores every candidate on both sides, whether keyword
@@ -180,6 +182,11 @@ func Open(ctx context.Context, cfg Config) (*Index, error) {
 }
 
 func (ix *Index) Name() string { return "typesense (" + ix.name + ")" }
+
+// FieldsAdded reports whether Open added the date and author fields to an
+// existing collection. Its passages lack them until written again, so the
+// caller should queue every document for the mirror (store.EnqueueAll).
+func (ix *Index) FieldsAdded() bool { return ix.fieldsAdded }
 
 // Collection is the collection this index uses.
 func (ix *Index) Collection() string { return ix.name }
@@ -285,10 +292,16 @@ func (ix *Index) ensure(ctx context.Context) error {
 	}
 	if !hasField(got.Fields, "updated_at") {
 		// A collection from before date and author filters. Passages written
-		// before this have neither, so a filtered search skips them until
-		// they are written again or the index is rebuilt.
+		// before this have neither, so the caller refills the collection
+		// (see FieldsAdded); until then a filtered search skips them.
 		if _, err := ix.client.Collection(ix.name).Update(ctx, &api.CollectionUpdateSchema{Fields: filterFields()}); err != nil {
-			return fmt.Errorf("typesense: add filter fields to %s: %w", ix.name, err)
+			// Another server may have added them first.
+			again, rerr := ix.client.Collection(ix.name).Retrieve(ctx)
+			if rerr != nil || !hasField(again.Fields, "updated_at") {
+				return fmt.Errorf("typesense: add filter fields to %s: %w", ix.name, err)
+			}
+		} else {
+			ix.fieldsAdded = true
 		}
 	}
 	dims := fieldDims(got.Fields)

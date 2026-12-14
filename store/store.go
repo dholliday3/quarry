@@ -189,17 +189,16 @@ CREATE TABLE IF NOT EXISTS passages (
 );
 CREATE INDEX IF NOT EXISTS passages_document ON passages (document_id);
 -- Each passage carries its document's update time and author, so search can
--- filter on them in the index. Added later; filled once from documents.
-DO $$
-BEGIN
-	IF NOT EXISTS (SELECT 1 FROM information_schema.columns
-	               WHERE table_schema = current_schema() AND table_name = 'passages' AND column_name = 'updated_at') THEN
-		ALTER TABLE passages ADD COLUMN updated_at bigint NOT NULL DEFAULT 0,
-		                     ADD COLUMN author text NOT NULL DEFAULT '';
-		UPDATE passages p SET updated_at = d.updated_at, author = d.author
-		FROM documents d WHERE d.id = p.document_id AND (d.updated_at <> 0 OR d.author <> '');
-	END IF;
-END $$;
+-- filter on them in the index. Added later: BackfillPassageMeta fills older
+-- rows in small batches after start, outside this migration's lock.
+ALTER TABLE passages ADD COLUMN IF NOT EXISTS updated_at bigint NOT NULL DEFAULT 0;
+ALTER TABLE passages ADD COLUMN IF NOT EXISTS author text NOT NULL DEFAULT '';
+
+-- Settings Quarry keeps for itself, such as which upgrades have run.
+CREATE TABLE IF NOT EXISTS quarry_meta (
+	key   text PRIMARY KEY,
+	value text NOT NULL
+);
 
 -- The last runs of each source, for status pages.
 CREATE TABLE IF NOT EXISTS sync_runs (
