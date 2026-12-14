@@ -16,7 +16,8 @@
 //
 // token is the bot token (resolved from a secret reference by the caller);
 // channels limits the run to those ids or names; api_base is honoured only
-// when custom endpoints are allowed.
+// when custom endpoints are allowed; signing_secret, for the Events API
+// webhook, is read by the server, not the connector.
 //
 // A run is several batches: first the directory (people, channels and
 // memberships), then one batch per channel. The cursor keeps, per channel,
@@ -65,6 +66,8 @@ type Config struct {
 	APIBase        string   `json:"api_base"`
 	LookbackDays   *int64   `json:"lookback_days"`
 	MaxHistoryDays *int64   `json:"max_history_days"`
+	// SigningSecret checks the Events API webhook; the server reads it.
+	SigningSecret string `json:"signing_secret"`
 }
 
 // Connector reads one Slack workspace.

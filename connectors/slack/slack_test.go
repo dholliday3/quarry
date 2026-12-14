@@ -169,7 +169,8 @@ func TestConfig(t *testing.T) {
 	if _, err := New(json.RawMessage(`{"token":"x","api_base":"http://127.0.0.1:1/api"}`), connector.Env{}); err == nil {
 		t.Error("a custom api_base needs AllowCustomEndpoints")
 	}
-	for _, cfg := range []string{`{"token":"x"}`, `{"token":"x","api_base":"https://slack.com/api/"}`, `{"token":"x","api_base":"https://slack.com/api"}`} {
+	for _, cfg := range []string{`{"token":"x"}`, `{"token":"x","api_base":"https://slack.com/api/"}`, `{"token":"x","api_base":"https://slack.com/api"}`,
+		`{"token":"x","signing_secret":"env:QUARRY_SOURCE_SLACK_SIGNING","group_namespaces":["files"]}`} {
 		if _, err := New(json.RawMessage(cfg), connector.Env{}); err != nil {
 			t.Errorf("%s: %v", cfg, err)
 		}

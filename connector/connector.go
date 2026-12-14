@@ -176,12 +176,33 @@ func (e Env) Endpoint(configured, vendor string) (string, error) {
 	return configured, nil
 }
 
+// ServerKeys are config keys the server itself reads from any source's
+// config; connectors do not see them, and DecodeConfig lets them through.
+var ServerKeys = []string{"group_namespaces"}
+
 // DecodeConfig reads a source's config into v, refusing keys v does not
-// have: a misspelt setting must not quietly fall back to a default, which
-// is often the widest one (every repository, every channel, public).
+// have (besides ServerKeys): a misspelt setting must not quietly fall back
+// to a default, which is often the widest one (every repository, every
+// channel, public).
 func DecodeConfig(config json.RawMessage, v any) error {
 	if len(config) == 0 {
 		config = json.RawMessage("{}")
+	}
+	var keys map[string]json.RawMessage
+	if json.Unmarshal(config, &keys) == nil {
+		trimmed := false
+		for _, k := range ServerKeys {
+			if _, ok := keys[k]; ok {
+				delete(keys, k)
+				trimmed = true
+			}
+		}
+		if trimmed {
+			var err error
+			if config, err = json.Marshal(keys); err != nil {
+				return err
+			}
+		}
 	}
 	dec := json.NewDecoder(bytes.NewReader(config))
 	dec.DisallowUnknownFields()
