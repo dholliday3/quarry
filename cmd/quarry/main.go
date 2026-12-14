@@ -12,11 +12,14 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -77,9 +80,16 @@ type app struct {
 }
 
 // openDB opens the database QUARRY_DATABASE_URL names: a SQLite file, which
-// is also its own search index, or Postgres with its index.
-func openDB(ctx context.Context, cfg config.Config, log *slog.Logger) (store.Backend, search.Index, func(), error) {
+// is also its own search index, or Postgres with its index. Only serve
+// creates a SQLite file; other commands refuse one that is missing, which
+// is most often a relative path read from another directory.
+func openDB(ctx context.Context, cfg config.Config, log *slog.Logger, create bool) (store.Backend, search.Index, func(), error) {
 	if cfg.SQLitePath != "" {
+		if !create {
+			if _, err := os.Stat(cfg.SQLitePath); errors.Is(err, fs.ErrNotExist) {
+				return nil, nil, nil, fmt.Errorf("database: there is no SQLite database at %s; check QUARRY_DATABASE_URL, or run quarry serve once to create it", cfg.SQLitePath)
+			}
+		}
 		db, err := sqlite.Open(ctx, cfg.SQLitePath, sqlite.Options{ReadConns: int(cfg.DatabaseConn)})
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("database: %w", err)
@@ -101,7 +111,9 @@ func openDB(ctx context.Context, cfg config.Config, log *slog.Logger) (store.Bac
 	return st, index, st.Close, nil
 }
 
-func open(ctx context.Context) (*app, error) {
+// open opens the database and builds the engine; create says whether a
+// missing SQLite file may be created (only serve does).
+func open(ctx context.Context, create bool) (*app, error) {
 	cfg, err := config.FromEnv()
 	if err != nil {
 		return nil, err
@@ -111,7 +123,7 @@ func open(ctx context.Context) (*app, error) {
 		return nil, fmt.Errorf("QUARRY_LOG_LEVEL: %w", err)
 	}
 	log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
-	st, index, closeDB, err := openDB(ctx, cfg, log)
+	st, index, closeDB, err := openDB(ctx, cfg, log, create)
 	if err != nil {
 		return nil, err
 	}
@@ -198,7 +210,7 @@ func serve(ctx context.Context) error {
 	if err := isolatePDF(); err != nil {
 		return err
 	}
-	a, err := open(ctx)
+	a, err := open(ctx, true)
 	if err != nil {
 		return err
 	}
@@ -212,11 +224,29 @@ func serve(ctx context.Context) error {
 		WriteTimeout:      6 * time.Minute,
 		IdleTimeout:       2 * time.Minute,
 	}
-	go a.upgrade(ctx)
-	go a.runner.Run(ctx)
+	// Bind before starting background work, so a taken port stops the
+	// server before any sync takes a lease.
+	l, err := net.Listen("tcp", a.cfg.Addr)
+	if err != nil {
+		return err
+	}
+	// The runner and the upgrade write to the store: they must stop, and
+	// release their leases, before the deferred close above.
+	bg, stopBG := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	defer func() {
+		stopBG()
+		wg.Wait()
+	}()
+	wg.Go(func() { a.upgrade(bg) })
+	wg.Go(func() { a.runner.Run(bg) })
 	errc := make(chan error, 1)
-	go func() { errc <- srv.ListenAndServe() }()
-	a.log.Info("quarry listening", "addr", a.cfg.Addr, "search", a.engine.Index.Name(), "embedder", a.engine.Embedder.Model(), "version", version)
+	go func() { errc <- srv.Serve(l) }()
+	attrs := []any{"addr", l.Addr().String(), "search", a.engine.Index.Name(), "embedder", a.engine.Embedder.Model(), "version", version}
+	if a.cfg.SQLitePath != "" {
+		attrs = append(attrs, "database", a.cfg.SQLitePath)
+	}
+	a.log.Info("quarry listening", attrs...)
 	select {
 	case err := <-errc:
 		return err
@@ -253,7 +283,7 @@ func token(ctx context.Context, args []string) error {
 	if (k == model.Connector) != (*source != "") {
 		return errors.New("-source is required for connector tokens and only for them")
 	}
-	a, err := open(ctx)
+	a, err := open(ctx, false)
 	if err != nil {
 		return err
 	}

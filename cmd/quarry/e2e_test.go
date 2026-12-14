@@ -37,6 +37,16 @@ func TestEndToEndSQLite(t *testing.T) {
 		t.Fatalf("build: %v\n%s", err, out)
 	}
 	path := filepath.Join(t.TempDir(), "quarry.db")
+	// Only serve creates the file: the CLI refuses one that is missing,
+	// most often a relative path read from another directory.
+	tok := exec.Command(bin, "token", "create", "-kind", "service")
+	tok.Env = append(os.Environ(), "QUARRY_DATABASE_URL=sqlite://"+path)
+	if out, err := tok.CombinedOutput(); err == nil || !strings.Contains(string(out), "no SQLite database at "+path) {
+		t.Fatalf("token create on a missing file: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("token create made the file: %v", err)
+	}
 	s := endToEnd(t, bin, "sqlite://"+path)
 	status := s.call("GET", "/v1/status", admin, "", nil, 200)
 	if name, _ := status["index"].(map[string]any)["name"].(string); !strings.HasPrefix(name, "sqlite") {

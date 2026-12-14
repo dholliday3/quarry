@@ -135,7 +135,7 @@ and another only engineering.
 | `QUARRY_SYNC_INTERVAL_SECS`, `QUARRY_SYNC_WORKERS` | 900, 2 | Scheduled sync. |
 | `QUARRY_SEARCH_LOG_DAYS` | 0 | Keep a log of searches (query up to 1,000 bytes, who, filters, results, time) this many days. 0 keeps none and deletes any kept before. |
 | `QUARRY_ALLOW_CUSTOM_ENDPOINTS` | `false` | Let source configs point API base urls elsewhere (tests, proxies). |
-| `QUARRY_DATABASE_POOL_SIZE` | 10 | Postgres connections; on SQLite, connections serving searches (writes always use one). |
+| `QUARRY_DATABASE_POOL_SIZE` | 10 | Postgres connections; on SQLite, connections serving searches (default: the CPU count, at most 4; writes always use one). |
 | `QUARRY_LOG_LEVEL`, `QUARRY_TENANT`, `QUARRY_HASH_DIMS` | | |
 
 Upgrading to this version: stop older servers first, since they write

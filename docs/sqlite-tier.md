@@ -25,8 +25,12 @@ QUARRY_DATABASE_URL=sqlite:quarry.db quarry serve                     # relative
 ```
 
 Hosts other than `localhost` and query options (`?mode=memory`) are
-refused. `QUARRY_DATABASE_POOL_SIZE` sets the read connections that serve
-searches; writes always go through one connection.
+refused. A relative path is made absolute when the server starts, and the
+startup log names the file; only `quarry serve` creates it, so `quarry token
+create` from another directory fails instead of making an empty database.
+The file is created readable by its owner only. `QUARRY_DATABASE_POOL_SIZE`
+sets the read connections that serve searches (default: the CPU count, at
+most 4); writes always go through one connection.
 
 Everything the server does runs on the file: sync leases and fences, the
 scheduled runner, sync history, the search log, tokens, secrets, groups,
@@ -37,12 +41,16 @@ and the one-time fill of passage dates and authors, which SQLite reads from
 the document.
 
 SQLite holds one writer. Every write takes the writer connection under one
-mutex for a single short transaction, never across a connector call, so
+lock (which a write gives up waiting for when its request ends) for a
+single short transaction, never across a connector call, so
 the sync workers and the API queue for each other's transactions rather
 than deadlock; reads use their own connections (WAL) and never wait for a
-write. The file lock means one process: `quarry token create` against a
-running server's file fails with "open in another process"; use
-`POST /v1/tokens` instead, or stop the server.
+write. Deleting a source and pruning the search log go 5,000 rows per
+transaction, so other writes go on between them. The file lock means one
+process: `quarry token create` against a running server's file fails with
+"open in another process"; use `POST /v1/tokens` instead, or stop the
+server. For the same reason, opening the file frees any sync lease left by
+a process that stopped mid-run.
 
 `TestEndToEndSQLite` (in `cmd/quarry`) builds the binary and runs the same
 journey as the Postgres end-to-end test on a temporary file: a folder and

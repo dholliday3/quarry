@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -51,7 +52,7 @@ type Config struct {
 // FromEnv reads QUARRY_* variables. Every setting is listed in the README.
 func FromEnv() (Config, error) {
 	c := Config{
-		DatabaseURL:             os.Getenv("QUARRY_DATABASE_URL"),
+		DatabaseURL:             strings.TrimSpace(os.Getenv("QUARRY_DATABASE_URL")),
 		Addr:                    env("QUARRY_ADDR", "127.0.0.1:7700"),
 		Tenant:                  env("QUARRY_TENANT", "default"),
 		AdminToken:              os.Getenv("QUARRY_ADMIN_TOKEN"),
@@ -86,6 +87,16 @@ func FromEnv() (Config, error) {
 	c.DatabaseConn = int32(conns)
 	if c.SQLitePath, err = SQLitePath(c.DatabaseURL); err != nil {
 		return c, err
+	}
+	if c.SQLitePath != "" {
+		// An absolute path, so the server and the CLI open the same file
+		// from any directory, and the logs say which.
+		if c.SQLitePath, err = filepath.Abs(c.SQLitePath); err != nil {
+			return c, fmt.Errorf("QUARRY_DATABASE_URL: %w", err)
+		}
+		if strings.TrimSpace(os.Getenv("QUARRY_DATABASE_POOL_SIZE")) == "" {
+			c.DatabaseConn = 0 // the SQLite default: a few read connections
+		}
 	}
 	secs, err := intEnv("QUARRY_SYNC_INTERVAL_SECS", 900)
 	if err != nil {
@@ -131,9 +142,12 @@ func (c Config) validate() error {
 // SQLitePath returns the file a sqlite: or file: database URL names, and
 // "" for any other URL (Postgres). sqlite:///srv/quarry.db is the absolute
 // path /srv/quarry.db; sqlite:quarry.db and sqlite:data/quarry.db are
-// relative to the working directory. file: URLs are read the same way.
+// relative to the working directory; sqlite:///C:/data/quarry.db is
+// C:/data/quarry.db on Windows. file: URLs are read the same way, and the
+// scheme in any case.
 func SQLitePath(dbURL string) (string, error) {
 	scheme, rest, ok := strings.Cut(dbURL, ":")
+	scheme = strings.ToLower(scheme)
 	if !ok || (scheme != "sqlite" && scheme != "file") {
 		return "", nil
 	}
@@ -152,7 +166,17 @@ func SQLitePath(dbURL string) (string, error) {
 	if err != nil || path == "" || path == "/" || path == ":memory:" {
 		return "", bad
 	}
+	if isDrive(path) {
+		path = path[1:] // /C:/data/q.db is C:/data/q.db
+	}
 	return path, nil
+}
+
+// isDrive says whether path is a Windows drive path after a URL's slash:
+// /C:/ or /C:\.
+func isDrive(path string) bool {
+	return len(path) >= 4 && path[0] == '/' && path[2] == ':' && (path[3] == '/' || path[3] == '\\') &&
+		('a' <= path[1]|0x20 && path[1]|0x20 <= 'z')
 }
 
 func env(name, def string) string {

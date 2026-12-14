@@ -100,10 +100,14 @@ func (r *Runner) SyncOnce(ctx context.Context, src model.Source) (Report, error)
 	if cause := context.Cause(ctx); cause != nil && errors.Is(cause, store.ErrFenced) {
 		runErr = store.ErrFenced
 	}
-	if err := r.Engine.Store.EndSync(context.WithoutCancel(ctx), fence, runErr); err != nil && runErr == nil {
+	// The run's context may be cancelled (shutdown); the lease is released
+	// and the run recorded anyway, under a short deadline of their own.
+	fin, finCancel := context.WithTimeout(context.WithoutCancel(ctx), finishTimeout)
+	defer finCancel()
+	if err := r.Engine.Store.EndSync(fin, fence, runErr); err != nil && runErr == nil {
 		runErr = err
 	}
-	r.recordRun(context.WithoutCancel(ctx), src, start, rep, runErr)
+	r.recordRun(fin, src, start, rep, runErr)
 	log := r.Engine.Log.With("source", src.Name, "kind", src.Kind, "batches", rep.Batches, "took", rep.Took)
 	if runErr != nil {
 		log.Warn("sync failed", "error", runErr)
@@ -181,10 +185,17 @@ func (r *Runner) heartbeat(ctx context.Context, cancel context.CancelCauseFunc, 
 	}
 }
 
-// Run syncs due sources until ctx ends.
+// finishTimeout bounds releasing a lease and recording the run once a run
+// stops, even when it stopped because its context was cancelled.
+const finishTimeout = 10 * time.Second
+
+// Run syncs due sources until ctx ends, and returns once every sync it
+// started has released its lease, so the store can be closed after it.
 func (r *Runner) Run(ctx context.Context) {
 	r.defaults()
 	sem := make(chan struct{}, r.Workers)
+	var wg sync.WaitGroup
+	defer wg.Wait()
 	tick := time.NewTicker(store.RetryAfter)
 	defer tick.Stop()
 	for {
@@ -199,14 +210,15 @@ func (r *Runner) Run(ctx context.Context) {
 			select {
 			case sem <- struct{}{}:
 			case <-ctx.Done():
+				r.release(src.ID)
 				return
 			}
-			go func(src model.Source) {
+			wg.Go(func() {
 				defer func() { <-sem; r.release(src.ID) }()
 				if _, err := r.SyncOnce(ctx, src); errors.Is(err, store.ErrFenced) {
 					r.Engine.Log.Debug("source is syncing elsewhere", "source", src.Name)
 				}
-			}(src)
+			})
 		}
 		select {
 		case <-ctx.Done():
