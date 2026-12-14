@@ -31,6 +31,8 @@ func TestGenWritesALoadableDataset(t *testing.T) {
 }
 
 func TestBadInvocations(t *testing.T) {
+	t.Setenv("QUARRY_BENCH_ASSIST_URL", "")
+	t.Setenv("QUARRY_BENCH_ASSIST_MODEL", "")
 	for _, args := range [][]string{
 		{"frobnicate"},
 		{"run", "-backend", "elastic", "-pg-url", "postgres://x"},
@@ -38,6 +40,7 @@ func TestBadInvocations(t *testing.T) {
 		{"run", "-modes", "fuzzy", "-pg-url", "postgres://x"},
 		{"run", "-modes", "hybrid,assisted", "-pg-url", "postgres://x"},
 		{"run", "-modes", "assisted", "-assist-url", "ftp://x", "-assist-model", "m", "-pg-url", "postgres://x"},
+		{"run", "-modes", "assisted", "-assist-url", "http://x", "-assist-model", "m", "-k", "25", "-pg-url", "postgres://x"},
 		{"run", "-content-mode", "partial", "-pg-url", "postgres://x"},
 		{"run", "-pg-url", ""},
 		{"run", "-gates", "no/such/gates.json", "-pg-url", "postgres://x"},

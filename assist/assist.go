@@ -159,7 +159,9 @@ func (c *Client) chat(ctx context.Context, system, user string) (string, Usage, 
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", Usage{}, fmt.Errorf("assist model: %w", err)
+		// Counted as a call: a request that timed out may still have been
+		// served, and billed.
+		return "", Usage{Calls: 1}, fmt.Errorf("assist model: %w", err)
 	}
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	resp.Body.Close()

@@ -11,6 +11,7 @@ import (
 
 	"github.com/dholliday3/quarry/assist"
 	"github.com/dholliday3/quarry/embed"
+	"github.com/dholliday3/quarry/engine"
 	"github.com/dholliday3/quarry/search"
 )
 
@@ -53,6 +54,9 @@ func TestAssistedMode(t *testing.T) {
 	if _, err := Run(context.Background(), Config{Backend: "sqlite", Dataset: cfg.Dataset, Modes: cfg.Modes}); err == nil {
 		t.Fatal("the assisted mode ran without a model")
 	}
+	if _, err := Run(context.Background(), Config{Backend: "sqlite", Dataset: cfg.Dataset, Modes: cfg.Modes, Assist: cfg.Assist, K: 25}); err == nil {
+		t.Fatal("the assisted mode ran with k above what it returns")
+	}
 	res, err := Run(context.Background(), cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -82,10 +86,26 @@ func TestAssistedMode(t *testing.T) {
 		t.Errorf("assisted nDCG %.3f, hybrid %.3f", as.NDCG, hy.NDCG)
 	}
 	md := res.Markdown()
-	if !strings.Contains(md, "| assisted |") || !strings.Contains(md, "600 prompt and 40 completion tokens") {
+	if !strings.Contains(md, "| assisted |") || !strings.Contains(md, "(model fake): 600 prompt and 40 completion tokens") {
 		t.Errorf("report:\n%s", md)
 	}
-	if m := res.Metrics(); m["assisted.prompt_tokens"] != 600 || m["assisted.fallbacks"] != 0 {
+	if res.Setup.AssistModel != "fake" {
+		t.Errorf("setup: %+v", res.Setup)
+	}
+	if m := res.Metrics(); m["assisted.prompt_tokens"] != 600 || m["assisted.fallbacks"] != 0 || m["assisted.model_calls"] != 2 {
 		t.Errorf("metrics: %v", m)
+	}
+}
+
+func TestAssistSums(t *testing.T) {
+	var a assistSums
+	a.add(&engine.AssistInfo{Model: "m", PromptTokens: 100, ModelCalls: 2, Picked: 4})
+	a.add(&engine.AssistInfo{Model: "m", PromptTokens: 200, ModelCalls: 2, Picked: 2, Error: "rewrite failed"})
+	a.add(&engine.AssistInfo{Model: "m", PromptTokens: 300, ModelCalls: 2, Error: "pick failed"})
+	a.add(nil)
+	st := a.stats()
+	if st.Searches != 3 || st.PromptTokens != 200 || st.ModelCalls != 2 || st.Picked != 3 ||
+		st.RewriteFailures != 1 || st.Fallbacks != 1 || st.FirstFailure != "rewrite failed" {
+		t.Fatalf("%+v", st)
 	}
 }

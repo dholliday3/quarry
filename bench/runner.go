@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -128,6 +129,9 @@ func (c *Config) defaults() error {
 	for _, m := range c.Modes {
 		if m == Assisted && c.Assist == nil {
 			return errors.New("the assisted mode needs a model (Config.Assist)")
+		}
+		if m == Assisted && c.K > assistMaxK {
+			return fmt.Errorf("the assisted mode returns at most %d results, so k may be at most %d", assistMaxK, assistMaxK)
 		}
 	}
 	if c.K <= 0 {
@@ -261,6 +265,9 @@ func Run(ctx context.Context, cfg Config) (*Results, error) {
 		Setup: Setup{Backend: cfg.Backend, Embedder: cfg.EmbedderKind, EmbedModel: cfg.Embedder.Model(), Fusion: string(cfg.Fusion), Alpha: cfg.Alpha,
 			ContentMode: string(cfg.ContentMode), Concurrency: cfg.Concurrency, Warmup: cfg.Warmup,
 			IndexWorkers: cfg.IndexWorkers, K: cfg.K, GoVersion: runtime.Version(), CPUs: runtime.NumCPU(), Host: host},
+	}
+	if cfg.Assist != nil && slices.Contains(cfg.Modes, Assisted) {
+		r.res.Setup.AssistModel = cfg.Assist.Model
 	}
 	inner := cfg.Embedder
 	for {
@@ -588,6 +595,9 @@ type searchOut struct {
 // Assisted is the bench's own mode for LLM-assisted hybrid search.
 const Assisted search.Mode = "assisted"
 
+// assistMaxK is the most results an assisted search returns.
+const assistMaxK = 20
+
 // search runs one search as a person, principal expansion included, as the
 // API does for every request.
 func (r *runner) search(ctx context.Context, who, text string, mode search.Mode) searchOut {
@@ -664,7 +674,6 @@ func (r *runner) measure(ctx context.Context, mode search.Mode) (ModeResult, err
 	var as assistSums
 	for i, o := range outs {
 		durs = append(durs, o.dur)
-		as.add(o.assist)
 		if o.err != nil {
 			mr.Errors++
 			if firstErr == nil {
@@ -672,6 +681,7 @@ func (r *runner) measure(ctx context.Context, mode search.Mode) (ModeResult, err
 			}
 			continue
 		}
+		as.add(o.assist)
 		rel := r.judged(qs[i], r.asker(qs[i]))
 		if len(rel) == 0 {
 			continue
@@ -703,8 +713,8 @@ func (r *runner) measure(ctx context.Context, mode search.Mode) (ModeResult, err
 		}
 	}
 	if a := mr.Assist; a != nil {
-		r.progress("%-7s %.0f prompt + %.0f completion tokens and %.1f model calls per search, model %.0f ms mean, %d fell back",
-			mode, a.PromptTokens, a.CompletionTokens, a.ModelCalls, a.ModelMs, a.Fallbacks)
+		r.progress("%-7s %.0f prompt + %.0f completion tokens and %.1f model calls per search; %d rewrites failed, %d picks failed",
+			mode, a.PromptTokens, a.CompletionTokens, a.ModelCalls, a.RewriteFailures, a.Fallbacks)
 	}
 	r.progress("%-7s nDCG@%d %.3f  Recall@%d %.3f  MRR@%d %.3f  p50 %.1fms p95 %.1fms p99 %.1fms",
 		mode, r.cfg.K, mr.NDCG, r.cfg.K, mr.Recall, r.cfg.K, mr.MRR, mr.Latency.P50, mr.Latency.P95, mr.Latency.P99)
@@ -829,35 +839,41 @@ func (r *runner) contentModes(ctx context.Context) (*ContentResult, error) {
 
 // assistSums adds up what assisted searches did and cost.
 type assistSums struct {
-	n, fallbacks                          int
-	prompt, completion, calls, ms, picked float64
-	firstFallback                         string
+	n, picks, rewriteFails, pickFails int
+	prompt, completion, calls, picked float64
+	firstFailure                      string
 }
 
 func (a *assistSums) add(i *engine.AssistInfo) {
-	if i == nil || i.Model == "" {
+	if i == nil {
 		return
 	}
 	a.n++
 	a.prompt += float64(i.PromptTokens)
 	a.completion += float64(i.CompletionTokens)
 	a.calls += float64(i.ModelCalls)
-	a.ms += float64(i.Millis)
-	a.picked += float64(i.Picked)
-	if i.Error != "" {
-		a.fallbacks++
-		if a.firstFallback == "" {
-			a.firstFallback = i.Error
-		}
+	if strings.Contains(i.Error, "rewrite failed") {
+		a.rewriteFails++
+	}
+	if strings.Contains(i.Error, "pick failed") {
+		a.pickFails++
+	} else {
+		a.picks++
+		a.picked += float64(i.Picked)
+	}
+	if i.Error != "" && a.firstFailure == "" {
+		a.firstFailure = i.Error
 	}
 }
 
 func (a *assistSums) stats() *AssistStats {
-	if a.n == 0 {
-		return &AssistStats{}
+	st := &AssistStats{Searches: a.n, RewriteFailures: a.rewriteFails, Fallbacks: a.pickFails, FirstFailure: a.firstFailure}
+	if a.n > 0 {
+		n := float64(a.n)
+		st.PromptTokens, st.CompletionTokens, st.ModelCalls = round(a.prompt/n), round(a.completion/n), round(a.calls/n)
 	}
-	n := float64(a.n)
-	return &AssistStats{Searches: a.n, PromptTokens: round(a.prompt / n), CompletionTokens: round(a.completion / n),
-		ModelCalls: round(a.calls / n), ModelMs: round(a.ms / n), Picked: round(a.picked / n),
-		Fallbacks: a.fallbacks, FirstFallback: a.firstFallback}
+	if a.picks > 0 {
+		st.Picked = round(a.picked / float64(a.picks))
+	}
+	return st
 }

@@ -35,21 +35,23 @@ type DatasetInfo struct {
 }
 
 type Setup struct {
-	Backend      string  `json:"backend"`
-	Index        string  `json:"index"`
-	Embedder     string  `json:"embedder"` // hash or model
-	EmbedModel   string  `json:"embed_model"`
-	Fusion       string  `json:"fusion,omitempty"`
-	Alpha        float64 `json:"alpha,omitempty"`
-	Dims         int     `json:"dims"`
-	ContentMode  string  `json:"content_mode"`
-	Concurrency  int     `json:"concurrency"`
-	Warmup       int     `json:"warmup"`
-	IndexWorkers int     `json:"index_workers"`
-	K            int     `json:"k"`
-	GoVersion    string  `json:"go_version"`
-	CPUs         int     `json:"cpus"`
-	Host         string  `json:"host"`
+	Backend    string  `json:"backend"`
+	Index      string  `json:"index"`
+	Embedder   string  `json:"embedder"` // hash or model
+	EmbedModel string  `json:"embed_model"`
+	Fusion     string  `json:"fusion,omitempty"`
+	Alpha      float64 `json:"alpha,omitempty"`
+	// AssistModel is the chat model the assisted mode used, if any.
+	AssistModel  string `json:"assist_model,omitempty"`
+	Dims         int    `json:"dims"`
+	ContentMode  string `json:"content_mode"`
+	Concurrency  int    `json:"concurrency"`
+	Warmup       int    `json:"warmup"`
+	IndexWorkers int    `json:"index_workers"`
+	K            int    `json:"k"`
+	GoVersion    string `json:"go_version"`
+	CPUs         int    `json:"cpus"`
+	Host         string `json:"host"`
 }
 
 type IndexResult struct {
@@ -76,19 +78,23 @@ type ModeResult struct {
 	Assist *AssistStats `json:"assist,omitempty"`
 }
 
-// AssistStats are means per assisted search, over the searches that ran.
+// AssistStats are what assisted searches did and cost, over the searches
+// that returned results.
 type AssistStats struct {
-	Searches         int     `json:"searches"`
+	Searches int `json:"searches"`
+	// Means per search.
 	PromptTokens     float64 `json:"prompt_tokens"`
 	CompletionTokens float64 `json:"completion_tokens"`
 	ModelCalls       float64 `json:"model_calls"`
-	// ModelMs is the whole assisted search as the engine timed it.
-	ModelMs float64 `json:"ms"`
-	Picked  float64 `json:"picked"`
-	// Fallbacks counts searches where a model step failed and plain
-	// results were returned instead.
-	Fallbacks     int    `json:"fallbacks"`
-	FirstFallback string `json:"first_fallback,omitempty"`
+	// Picked is the mean number of documents the model kept, over the
+	// searches whose pick step worked.
+	Picked float64 `json:"picked"`
+	// RewriteFailures counts searches that went on with the question as
+	// asked; Fallbacks those whose pick step failed, so plain merged
+	// results were returned.
+	RewriteFailures int    `json:"rewrite_failures"`
+	Fallbacks       int    `json:"fallbacks"`
+	FirstFailure    string `json:"first_failure,omitempty"`
 }
 
 type PermResult struct {
@@ -184,7 +190,10 @@ func (r *Results) Metrics() map[string]float64 {
 		if a := mr.Assist; a != nil {
 			m[p+"prompt_tokens"] = a.PromptTokens
 			m[p+"completion_tokens"] = a.CompletionTokens
+			m[p+"model_calls"] = a.ModelCalls
+			m[p+"picked"] = a.Picked
 			m[p+"fallbacks"] = float64(a.Fallbacks)
+			m[p+"rewrite_failures"] = float64(a.RewriteFailures)
 		}
 	}
 	if pr := r.Permissions; pr != nil {
@@ -262,11 +271,8 @@ func (r *Results) Markdown() string {
 	}
 	for _, m := range r.Modes {
 		if a := m.Assist; a != nil {
-			fmt.Fprintf(&b, "\n%s: %.0f prompt and %.0f completion tokens, %.1f model calls and %.1f documents picked per search; %d of %d searches fell back to plain results.\n",
-				m.Mode, a.PromptTokens, a.CompletionTokens, a.ModelCalls, a.Picked, a.Fallbacks, a.Searches)
-			if a.FirstFallback != "" {
-				fmt.Fprintf(&b, "First fallback: %s\n", a.FirstFallback)
-			}
+			fmt.Fprintf(&b, "\n%s (model %s): %.0f prompt and %.0f completion tokens, %.1f model calls and %.1f documents picked per search; of %d searches, %d fell back to unpicked results and %d searched without rewrites.\n",
+				m.Mode, r.Setup.AssistModel, a.PromptTokens, a.CompletionTokens, a.ModelCalls, a.Picked, a.Searches, a.Fallbacks, a.RewriteFailures)
 		}
 	}
 	if len(r.Modes) > 0 && len(r.Modes[0].ByStyle) > 0 {
