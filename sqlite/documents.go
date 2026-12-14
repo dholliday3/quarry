@@ -246,7 +246,7 @@ func (db *DB) PassageTexts(ctx context.Context, ids []int64) (map[int64]model.Pa
 // PassagesOf loads the full passages of documents. The small tier needs no
 // mirror; this is for moving a workspace into the Postgres tier.
 func (db *DB) PassagesOf(ctx context.Context, docIDs []string) ([]store.IndexPassage, error) {
-	rows, err := db.r.QueryContext(ctx, `SELECT p.id, p.tenant_id, p.document_id, p.source_id, d.title, p.text, d.acl, p.model, p.embedding
+	rows, err := db.r.QueryContext(ctx, `SELECT p.id, p.tenant_id, p.document_id, p.source_id, d.title, p.text, d.acl, p.model, p.embedding, d.updated_at, d.author
 		FROM passages p JOIN documents d ON d.id = p.document_id
 		WHERE p.document_id IN (SELECT value FROM json_each(?)) ORDER BY p.document_id, p.ordinal`, list(docIDs))
 	if err != nil {
@@ -258,7 +258,7 @@ func (db *DB) PassagesOf(ctx context.Context, docIDs []string) ([]store.IndexPas
 		var p store.IndexPassage
 		var acl string
 		var emb []byte
-		if err := rows.Scan(&p.ID, &p.TenantID, &p.DocumentID, &p.SourceID, &p.Title, &p.Text, &acl, &p.Model, &emb); err != nil {
+		if err := rows.Scan(&p.ID, &p.TenantID, &p.DocumentID, &p.SourceID, &p.Title, &p.Text, &acl, &p.Model, &emb, &p.UpdatedAt, &p.Author); err != nil {
 			return nil, err
 		}
 		if p.ACL, err = parseACL(acl); err != nil {

@@ -22,10 +22,15 @@ import (
 
 // searchBody is POST /v1/search.
 type searchBody struct {
-	Query   string   `json:"query"`
-	Limit   int      `json:"limit"`
-	Mode    string   `json:"mode"`
-	Sources []string `json:"sources"`
+	Query string `json:"query"`
+	Limit int    `json:"limit"`
+	Mode  string `json:"mode"`
+	// Sources are source ids, names or kinds (such as slack).
+	Sources       []string `json:"sources"`
+	UpdatedAfter  string   `json:"updated_after"`
+	UpdatedBefore string   `json:"updated_before"`
+	Authors       []string `json:"authors"`
+	RecencyBoost  float64  `json:"recency_boost"`
 }
 
 func (b searchBody) request() (engine.Request, error) {
@@ -38,7 +43,47 @@ func (b searchBody) request() (engine.Request, error) {
 	if b.Limit < 0 {
 		return engine.Request{}, badRequest("limit must be 1 or more")
 	}
-	return engine.Request{Query: b.Query, Limit: b.Limit, Mode: mode, SourceIDs: b.Sources}, nil
+	if _, err := engine.ParseTime("updated_after", b.UpdatedAfter); err != nil {
+		return engine.Request{}, badRequest("%s", err.Error())
+	}
+	if _, err := engine.ParseTime("updated_before", b.UpdatedBefore); err != nil {
+		return engine.Request{}, badRequest("%s", err.Error())
+	}
+	if b.RecencyBoost < 0 || b.RecencyBoost > 1 {
+		return engine.Request{}, badRequest("recency_boost must be between 0 and 1")
+	}
+	return engine.Request{Query: b.Query, Limit: b.Limit, Mode: mode, SourceIDs: b.Sources,
+		UpdatedAfter: b.UpdatedAfter, UpdatedBefore: b.UpdatedBefore, Authors: b.Authors, RecencyBoost: b.RecencyBoost}, nil
+}
+
+// resolveSources turns source ids, names and kinds into ids. A value that
+// names no source of the tenant is an error, so a typo does not quietly
+// search everything or nothing.
+func (s *server) resolveSources(ctx context.Context, tenantID string, values []string) ([]string, error) {
+	if len(values) == 0 {
+		return nil, nil
+	}
+	all, err := s.Engine.Store.ListSources(ctx, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for _, v := range values {
+		v = strings.TrimSpace(v)
+		found := false
+		for _, src := range all {
+			if src.ID == v || strings.EqualFold(src.Name, v) || strings.EqualFold(src.Kind, v) {
+				if !slices.Contains(ids, src.ID) {
+					ids = append(ids, src.ID)
+				}
+				found = true
+			}
+		}
+		if !found {
+			return nil, badRequest("no source with the id, name or kind %q", v)
+		}
+	}
+	return ids, nil
 }
 
 func (s *server) search(w http.ResponseWriter, r *http.Request, c *caller) error {
@@ -48,6 +93,9 @@ func (s *server) search(w http.ResponseWriter, r *http.Request, c *caller) error
 	}
 	req, err := body.request()
 	if err != nil {
+		return err
+	}
+	if req.SourceIDs, err = s.resolveSources(r.Context(), c.tenant, req.SourceIDs); err != nil {
 		return err
 	}
 	results, err := s.Engine.Search(r.Context(), c.tenant, c.principal, req)

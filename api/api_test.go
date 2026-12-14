@@ -507,3 +507,30 @@ func TestServerErrorsCarryNoInternalText(t *testing.T) {
 		t.Error("the panic should be logged")
 	}
 }
+
+func TestSearchFiltersBySourceNameAndRefusesBadValues(t *testing.T) {
+	en := newEnv(t)
+	search := func(body map[string]any) response {
+		return en.do("POST", "/v1/search", en.service, map[string]string{PrincipalHeader: "cfo@acme.com"}, body)
+	}
+	var out struct{ Results []engine.Result }
+	en.must(search(map[string]any{"query": "payroll", "sources": []string{"wiki"}}), 200, &out)
+	if len(out.Results) != 2 {
+		t.Errorf("by name: %v", out.Results)
+	}
+	en.must(search(map[string]any{"query": "payroll", "sources": []string{"push"}}), 200, &out)
+	if len(out.Results) != 2 {
+		t.Errorf("by kind: %v", out.Results)
+	}
+	for _, bad := range []map[string]any{
+		{"query": "payroll", "sources": []string{"nope"}},
+		{"query": "payroll", "updated_after": "yesterday"},
+		{"query": "payroll", "updated_before": "12/01/2026"},
+		{"query": "payroll", "recency_boost": 2},
+	} {
+		if r := search(bad); r.status != 400 {
+			t.Errorf("%v: %d %s", bad, r.status, r.body)
+		}
+	}
+	en.must(search(map[string]any{"query": "payroll", "updated_after": "2026-01-01"}), 200, &out)
+}

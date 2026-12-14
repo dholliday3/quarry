@@ -89,11 +89,7 @@ func (db *DB) vectorSearch(ctx context.Context, q search.Query, n int) ([]search
 		emb = "p.embedding"
 	}
 	args := []any{list(ids), q.TenantID, list(q.Tokens)}
-	sources := ""
-	if len(q.SourceIDs) > 0 {
-		sources = "AND p.source_id IN (SELECT value FROM json_each(?))"
-		args = append(args, list(q.SourceIDs))
-	}
+	sources, args := filters(q, args)
 	rows, err := db.r.QueryContext(ctx, `SELECT p.id, `+emb+` FROM passages p
 		WHERE p.id IN (SELECT value FROM json_each(?)) AND p.tenant_id = ?
 		  AND EXISTS (SELECT 1 FROM document_acl a
@@ -187,11 +183,7 @@ func (db *DB) keyword(ctx context.Context, q search.Query, n int) ([]search.Hit,
 
 func (db *DB) rankVisible(ctx context.Context, q search.Query, match, weight string, n int) ([]search.Hit, error) {
 	args := []any{weight, match, q.TenantID, list(q.Tokens)}
-	sources := ""
-	if len(q.SourceIDs) > 0 {
-		sources = "AND p.source_id IN (SELECT value FROM json_each(?))"
-		args = append(args, list(q.SourceIDs))
-	}
+	sources, args := filters(q, args)
 	args = append(args, n)
 	// bm25() is lower for better matches; Quarry's scores are higher.
 	rows, err := db.r.QueryContext(ctx, `
@@ -252,11 +244,7 @@ func (db *DB) visible(ctx context.Context, q search.Query, rs []ranked, n int) (
 		ids[i] = r.id
 	}
 	args := []any{list(ids), q.TenantID, list(q.Tokens)}
-	sources := ""
-	if len(q.SourceIDs) > 0 {
-		sources = "AND p.source_id IN (SELECT value FROM json_each(?))"
-		args = append(args, list(q.SourceIDs))
-	}
+	sources, args := filters(q, args)
 	rows, err := db.r.QueryContext(ctx, `SELECT p.id, p.document_id FROM passages p
 		WHERE p.id IN (SELECT value FROM json_each(?)) AND p.tenant_id = ?
 		  AND EXISTS (SELECT 1 FROM document_acl a
@@ -518,3 +506,31 @@ func (db *DB) SourceSizes(ctx context.Context, sourceID string) (SourceSize, err
 // left keyword nDCG@10 at 0.898 against 0.900 and cut keyword p95 from 150
 // to 49 ms and hybrid p95 from 246 to 71 ms.
 const pruneDivisor = 8
+
+// filters renders the query's source, date and author filters as SQL on
+// passages p, appending their values to args.
+func filters(q search.Query, args []any) (string, []any) {
+	var b strings.Builder
+	if len(q.SourceIDs) > 0 {
+		b.WriteString(" AND p.source_id IN (SELECT value FROM json_each(?))")
+		args = append(args, list(q.SourceIDs))
+	}
+	if !q.Filtered() {
+		return b.String(), args
+	}
+	b.WriteString(" AND EXISTS (SELECT 1 FROM documents d WHERE d.id = p.document_id")
+	if q.UpdatedAfter != 0 {
+		b.WriteString(" AND d.updated_at >= ? AND d.updated_at <> 0")
+		args = append(args, q.UpdatedAfter)
+	}
+	if q.UpdatedBefore != 0 {
+		b.WriteString(" AND d.updated_at < ? AND d.updated_at <> 0")
+		args = append(args, q.UpdatedBefore)
+	}
+	if len(q.Authors) > 0 {
+		b.WriteString(" AND d.author IN (SELECT value FROM json_each(?))")
+		args = append(args, list(q.Authors))
+	}
+	b.WriteString(")")
+	return b.String(), args
+}

@@ -49,6 +49,14 @@ func (s *server) mcpHandler() http.Handler {
 				"query": {Type: "string", Description: "What to look for, in natural language or keywords."},
 				"limit": {Type: "integer", Description: "How many documents to return (1 to 50, default 10).", Minimum: new(float64(1)), Maximum: new(float64(engine.MaxLimit))},
 				"mode":  {Type: "string", Description: "hybrid (default), keyword or vector.", Enum: []any{"hybrid", "keyword", "vector"}},
+				"sources": {Type: "array", Items: &jsonschema.Schema{Type: "string"},
+					Description: "Only search these sources: source names, kinds (slack, google_drive, files) or ids."},
+				"updated_after":  {Type: "string", Description: "Only documents updated at or after this RFC 3339 time or date (2026-12-01). Documents with no known date are left out."},
+				"updated_before": {Type: "string", Description: "Only documents updated before this RFC 3339 time or date."},
+				"authors": {Type: "array", Items: &jsonschema.Schema{Type: "string"},
+					Description: "Only documents by these authors, as the source names them (exact)."},
+				"recency_boost": {Type: "number", Minimum: new(float64(0)), Maximum: new(float64(1)),
+					Description: "How much to favour newer documents: 0 (default) off, 1 strong. Use about 0.3 when the newest answer matters, such as current plans or policies; use updated_after for what changed in a period."},
 			},
 			Required:             []string{"query"},
 			AdditionalProperties: &jsonschema.Schema{Not: &jsonschema.Schema{}},
@@ -115,9 +123,14 @@ func mcpCaller(req *mcp.CallToolRequest) (*caller, error) {
 }
 
 type searchArgs struct {
-	Query string `json:"query"`
-	Limit int    `json:"limit,omitempty"`
-	Mode  string `json:"mode,omitempty"`
+	Query         string   `json:"query"`
+	Limit         int      `json:"limit,omitempty"`
+	Mode          string   `json:"mode,omitempty"`
+	Sources       []string `json:"sources,omitempty"`
+	UpdatedAfter  string   `json:"updated_after,omitempty"`
+	UpdatedBefore string   `json:"updated_before,omitempty"`
+	Authors       []string `json:"authors,omitempty"`
+	RecencyBoost  float64  `json:"recency_boost,omitempty"`
 }
 
 type searchOutput struct {
@@ -142,9 +155,18 @@ func (s *server) toolSearch(ctx context.Context, c *caller, args searchArgs) (se
 	if strings.TrimSpace(args.Query) == "" {
 		return searchOutput{}, errors.New("query is required")
 	}
-	req, err := searchBody{Query: args.Query, Limit: args.Limit, Mode: args.Mode}.request()
+	req, err := searchBody{Query: args.Query, Limit: args.Limit, Mode: args.Mode, Sources: args.Sources,
+		UpdatedAfter: args.UpdatedAfter, UpdatedBefore: args.UpdatedBefore, Authors: args.Authors, RecencyBoost: args.RecencyBoost}.request()
 	if err != nil {
 		return searchOutput{}, errors.New(err.(*apiError).message)
+	}
+	if req.SourceIDs, err = s.resolveSources(ctx, c.tenant, req.SourceIDs); err != nil {
+		var ae *apiError
+		if errors.As(err, &ae) {
+			return searchOutput{}, errors.New(ae.message)
+		}
+		s.Log.Error("search tool failed", "error", err)
+		return searchOutput{}, errToolInternal
 	}
 	ctx, cancel := context.WithTimeout(ctx, defaultTimeout)
 	defer cancel()

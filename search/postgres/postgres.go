@@ -51,12 +51,24 @@ func Open(ctx context.Context, pool *pgxpool.Pool, requireBM25 bool) (*Index, er
 			if _, err := tx.Exec(ctx, `CREATE EXTENSION IF NOT EXISTS pg_search`); err != nil {
 				return fmt.Errorf("pg_search: %w", err)
 			}
+			// An index from before date and author filters is rebuilt once.
+			var def string
+			err := tx.QueryRow(ctx, `SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'passages_bm25'`).Scan(&def)
+			if err == nil && !strings.Contains(def, "updated_at") {
+				if _, err := tx.Exec(ctx, `DROP INDEX passages_bm25`); err != nil {
+					return fmt.Errorf("bm25 index: %w", err)
+				}
+			} else if err != nil && err != pgx.ErrNoRows {
+				return err
+			}
 			if _, err := tx.Exec(ctx, `CREATE INDEX IF NOT EXISTS passages_bm25 ON passages USING bm25 (
 				id,
 				(text::pdb.simple('stemmer=english')),
 				(tenant_id::pdb.literal),
 				(source_id::pdb.literal),
-				(acl::pdb.literal))`); err != nil {
+				(acl::pdb.literal),
+				(author::pdb.literal),
+				updated_at)`); err != nil {
 				return fmt.Errorf("bm25 index: %w", err)
 			}
 			ix.BM25 = true
@@ -187,35 +199,54 @@ func (ix *Index) Search(ctx context.Context, q search.Query) ([]search.Hit, erro
 	return out, nil
 }
 
-func sources(q search.Query) []string {
-	if len(q.SourceIDs) == 0 {
-		return nil
+// filters renders the query's source, date and author filters as SQL
+// that starts with AND, appending their values to args. bm25 uses
+// pg_search's operators, so the filters run inside its index.
+func filters(q search.Query, args []any, bm25 bool) (string, []any) {
+	var b strings.Builder
+	arg := func(v any) string {
+		args = append(args, v)
+		return fmt.Sprintf("$%d", len(args))
 	}
-	return q.SourceIDs
+	if len(q.SourceIDs) > 0 {
+		if bm25 {
+			fmt.Fprintf(&b, " AND source_id === %s::text[]", arg(q.SourceIDs))
+		} else {
+			fmt.Fprintf(&b, " AND source_id = ANY(%s::text[])", arg(q.SourceIDs))
+		}
+	}
+	if len(q.Authors) > 0 {
+		if bm25 {
+			fmt.Fprintf(&b, " AND author === %s::text[]", arg(q.Authors))
+		} else {
+			fmt.Fprintf(&b, " AND author = ANY(%s::text[])", arg(q.Authors))
+		}
+	}
+	if q.UpdatedAfter != 0 {
+		fmt.Fprintf(&b, " AND updated_at >= %s::bigint AND updated_at <> 0", arg(q.UpdatedAfter))
+	}
+	if q.UpdatedBefore != 0 {
+		fmt.Fprintf(&b, " AND updated_at < %s::bigint AND updated_at <> 0", arg(q.UpdatedBefore))
+	}
+	return b.String(), args
 }
 
 func (ix *Index) keyword(ctx context.Context, q search.Query, n int) ([]search.Hit, error) {
 	args := []any{q.Text, q.TenantID, q.Tokens, n}
+	filter, args := filters(q, args, ix.BM25)
 	var sql string
 	if ix.BM25 {
-		filter := ""
-		if src := sources(q); src != nil {
-			args = append(args, src)
-			filter = "AND source_id === $5::text[]"
-		}
 		// A document's first passage starts with its title, so text alone
 		// finds titles; searching the title column too would count them twice.
 		sql = `SELECT id, document_id, pdb.score(id) FROM passages
-			WHERE text ||| $1::text AND tenant_id === $2::text AND acl === $3::text[] ` + filter + `
+			WHERE text ||| $1::text AND tenant_id === $2::text AND acl === $3::text[]` + filter + `
 			ORDER BY pdb.score(id) DESC LIMIT $4`
 	} else {
-		args = append(args, sources(q))
 		sql = `WITH q AS (SELECT replace(plainto_tsquery('english', $1)::text, '&', '|')::tsquery AS q)
 			SELECT id, document_id, ts_rank_cd(to_tsvector('english', title || ' ' || text), q.q)
 			FROM passages, q
 			WHERE to_tsvector('english', title || ' ' || text) @@ q.q
-			  AND tenant_id = $2 AND acl && $3
-			  AND ($5::text[] IS NULL OR source_id = ANY($5))
+			  AND tenant_id = $2 AND acl && $3` + filter + `
 			ORDER BY 3 DESC, id LIMIT $4`
 	}
 	return collect(ix.pool.Query(ctx, sql, args...))
@@ -233,15 +264,16 @@ func (ix *Index) vector(ctx context.Context, q search.Query, n int) ([]search.Hi
 				return err
 			}
 		}
+		args := []any{pgvector.NewVector(q.Vector), q.Model, q.TenantID, q.Tokens, n, q.MinSimilarity}
+		filter, args := filters(q, args, false)
 		sql := fmt.Sprintf(`SELECT id, document_id, 1 - distance FROM (
 				SELECT id, document_id, embedding::%[2]s(%[1]d) <=> $1::vector::%[2]s(%[1]d) AS distance
 				FROM passages
-				WHERE dims = %[1]d AND model = $2 AND tenant_id = $3 AND acl && $4
-				  AND ($5::text[] IS NULL OR source_id = ANY($5))
-				ORDER BY embedding::%[2]s(%[1]d) <=> $1::vector::%[2]s(%[1]d) LIMIT $6
-			) t WHERE 1 - distance >= $7 ORDER BY distance`, dims, vectorType(dims, ix.halfvec))
+				WHERE dims = %[1]d AND model = $2 AND tenant_id = $3 AND acl && $4%[3]s
+				ORDER BY embedding::%[2]s(%[1]d) <=> $1::vector::%[2]s(%[1]d) LIMIT $5
+			) t WHERE 1 - distance >= $6 ORDER BY distance`, dims, vectorType(dims, ix.halfvec), filter)
 		var err error
-		hits, err = collect(tx.Query(ctx, sql, pgvector.NewVector(q.Vector), q.Model, q.TenantID, q.Tokens, sources(q), n, q.MinSimilarity))
+		hits, err = collect(tx.Query(ctx, sql, args...))
 		return err
 	})
 	return hits, err

@@ -35,8 +35,43 @@ type Query struct {
 	Tokens []string
 	// SourceIDs, when set, limits results to those sources.
 	SourceIDs []string
-	Limit     int
-	Mode      Mode
+	// UpdatedAfter and UpdatedBefore, when not zero, keep documents last
+	// updated in [UpdatedAfter, UpdatedBefore), in Unix seconds. A document
+	// with no known update time fails any date filter.
+	UpdatedAfter, UpdatedBefore int64
+	// Authors, when set, keeps documents by one of these authors (exact).
+	Authors []string
+	Limit   int
+	Mode    Mode
+}
+
+// Filtered reports whether the query has a date or author filter.
+func (q Query) Filtered() bool {
+	return q.UpdatedAfter != 0 || q.UpdatedBefore != 0 || len(q.Authors) > 0
+}
+
+// Admits reports whether a document passes the query's source, date and
+// author filters (not its permissions).
+func (q Query) Admits(sourceID string, updatedAt int64, author string) bool {
+	if len(q.SourceIDs) > 0 && !contains(q.SourceIDs, sourceID) {
+		return false
+	}
+	if q.UpdatedAfter != 0 && (updatedAt == 0 || updatedAt < q.UpdatedAfter) {
+		return false
+	}
+	if q.UpdatedBefore != 0 && (updatedAt == 0 || updatedAt >= q.UpdatedBefore) {
+		return false
+	}
+	return len(q.Authors) == 0 || contains(q.Authors, author)
+}
+
+func contains(xs []string, x string) bool {
+	for _, y := range xs {
+		if y == x {
+			return true
+		}
+	}
+	return false
 }
 
 // Hit is a passage found, best first.

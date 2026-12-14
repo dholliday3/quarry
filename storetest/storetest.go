@@ -44,6 +44,8 @@ func Run(t *testing.T, f Factory) {
 		{"DeletingASourceLeavesNoTrace", deletingASource},
 		{"ReplacingADocumentReplacesItsPassages", replacingADocument},
 		{"SourceFilter", sourceFilter},
+		{"DateAndAuthorFilters", dateAndAuthorFilters},
+		{"RecencyBoost", recencyBoost},
 		{"TenantsAndModelsDoNotMix", tenantsAndModels},
 		{"QueryTextIsNotSyntax", queryTextIsNotSyntax},
 		{"FetchHidesWhatYouCannotSee", fetchHides},
@@ -285,6 +287,98 @@ func sourceFilter(t *testing.T, e *engine.Engine) {
 	for _, mode := range modes {
 		if got := titles(t, e, "", engine.Request{Query: "otter", Mode: mode, SourceIDs: []string{b.ID}}); !slices.Equal(got, []string{"From B"}) {
 			t.Errorf("%s: %v", mode, got)
+		}
+	}
+}
+
+func dated(id, title, text, author string, updated int64) connector.Event {
+	return connector.Upsert{Doc: connector.Document{ExternalID: id, Title: title, Text: text, Author: author, UpdatedAt: updated, ACL: []string{acl.Public}}}
+}
+
+func dateAndAuthorFilters(t *testing.T, e *engine.Engine) {
+	src := source(t, e, "dated")
+	day := func(d string) int64 {
+		tm, err := time.Parse("2006-01-02", d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tm.Unix()
+	}
+	apply(t, e, src.ID,
+		dated("1", "Old", "heron migration", "ana", day("2026-01-10")),
+		dated("2", "Mid", "heron migration", "bo", day("2026-06-10")),
+		dated("3", "New", "heron migration", "ana", day("2026-12-01")),
+		dated("4", "Undated", "heron migration", "ana", 0),
+	)
+	cases := []struct {
+		name string
+		r    engine.Request
+		want []string
+	}{
+		{"after", engine.Request{UpdatedAfter: "2026-06-01"}, []string{"Mid", "New"}},
+		{"before", engine.Request{UpdatedBefore: "2026-06-10T00:00:00Z"}, []string{"Old"}},
+		{"range", engine.Request{UpdatedAfter: "2026-02-01", UpdatedBefore: "2026-12-01"}, []string{"Mid"}},
+		{"author", engine.Request{Authors: []string{"ana"}}, []string{"New", "Old", "Undated"}},
+		{"author and date", engine.Request{Authors: []string{"ana"}, UpdatedAfter: "2026-03-01"}, []string{"New"}},
+		{"none", engine.Request{}, []string{"Mid", "New", "Old", "Undated"}},
+	}
+	for _, mode := range modes {
+		for _, c := range cases {
+			r := c.r
+			r.Query, r.Mode = "heron migration", mode
+			if got := titles(t, e, "", r); !slices.Equal(got, c.want) {
+				t.Errorf("%s %s: got %v, want %v", mode, c.name, got, c.want)
+			}
+		}
+		// The index itself filters, so a narrow filter still fills the page.
+		ctx := context.Background()
+		q := search.Query{TenantID: Tenant, Text: "heron migration", Model: e.Embedder.Model(), Tokens: tokensOf(t, e, ""),
+			Limit: 30, Mode: mode, Authors: []string{"bo"}}
+		if mode != search.Keyword {
+			v, err := e.Embedder.EmbedQuery(ctx, q.Text)
+			if err != nil {
+				t.Fatal(err)
+			}
+			q.Vector = v
+		}
+		hits, err := e.Index.Search(ctx, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, h := range hits {
+			if h.DocumentID != model.DocumentID(src.ID, "2") {
+				t.Errorf("%s: index returned %s for an author filter", mode, h.DocumentID)
+			}
+		}
+	}
+	if _, err := e.Search(context.Background(), Tenant, acl.Anonymous(), engine.Request{Query: "heron", UpdatedAfter: "last week"}); err == nil {
+		t.Error("a bad date should be refused")
+	}
+}
+
+func recencyBoost(t *testing.T, e *engine.Engine) {
+	src := source(t, e, "fresh")
+	now := time.Now().Unix()
+	apply(t, e, src.ID,
+		dated("old", "Old plan", "kestrel launch plan", "", now-3*365*24*3600),
+		dated("new", "New plan", "kestrel launch plan", "", now-24*3600),
+	)
+	ctx := context.Background()
+	for _, mode := range modes {
+		rs, err := e.Search(ctx, Tenant, acl.Anonymous(), engine.Request{Query: "kestrel launch plan", Mode: mode, RecencyBoost: 0.3})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rs) != 2 || rs[0].Title != "New plan" {
+			t.Errorf("%s: equal matches should put the newer first, got %v", mode, rs)
+		}
+		// Off by default: the stored order (by id for ties) is kept.
+		plain, err := e.Search(ctx, Tenant, acl.Anonymous(), engine.Request{Query: "kestrel launch plan", Mode: mode})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(plain) != 2 || plain[0].Score == rs[0].Score {
+			t.Errorf("%s: no boost asked, but scores look boosted: %v", mode, plain)
 		}
 	}
 }

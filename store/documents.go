@@ -76,7 +76,7 @@ func (s *Store) PutDocuments(ctx context.Context, f Fence, docs []DocumentWrite,
 					emb = pgvector.NewVector(p.Embedding)
 					dims = len(p.Embedding)
 				}
-				rows = append(rows, []any{d.TenantID, d.ID, d.SourceID, j, d.Title, p.Text, d.ACL, embedModel, dims, emb})
+				rows = append(rows, []any{d.TenantID, d.ID, d.SourceID, j, d.Title, p.Text, d.ACL, embedModel, dims, emb, d.UpdatedAt, d.Author})
 			}
 		}
 		batch.Queue(`DELETE FROM passages WHERE document_id = ANY($1)`, ids)
@@ -84,7 +84,7 @@ func (s *Store) PutDocuments(ctx context.Context, f Fence, docs []DocumentWrite,
 			return err
 		}
 		if _, err := tx.CopyFrom(ctx, pgx.Identifier{"passages"},
-			[]string{"tenant_id", "document_id", "source_id", "ordinal", "title", "text", "acl", "model", "dims", "embedding"},
+			[]string{"tenant_id", "document_id", "source_id", "ordinal", "title", "text", "acl", "model", "dims", "embedding", "updated_at", "author"},
 			pgx.CopyFromRows(rows)); err != nil {
 			return fmt.Errorf("write passages: %w", err)
 		}
@@ -235,12 +235,14 @@ type IndexPassage struct {
 	ACL        []string
 	Model      string
 	Embedding  []float32
+	UpdatedAt  int64
+	Author     string
 }
 
 // PassagesOf loads the full passages of documents, for copying into an
 // external search index.
 func (s *Store) PassagesOf(ctx context.Context, docIDs []string) ([]IndexPassage, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT id, tenant_id, document_id, source_id, title, text, acl, model, embedding
+	rows, err := s.Pool.Query(ctx, `SELECT id, tenant_id, document_id, source_id, title, text, acl, model, embedding, updated_at, author
 		FROM passages WHERE document_id = ANY($1) ORDER BY document_id, ordinal`, docIDs)
 	if err != nil {
 		return nil, err
@@ -250,7 +252,7 @@ func (s *Store) PassagesOf(ctx context.Context, docIDs []string) ([]IndexPassage
 	for rows.Next() {
 		var p IndexPassage
 		var v *pgvector.Vector
-		if err := rows.Scan(&p.ID, &p.TenantID, &p.DocumentID, &p.SourceID, &p.Title, &p.Text, &p.ACL, &p.Model, &v); err != nil {
+		if err := rows.Scan(&p.ID, &p.TenantID, &p.DocumentID, &p.SourceID, &p.Title, &p.Text, &p.ACL, &p.Model, &v, &p.UpdatedAt, &p.Author); err != nil {
 			return nil, err
 		}
 		if v != nil {

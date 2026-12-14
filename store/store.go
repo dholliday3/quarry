@@ -185,6 +185,18 @@ CREATE TABLE IF NOT EXISTS passages (
 	embedding   vector
 );
 CREATE INDEX IF NOT EXISTS passages_document ON passages (document_id);
+-- Each passage carries its document's update time and author, so search can
+-- filter on them in the index. Added later; filled once from documents.
+DO $$
+BEGIN
+	IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+	               WHERE table_schema = current_schema() AND table_name = 'passages' AND column_name = 'updated_at') THEN
+		ALTER TABLE passages ADD COLUMN updated_at bigint NOT NULL DEFAULT 0,
+		                     ADD COLUMN author text NOT NULL DEFAULT '';
+		UPDATE passages p SET updated_at = d.updated_at, author = d.author
+		FROM documents d WHERE d.id = p.document_id AND (d.updated_at <> 0 OR d.author <> '');
+	END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS group_members (
 	tenant_id text NOT NULL REFERENCES tenants ON DELETE CASCADE,
