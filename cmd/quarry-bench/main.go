@@ -16,13 +16,16 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/dholliday3/quarry/assist"
 	"github.com/dholliday3/quarry/bench"
 	"github.com/dholliday3/quarry/embed"
 	"github.com/dholliday3/quarry/model"
@@ -98,6 +101,7 @@ type runFlags struct {
 	k, concurrency, warmup, workers, batch int
 	permQueries, contentCompare            int
 	fetchDelay                             time.Duration
+	assistURL, assistModel, assistKey      string
 	gates, out, md, label                  string
 	quiet                                  bool
 }
@@ -133,7 +137,10 @@ func parseRun(args []string, stderr io.Writer) (*runFlags, *flag.FlagSet, error)
 	fs.StringVar(&f.queryPrefix, "query-prefix", "", `prefix for queries, such as "query: " for E5 models`)
 	fs.StringVar(&f.passagePrefix, "passage-prefix", "", `prefix for passages, such as "passage: " for E5 models`)
 	fs.StringVar(&f.contentMode, "content-mode", "full", "full or index_only")
-	fs.StringVar(&f.modes, "modes", "keyword,vector,hybrid", "search modes to measure")
+	fs.StringVar(&f.modes, "modes", "keyword,vector,hybrid", "search modes to measure: keyword, vector, hybrid, assisted (LLM-assisted hybrid; needs -assist-url and -assist-model)")
+	fs.StringVar(&f.assistURL, "assist-url", env("QUARRY_BENCH_ASSIST_URL", ""), "chat model base url for the assisted mode; POST {url}/chat/completions (QUARRY_BENCH_ASSIST_URL)")
+	fs.StringVar(&f.assistModel, "assist-model", env("QUARRY_BENCH_ASSIST_MODEL", ""), "chat model for the assisted mode (QUARRY_BENCH_ASSIST_MODEL)")
+	fs.StringVar(&f.assistKey, "assist-key", "", "chat model API key (default QUARRY_BENCH_ASSIST_KEY)")
 	fs.IntVar(&f.k, "k", 10, "cut-off for nDCG, Recall and MRR")
 	fs.IntVar(&f.concurrency, "concurrency", 4, "concurrent searches")
 	fs.IntVar(&f.warmup, "warmup", 20, "unmeasured searches per mode before measuring")
@@ -155,6 +162,9 @@ func parseRun(args []string, stderr io.Writer) (*runFlags, *flag.FlagSet, error)
 	}
 	if f.embedKey == "" {
 		f.embedKey = os.Getenv("QUARRY_BENCH_EMBED_KEY")
+	}
+	if f.assistKey == "" {
+		f.assistKey = os.Getenv("QUARRY_BENCH_ASSIST_KEY")
 	}
 	return f, fs, nil
 }
@@ -216,11 +226,11 @@ func parseModes(s string) ([]search.Mode, error) {
 	var out []search.Mode
 	for _, m := range strings.Split(s, ",") {
 		switch mode := search.Mode(strings.TrimSpace(m)); mode {
-		case search.Keyword, search.Vector, search.Hybrid:
+		case search.Keyword, search.Vector, search.Hybrid, bench.Assisted:
 			out = append(out, mode)
 		case "":
 		default:
-			return nil, fmt.Errorf("unknown mode %q: expected keyword, vector or hybrid", m)
+			return nil, fmt.Errorf("unknown mode %q: expected keyword, vector, hybrid or assisted", m)
 		}
 	}
 	if len(out) == 0 {
@@ -261,6 +271,16 @@ func runBench(ctx context.Context, args []string, stdout, stderr io.Writer) (int
 	if err != nil {
 		return exitError, err
 	}
+	var chat *assist.Client
+	if slices.Contains(modes, bench.Assisted) {
+		if f.assistURL == "" || f.assistModel == "" {
+			return exitError, errors.New("the assisted mode needs -assist-url and -assist-model")
+		}
+		if u, err := url.Parse(f.assistURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return exitError, fmt.Errorf("-assist-url must be an http or https url, not %q", f.assistURL)
+		}
+		chat = &assist.Client{BaseURL: f.assistURL, Model: f.assistModel, APIKey: f.assistKey}
+	}
 	cm := model.ContentMode(f.contentMode)
 	if cm != model.Full && cm != model.IndexOnly {
 		return exitError, fmt.Errorf("-content-mode must be full or index_only")
@@ -282,7 +302,7 @@ func runBench(ctx context.Context, args []string, stdout, stderr io.Writer) (int
 	cfg := bench.Config{
 		Label: f.label, Dataset: ds, Synth: synth,
 		Backend: f.backend, PGURL: f.pgURL, Isolate: f.isolate, SQLitePath: f.sqlitePath, RequireBM25: f.requireBM25, Keep: f.keep,
-		Embedder: emb, EmbedderKind: kind, ContentMode: cm, Modes: modes, K: f.k, Fusion: fusion, Alpha: f.alpha,
+		Embedder: emb, EmbedderKind: kind, Assist: chat, ContentMode: cm, Modes: modes, K: f.k, Fusion: fusion, Alpha: f.alpha,
 		Concurrency: f.concurrency, Warmup: f.warmup, IndexWorkers: f.workers, IndexBatch: f.batch, Vacuum: f.vacuum,
 		PermQueries: f.permQueries, ContentCompare: f.contentCompare, FetchDelay: f.fetchDelay, Gates: gates,
 		Log: slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelWarn})),

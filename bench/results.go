@@ -35,21 +35,23 @@ type DatasetInfo struct {
 }
 
 type Setup struct {
-	Backend      string  `json:"backend"`
-	Index        string  `json:"index"`
-	Embedder     string  `json:"embedder"` // hash or model
-	EmbedModel   string  `json:"embed_model"`
-	Fusion       string  `json:"fusion,omitempty"`
-	Alpha        float64 `json:"alpha,omitempty"`
-	Dims         int     `json:"dims"`
-	ContentMode  string  `json:"content_mode"`
-	Concurrency  int     `json:"concurrency"`
-	Warmup       int     `json:"warmup"`
-	IndexWorkers int     `json:"index_workers"`
-	K            int     `json:"k"`
-	GoVersion    string  `json:"go_version"`
-	CPUs         int     `json:"cpus"`
-	Host         string  `json:"host"`
+	Backend    string  `json:"backend"`
+	Index      string  `json:"index"`
+	Embedder   string  `json:"embedder"` // hash or model
+	EmbedModel string  `json:"embed_model"`
+	Fusion     string  `json:"fusion,omitempty"`
+	Alpha      float64 `json:"alpha,omitempty"`
+	// AssistModel is the chat model the assisted mode used, if any.
+	AssistModel  string `json:"assist_model,omitempty"`
+	Dims         int    `json:"dims"`
+	ContentMode  string `json:"content_mode"`
+	Concurrency  int    `json:"concurrency"`
+	Warmup       int    `json:"warmup"`
+	IndexWorkers int    `json:"index_workers"`
+	K            int    `json:"k"`
+	GoVersion    string `json:"go_version"`
+	CPUs         int    `json:"cpus"`
+	Host         string `json:"host"`
 }
 
 type IndexResult struct {
@@ -72,6 +74,27 @@ type ModeResult struct {
 	QPS     float64            `json:"qps"`
 	Errors  int                `json:"errors"`
 	ByStyle map[string]float64 `json:"ndcg_by_style,omitempty"`
+	// Assist is what the assisted mode's model calls cost, per search.
+	Assist *AssistStats `json:"assist,omitempty"`
+}
+
+// AssistStats are what assisted searches did and cost, over the searches
+// that returned results.
+type AssistStats struct {
+	Searches int `json:"searches"`
+	// Means per search.
+	PromptTokens     float64 `json:"prompt_tokens"`
+	CompletionTokens float64 `json:"completion_tokens"`
+	ModelCalls       float64 `json:"model_calls"`
+	// Picked is the mean number of documents the model kept, over the
+	// searches whose pick step worked.
+	Picked float64 `json:"picked"`
+	// RewriteFailures counts searches that went on with the question as
+	// asked; Fallbacks those whose pick step failed, so plain merged
+	// results were returned.
+	RewriteFailures int    `json:"rewrite_failures"`
+	Fallbacks       int    `json:"fallbacks"`
+	FirstFailure    string `json:"first_failure,omitempty"`
 }
 
 type PermResult struct {
@@ -164,6 +187,14 @@ func (r *Results) Metrics() map[string]float64 {
 		m[p+"mean_ms"] = mr.Latency.Mean
 		m[p+"qps"] = mr.QPS
 		m[p+"errors"] = float64(mr.Errors)
+		if a := mr.Assist; a != nil {
+			m[p+"prompt_tokens"] = a.PromptTokens
+			m[p+"completion_tokens"] = a.CompletionTokens
+			m[p+"model_calls"] = a.ModelCalls
+			m[p+"picked"] = a.Picked
+			m[p+"fallbacks"] = float64(a.Fallbacks)
+			m[p+"rewrite_failures"] = float64(a.RewriteFailures)
+		}
 	}
 	if pr := r.Permissions; pr != nil {
 		m["permissions.leaks"] = float64(pr.Leaks)
@@ -237,6 +268,12 @@ func (r *Results) Markdown() string {
 	for _, m := range r.Modes {
 		fmt.Fprintf(&b, "| %s | %s | %s | %s | %s | %s | %s | %.0f | %d |\n", m.Mode, f3(m.NDCG), f3(m.Recall), f3(m.MRR),
 			ms(m.Latency.P50), ms(m.Latency.P95), ms(m.Latency.P99), m.QPS, m.Errors)
+	}
+	for _, m := range r.Modes {
+		if a := m.Assist; a != nil {
+			fmt.Fprintf(&b, "\n%s (model %s): %.0f prompt and %.0f completion tokens, %.1f model calls and %.1f documents picked per search; of %d searches, %d fell back to unpicked results and %d searched without rewrites.\n",
+				m.Mode, r.Setup.AssistModel, a.PromptTokens, a.CompletionTokens, a.ModelCalls, a.Picked, a.Searches, a.Fallbacks, a.RewriteFailures)
+		}
 	}
 	if len(r.Modes) > 0 && len(r.Modes[0].ByStyle) > 0 {
 		var styles []string
@@ -392,6 +429,14 @@ func CompareMarkdown(runs []*Results) string {
 		row(mode+" p50 / p95 / p99 ms", mf(func(m *ModeResult) string {
 			return ms(m.Latency.P50) + " / " + ms(m.Latency.P95) + " / " + ms(m.Latency.P99)
 		}))
+		if mode == string(Assisted) {
+			row(mode+" tokens per search (prompt + completion)", mf(func(m *ModeResult) string {
+				if m.Assist == nil {
+					return ""
+				}
+				return fmt.Sprintf("%.0f + %.0f", m.Assist.PromptTokens, m.Assist.CompletionTokens)
+			}))
+		}
 	}
 	row("Permission leaks (results checked)", func(r *Results) string {
 		if r.Permissions == nil {

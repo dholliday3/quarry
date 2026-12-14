@@ -191,6 +191,27 @@ quarry-bench run -dataset bench/data/scifact -embedder openai \
 `-require-bm25` makes a server without pg_search an error instead of a
 silent fallback to full-text ranking.
 
+### LLM-assisted search
+
+The `assisted` mode measures LLM-assisted hybrid search (`assist: true` in
+the API) against any OpenAI-compatible chat endpoint. Each search makes two
+model calls, so it gets no warm-up and stays out of the permission sweep
+(engine tests check that the model never sees documents the person can't
+read). Cap the spend with `-queries`, and run plain `hybrid` in the same
+run so both see the same queries:
+
+```sh
+export QUARRY_BENCH_ASSIST_KEY=...   # or -assist-key
+quarry-bench run -dataset bench/data/scifact -queries 100 -modes hybrid,assisted \
+  -embedder openai -embed-url "$EMBED_URL" -embed-model text-embedding-3-small -embed-cache bench/embed-cache \
+  -assist-url "$CHAT_URL" -assist-model "$CHAT_MODEL" -out scifact-assist.json
+```
+
+The report adds tokens per search (prompt and completion), model calls,
+documents picked, and how many searches fell back to plain results because
+a model step failed or timed out. Latency for `assisted` is the whole
+search, model calls included.
+
 ## Tests
 
 Unit tests (`go test ./bench/... ./cmd/quarry-bench/...`) run without
