@@ -1,0 +1,449 @@
+package intercom
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"hash/fnv"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/dholliday3/quarry/acl"
+	"github.com/dholliday3/quarry/connector"
+	"github.com/dholliday3/quarry/connector/conformance"
+)
+
+func login(email string) string {
+	name, _, _ := strings.Cut(email, "@")
+	return name
+}
+
+// The model as an Intercom workspace with conversations assigned by team:
+// a document for everyone is a published article; one for a team is a
+// conversation assigned to that team; one for named people is a
+// conversation assigned to a team of just those people. Every other
+// conversation's text is in a reply rather than the customer's message.
+func modelWorld(m *conformance.Model, base int64) *world {
+	w := &world{App: "Ab12cd"}
+	ids := map[string]int{}
+	for i, p := range conformance.People {
+		ids[p] = i + 1
+		w.Admins = append(w.Admins, fakeAdmin{ID: i + 1, Name: strings.ToUpper(login(p)[:1]) + login(p)[1:], Email: strings.ToUpper(p[:1]) + p[1:]})
+	}
+	teamID := map[string]int{}
+	addTeam := func(name string, members []string) int {
+		if id, ok := teamID[name]; ok {
+			return id
+		}
+		// Intercom's team ids are stable; derive them from the name.
+		h := fnv.New32a()
+		h.Write([]byte(name))
+		t := fakeTeam{ID: 100 + int(h.Sum32()%1000000), Name: name}
+		for _, p := range members {
+			t.Admins = append(t.Admins, ids[p])
+		}
+		sort.Ints(t.Admins)
+		w.Teams = append(w.Teams, t)
+		teamID[name] = t.ID
+		return t.ID
+	}
+	teams := make([]string, 0, len(m.Teams))
+	for t := range m.Teams {
+		teams = append(teams, t)
+	}
+	sort.Strings(teams)
+	for _, t := range teams {
+		addTeam(t, m.Teams[t])
+	}
+	keys := make([]string, 0, len(m.Docs))
+	for k := range m.Docs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		d := m.Docs[k]
+		if d.Audience.Kind == conformance.Everyone {
+			w.Articles = append(w.Articles, fakeArticle{ID: "a-" + k, Title: d.Title, Body: "<p>" + d.Body + "</p>", State: "published",
+				Author: 1, Updated: base + int64(d.Updated)})
+			continue
+		}
+		var tid int
+		if d.Audience.Kind == conformance.Named {
+			tid = addTeam("doc-"+k+"-"+strings.Join(d.Audience.People, ","), d.Audience.People)
+		} else {
+			tid = teamID[d.Audience.Team]
+		}
+		c := fakeConv{ID: strconv.Itoa(1000 + int(d.Created)), Created: base + int64(d.Created), Updated: base + int64(d.Updated),
+			Subject: d.Title, Customer: "Zoe", TeamID: tid, State: "open"}
+		if d.Created%2 == 0 {
+			c.Body = "Hello, a question."
+			c.Parts = []fakePart{{Type: "comment", Body: d.Body, Created: c.Updated, Author: "Bob"}}
+		} else {
+			c.Body = d.Body
+		}
+		w.Convs = append(w.Convs, c)
+	}
+	return w
+}
+
+func TestConformance(t *testing.T) {
+	base := time.Now().Unix()
+	conformance.Run(t, conformance.Case{
+		Start: func(t *testing.T, m *conformance.Model) []connector.Connector {
+			fake := newFake(t, func() *world {
+				m.Lock()
+				defer m.Unlock()
+				return modelWorld(m, base)
+			})
+			return []connector.Connector{fake.connector(t, map[string]any{"conversation_access": "assigned", "reconcile_hours": 0})}
+		},
+	})
+}
+
+// mutable is a world a test changes between runs.
+type mutable struct {
+	sync.Mutex
+	w world
+}
+
+func (m *mutable) get() *world {
+	m.Lock()
+	defer m.Unlock()
+	b, _ := json.Marshal(m.w)
+	var c world
+	json.Unmarshal(b, &c)
+	return &c
+}
+
+func (m *mutable) edit(fn func(w *world)) {
+	m.Lock()
+	defer m.Unlock()
+	fn(&m.w)
+}
+
+func newWorld(base int64) *mutable {
+	w := world{App: "app1",
+		Admins: []fakeAdmin{{1, "Alice", "alice@acme.com"}, {2, "Bob", "bob@acme.com"}, {3, "Carol", ""}},
+		Teams:  []fakeTeam{{10, "Billing", []int{2}}},
+	}
+	for i := 1; i <= 5; i++ {
+		w.Convs = append(w.Convs, fakeConv{ID: strconv.Itoa(i), Created: base + int64(i), Updated: base + int64(i),
+			Subject: "Question " + strconv.Itoa(i), Body: "<p>body of conversation " + strconv.Itoa(i) + "</p>", Customer: "Zoe", State: "open"})
+	}
+	w.Convs[1].TeamID = 10
+	w.Convs[2].AdminID = 1
+	w.Convs[0].Parts = []fakePart{{Type: "comment", Body: "We refunded the heron plan.", Created: base + 1, Author: "Alice"},
+		{Type: "note", Body: "Customer is a churn risk", Created: base + 1, Author: "Bob"}}
+	w.Articles = []fakeArticle{{ID: "7", Title: "Refunds", Body: "<h1>Refunds</h1><p>How refunds work.</p>", State: "published", Author: 1, Updated: base},
+		{ID: "8", Title: "Draft", Body: "<p>unfinished</p>", State: "draft", Author: 2, Updated: base}}
+	return &mutable{w: w}
+}
+
+func runAll(t *testing.T, c *Connector, sink *conformance.Sink, cursor string) (conformance.Stats, string) {
+	t.Helper()
+	st, cur, _ := sink.Run(t, c, "ic", cursor)
+	return st, cur
+}
+
+func ids(sink *conformance.Sink) []string {
+	var out []string
+	for id := range sink.Docs["ic"] {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func doc(sink *conformance.Sink, prefix string) *conformance.Stored {
+	for id, d := range sink.Docs["ic"] {
+		if strings.HasPrefix(id, prefix) || strings.HasSuffix(id, ":"+prefix) {
+			return d
+		}
+	}
+	return nil
+}
+
+func members(sink *conformance.Sink, group string) []string {
+	var out []string
+	for e := range sink.Groups["ic"][group] {
+		out = append(out, e)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func TestConversationsAndArticles(t *testing.T) {
+	base := time.Now().Unix() - 3600
+	m := newWorld(base)
+	f := newFake(t, m.get)
+	c := f.connector(t, nil)
+	sink := conformance.NewSink()
+	runAll(t, c, sink, "")
+	if n := len(sink.Docs["ic"]); n != 7 {
+		t.Fatalf("documents: %v", ids(sink))
+	}
+	d := doc(sink, "1")
+	if d == nil || !strings.Contains(d.Text, "Subject: Question 1") || !strings.Contains(d.Text, "body of conversation 1") ||
+		!strings.Contains(d.Text, "Alice on ") || !strings.Contains(d.Text, "Bob (internal note)") || strings.Contains(d.Text, "<p>") {
+		t.Fatalf("conversation text: %+v", d)
+	}
+	if d.Title != "Question 1" || d.Author != "Zoe" {
+		t.Errorf("title %q author %q", d.Title, d.Author)
+	}
+	ws := WorkspaceGroup("app1")
+	if !slices.Equal(d.ACL, []string{ws}) {
+		t.Errorf("conversation ACL: %v", d.ACL)
+	}
+	if got := members(sink, ws); !slices.Equal(got, []string{"alice@acme.com", "bob@acme.com"}) {
+		t.Errorf("teammates: %v", got)
+	}
+	if a := sink.Docs["ic"]["article:7"]; a == nil || !slices.Equal(a.ACL, []string{acl.Public}) || !strings.Contains(a.Text, "How refunds work") || a.Author != "Alice" {
+		t.Errorf("published article: %+v", a)
+	}
+	if a := sink.Docs["ic"]["article:8"]; a == nil || !slices.Equal(a.ACL, []string{ws}) {
+		t.Errorf("draft article: %+v", a)
+	}
+	if sink.Principal("zoe@customer.example").CanSee(d.ACL) {
+		t.Error("a customer can read a conversation")
+	}
+}
+
+func TestAssignedAccess(t *testing.T) {
+	base := time.Now().Unix() - 3600
+	m := newWorld(base)
+	f := newFake(t, m.get)
+	sink := conformance.NewSink()
+	runAll(t, f.connector(t, map[string]any{"conversation_access": "assigned"}), sink, "")
+	team := TeamGroup("app1", "10")
+	if d := doc(sink, "2"); !slices.Equal(d.ACL, []string{team}) {
+		t.Errorf("team-assigned ACL: %v", d.ACL)
+	}
+	if got := members(sink, team); !slices.Equal(got, []string{"bob@acme.com"}) {
+		t.Errorf("team members: %v", got)
+	}
+	if d := doc(sink, "3"); !slices.Equal(d.ACL, []string{AdminGroup("app1", "1")}) ||
+		!sink.Principal("alice@acme.com").CanSee(d.ACL) || sink.Principal("bob@acme.com").CanSee(d.ACL) {
+		t.Errorf("admin-assigned ACL: %v", d.ACL)
+	}
+	if d := doc(sink, "4"); !slices.Equal(d.ACL, []string{WorkspaceGroup("app1")}) {
+		t.Errorf("unassigned ACL: %v", d.ACL)
+	}
+	if !sink.Principal("bob@acme.com").CanSee(doc(sink, "2").ACL) || sink.Principal("alice@acme.com").CanSee(doc(sink, "2").ACL) {
+		t.Error("only the billing team reads its conversation")
+	}
+}
+
+func TestIncrementalRunsAndReconcile(t *testing.T) {
+	base := time.Now().Unix() - 3600
+	m := newWorld(base)
+	f := newFake(t, m.get)
+	c := f.connector(t, nil)
+	sink := conformance.NewSink()
+	_, cur := runAll(t, c, sink, "")
+	before := f.count("GET conversations/2")
+	st, cur := runAll(t, c, sink, cur)
+	if st.Upserted != 0 || f.count("GET conversations/2") != before {
+		t.Errorf("a run with nothing new read %d conversations, changed %d", f.count("GET conversations/2")-before, st.Upserted)
+	}
+	m.edit(func(w *world) {
+		w.Convs[3].Parts = append(w.Convs[3].Parts, fakePart{Type: "comment", Body: "Shipped the kestrel fix.", Created: time.Now().Unix(), Author: "Bob"})
+		w.Convs[3].Updated = time.Now().Unix()
+		w.Convs = append(w.Convs[:1], w.Convs[2:]...) // conversation 2 deleted
+	})
+	_, cur = runAll(t, c, sink, cur)
+	if !strings.Contains(doc(sink, "4").Text, "kestrel") {
+		t.Error("an updated conversation was not read again")
+	}
+	if doc(sink, "2") == nil {
+		t.Fatal("a normal run should not list every conversation")
+	}
+	c.now = func() time.Time { return time.Now().Add(25 * time.Hour) }
+	runAll(t, c, sink, cur)
+	if doc(sink, "2") != nil || len(sink.Docs["ic"]) != 6 {
+		t.Errorf("after reconciling: %v", ids(sink))
+	}
+}
+
+// Conversations created in the same second straddle pages of the
+// reconciling listing; none of them may be removed.
+func TestReconcileAcrossASecond(t *testing.T) {
+	base := time.Now().Unix() - 3600
+	m := newWorld(base)
+	m.edit(func(w *world) {
+		for i := range w.Convs {
+			w.Convs[i].Created = base // all in one second
+		}
+	})
+	f := newFake(t, m.get)
+	c := f.connector(t, map[string]any{"reconcile_hours": 0, "articles": false})
+	sink := conformance.NewSink()
+	_, cur := runAll(t, c, sink, "")
+	runAll(t, c, sink, cur)
+	if len(sink.Docs["ic"]) != 5 {
+		t.Errorf("after reconciling: %v", ids(sink))
+	}
+}
+
+func TestEmptyListingRemovesNothing(t *testing.T) {
+	base := time.Now().Unix() - 3600
+	m := newWorld(base)
+	f := newFake(t, m.get)
+	c := f.connector(t, map[string]any{"reconcile_hours": 0})
+	sink := conformance.NewSink()
+	_, cur := runAll(t, c, sink, "")
+	m.edit(func(w *world) {
+		w.Convs = nil
+		w.Articles[0].Title = "Refunds, revised"
+		w.Articles[0].Updated = time.Now().Unix()
+	})
+	runAll(t, c, sink, cur)
+	if len(sink.Docs["ic"]) != 7 || sink.Docs["ic"]["article:7"].Title != "Refunds, revised" {
+		t.Errorf("an empty conversation listing should remove nothing and let the run go on: %v", ids(sink))
+	}
+}
+
+func TestBulkSecondIsLeftAlone(t *testing.T) {
+	defer func(n int) { maxCarry = n }(maxCarry)
+	maxCarry = 3
+	base := time.Now().Unix() - 3600
+	m := newWorld(base)
+	m.edit(func(w *world) {
+		for i := 6; i <= 11; i++ {
+			w.Convs = append(w.Convs, fakeConv{ID: strconv.Itoa(i), Created: base, Updated: base, Subject: "Bulk", Body: "imported", Customer: "Zoe"})
+		}
+		for i := range w.Convs {
+			if i < 5 {
+				w.Convs[i].Created = base
+			}
+		}
+		w.Convs = append(w.Convs, fakeConv{ID: "12", Created: base + 9, Updated: base + 9, Subject: "Later", Body: "later", Customer: "Zoe"})
+	})
+	f := newFake(t, m.get)
+	c := f.connector(t, map[string]any{"reconcile_hours": 0, "articles": false})
+	sink := conformance.NewSink()
+	_, cur := runAll(t, c, sink, "")
+	m.edit(func(w *world) { w.Convs = w.Convs[:len(w.Convs)-1] }) // 12 deleted
+	runAll(t, c, sink, cur)
+	if len(sink.Docs["ic"]) != 11 || doc(sink, "12") != nil {
+		t.Errorf("after reconciling: %v", ids(sink))
+	}
+}
+
+func TestAccessModeChange(t *testing.T) {
+	base := time.Now().Unix() - 3600
+	m := newWorld(base)
+	f := newFake(t, m.get)
+	sink := conformance.NewSink()
+	_, cur := runAll(t, f.connector(t, nil), sink, "")
+	c := f.connector(t, map[string]any{"conversation_access": "assigned"})
+	b, err := c.NextBatch(context.Background(), cur)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sink.Apply("ic", b.Events); err != nil {
+		t.Fatal(err)
+	}
+	if d := doc(sink, "2"); d != nil && sink.Principal("alice@acme.com").CanSee(d.ACL) {
+		t.Fatal("after switching to assigned, the billing conversation is still open to everyone")
+	}
+	runAll(t, c, sink, b.Cursor)
+	if d := doc(sink, "2"); d == nil || !slices.Equal(d.ACL, []string{TeamGroup("app1", "10")}) {
+		t.Errorf("after the run: %+v", d)
+	}
+}
+
+func TestDepartedTeammateLosesAccess(t *testing.T) {
+	base := time.Now().Unix() - 3600
+	m := newWorld(base)
+	f := newFake(t, m.get)
+	c := f.connector(t, map[string]any{"conversation_access": "assigned"})
+	sink := conformance.NewSink()
+	_, cur := runAll(t, c, sink, "")
+	m.edit(func(w *world) { w.Admins = w.Admins[1:] }) // Alice leaves
+	runAll(t, f.connector(t, map[string]any{"conversation_access": "assigned"}), sink, cur)
+	if d := doc(sink, "3"); sink.Principal("alice@acme.com").CanSee(d.ACL) {
+		t.Error("a departed teammate still reads the conversation assigned to them")
+	}
+}
+
+func TestUnlistedArticleIsReadBeforeRemoval(t *testing.T) {
+	base := time.Now().Unix() - 3600
+	m := newWorld(base)
+	f := newFake(t, m.get)
+	c := f.connector(t, nil)
+	sink := conformance.NewSink()
+	_, cur := runAll(t, c, sink, "")
+	m.edit(func(w *world) {
+		w.Articles[0].Unlisted = true
+		w.Articles = w.Articles[:1] // the draft is deleted
+	})
+	runAll(t, c, sink, cur)
+	if sink.Docs["ic"]["article:7"] == nil || sink.Docs["ic"]["article:8"] != nil {
+		t.Errorf("articles: %v", ids(sink))
+	}
+}
+
+func TestTurningATypeOffRemovesIt(t *testing.T) {
+	base := time.Now().Unix() - 3600
+	f := newFake(t, newWorld(base).get)
+	sink := conformance.NewSink()
+	_, cur := runAll(t, f.connector(t, nil), sink, "")
+	runAll(t, f.connector(t, map[string]any{"articles": false}), sink, cur)
+	if len(sink.Docs["ic"]) != 5 || sink.Docs["ic"]["article:7"] != nil {
+		t.Errorf("documents: %v", ids(sink))
+	}
+}
+
+func TestRateLimitIsWaitedOut(t *testing.T) {
+	base := time.Now().Unix() - 3600
+	f := newFake(t, newWorld(base).get)
+	c := f.connector(t, nil)
+	var waited []time.Duration
+	c.sleep = func(_ context.Context, d time.Duration) error { waited = append(waited, d); return nil }
+	f.rateLimitOnce.Store(true)
+	sink := conformance.NewSink()
+	runAll(t, c, sink, "")
+	if len(waited) != 1 || waited[0] <= 0 || waited[0] > 5*time.Second || len(sink.Docs["ic"]) != 7 {
+		t.Errorf("waits %v, documents %v", waited, ids(sink))
+	}
+}
+
+func TestFetch(t *testing.T) {
+	base := time.Now().Unix() - 3600
+	f := newFake(t, newWorld(base).get)
+	c := f.connector(t, nil)
+	d, err := c.Fetch(context.Background(), ConversationID(base+1, "1"))
+	if err != nil || !strings.Contains(d.Text, "heron") {
+		t.Fatalf("fetch: %v %q", err, d.Text)
+	}
+	for _, id := range []string{ConversationID(base+2, "1"), ConversationID(base+1, "99"), "article:99", "conversation:x", "nope"} {
+		if _, err := c.Fetch(context.Background(), id); !errors.Is(err, connector.ErrGone) {
+			t.Errorf("fetch %s: %v", id, err)
+		}
+	}
+}
+
+func TestConfigIsChecked(t *testing.T) {
+	for _, cfg := range []string{
+		`{}`,
+		`{"token": "t", "region": "mars"}`,
+		`{"token": "t", "conversations": false, "articles": false}`,
+		`{"token": "t", "conversation_access": "everyone"}`,
+		`{"token": "t", "reconcile_hours": -1}`,
+		`{"token": "t", "api_url": "https://evil.example/"}`,
+		`{"token": "t", "conversation_acess": "assigned"}`,
+		`{"token": "t", "reconcile_hours": 9999999}`,
+	} {
+		if _, err := New(json.RawMessage(cfg), connector.Env{}); err == nil {
+			t.Errorf("accepted %s", cfg)
+		}
+	}
+	if c, err := New(json.RawMessage(`{"token": "t", "region": "EU"}`), connector.Env{}); err != nil || c.(*Connector).api != "https://api.eu.intercom.io/" {
+		t.Errorf("eu region: %v", err)
+	}
+}
