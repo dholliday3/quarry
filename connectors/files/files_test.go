@@ -341,3 +341,132 @@ func TestUnreadableACLFileHidesItsFolder(t *testing.T) {
 		t.Fatalf("an unreadable ACL file let the folder inherit %v", d.ACL)
 	}
 }
+
+// A symlink is read as its target, with the target's ACL and hidden-ness:
+// a link in a public folder must not publish a private or hidden file.
+func TestSymlinkTakesItsTargetsACL(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, "secret/.quarry-acl", "user:boss@acme.com\n", time.Hour)
+	write(t, root, "secret/s.md", "# Salaries\n\nthe salary table", time.Hour)
+	write(t, root, ".private/keys.txt", "the signing keys", time.Hour)
+	write(t, root, "pub/open.md", "# Open\n\nthe open page", time.Hour)
+	write(t, root, "closed/.quarry-acl", "# nobody\n", time.Hour)
+	write(t, root, "closed/c.md", "# Closed\n\nthe closed page", time.Hour)
+	for link, target := range map[string]string{
+		"pub/link.md":    "../secret/s.md",
+		"pub/notes.txt":  "../.private/keys.txt",
+		"pub/closed.md":  "../closed/c.md",
+		"secret/open.md": "../pub/open.md",
+	} {
+		if err := os.Symlink(target, filepath.Join(root, filepath.FromSlash(link))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := build(t, root, map[string]any{"path": "."})
+	s := conformance.NewSink()
+	s.Run(t, c, "files", "")
+	if d := s.Doc("files", "pub/link.md"); d == nil || strings.Join(d.ACL, ",") != "user:boss@acme.com" {
+		t.Errorf("a link to a private file takes the file's ACL: %+v", d)
+	}
+	if d := s.Doc("files", "secret/open.md"); d == nil || strings.Join(d.ACL, ",") != "public" {
+		t.Errorf("a link to a public file is public: %+v", d)
+	}
+	for _, id := range []string{"pub/notes.txt", "pub/closed.md"} {
+		if d := s.Doc("files", id); d != nil {
+			t.Errorf("%s leads to a hidden or closed file and was indexed: %+v", id, d)
+		}
+	}
+	if got := visible(s, "", "salary"); len(got) != 0 {
+		t.Errorf("anyone finds %v", got)
+	}
+
+	d, err := c.Fetch(context.Background(), "pub/link.md")
+	if err != nil || strings.Join(d.ACL, ",") != "user:boss@acme.com" || !strings.Contains(d.Text, "salary") {
+		t.Errorf("fetch of a link to a private file: %+v %v", d, err)
+	}
+	for _, id := range []string{"pub/notes.txt", "pub/closed.md"} {
+		if _, err := c.Fetch(context.Background(), id); !errors.Is(err, connector.ErrGone) {
+			t.Errorf("fetch %s: %v, want ErrGone", id, err)
+		}
+	}
+}
+
+// A run's later batches go on from its first walk instead of walking the
+// folder again for every batch, and still resume from a cursor alone.
+func TestARunWalksOnce(t *testing.T) {
+	root := t.TempDir()
+	n := 2*maxBatchFiles + 10
+	for i := range n {
+		write(t, root, fmt.Sprintf("notes/n%03d.txt", i), fmt.Sprintf("note number %d", i), time.Hour)
+	}
+	c := build(t, root, map[string]any{"path": "."})
+	s := conformance.NewSink()
+	st, cur, batches := s.Run(t, c, "files", "")
+	if batches != 3 || st.Upserted != n || c.walks != 1 {
+		t.Errorf("%d batches, %+v, %d walks; want 3 batches from one walk", batches, st, c.walks)
+	}
+	s.Run(t, c, "files", cur)
+	if c.walks != 2 {
+		t.Errorf("the next run walks again: %d walks", c.walks)
+	}
+
+	// A batch handed a cursor it did not return (another connector's, or
+	// after a restart) walks again and goes on from the cursor.
+	fresh := build(t, root, map[string]any{"path": "."})
+	b, err := fresh.NextBatch(context.Background(), "")
+	if err != nil || !b.More {
+		t.Fatal(b.More, err)
+	}
+	other := build(t, root, map[string]any{"path": "."})
+	b2, err := other.NextBatch(context.Background(), b.Cursor)
+	if err != nil || other.walks != 1 || len(b2.Events) != maxBatchFiles {
+		t.Fatalf("resume elsewhere: %d events, %d walks, %v", len(b2.Events), other.walks, err)
+	}
+	if up, ok := b2.Events[0].(connector.Upsert); !ok || up.Doc.ExternalID != fmt.Sprintf("notes/n%03d.txt", maxBatchFiles) {
+		t.Errorf("resume starts at %+v", b2.Events[0])
+	}
+}
+
+// A file replaced after the walk is not read under the ACL the walk worked
+// out for the old one: here a public note swapped for a link to a private
+// file between two batches of a run.
+func TestFileSwappedDuringARunIsNotReadWithTheOldACL(t *testing.T) {
+	root := t.TempDir()
+	n := maxBatchFiles + 5
+	for i := range n {
+		write(t, root, fmt.Sprintf("notes/n%03d.txt", i), fmt.Sprintf("note number %d", i), time.Hour)
+	}
+	write(t, root, "secret/.quarry-acl", "user:boss@acme.com\n", time.Hour)
+	write(t, root, "secret/s.txt", "the salary table", time.Hour)
+	c := build(t, root, map[string]any{"path": "."})
+	s := conformance.NewSink()
+	b, err := c.NextBatch(context.Background(), "")
+	if err != nil || !b.More {
+		t.Fatal(b.More, err)
+	}
+	if _, err := s.Apply("files", b.Events); err != nil {
+		t.Fatal(err)
+	}
+	swapped := filepath.Join(root, "notes", fmt.Sprintf("n%03d.txt", n-1))
+	if err := os.Remove(swapped); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../secret/s.txt", swapped); err != nil {
+		t.Fatal(err)
+	}
+	b, err = c.NextBatch(context.Background(), b.Cursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Apply("files", b.Events); err != nil {
+		t.Fatal(err)
+	}
+	if got := visible(s, "", "salary"); len(got) != 0 {
+		t.Errorf("a file swapped during the run was read with the old ACL: %v", got)
+	}
+	// The next run reads it as it is now.
+	s.Run(t, c, "files", b.Cursor)
+	if d := s.Doc("files", fmt.Sprintf("notes/n%03d.txt", n-1)); d == nil || strings.Join(d.ACL, ",") != "user:boss@acme.com" {
+		t.Errorf("after the next run: %+v", d)
+	}
+}

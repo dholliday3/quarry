@@ -155,3 +155,40 @@ func TestDirScanSkipsHiddenAndCountsUnsupported(t *testing.T) {
 		t.Fatalf("sample %+v %v", docs, err)
 	}
 }
+
+// The scan leaves out what the files connector would: it uses the same ACL
+// rules, so a folder opened below a closed one is counted however many
+// files it holds, an unreadable .quarry-acl closes its folder, and a link
+// is judged by its target.
+func TestDirScanFollowsTheFilesConnectorsACLs(t *testing.T) {
+	root := t.TempDir()
+	write := func(name, body string) {
+		p := filepath.Join(root, name)
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(".quarry-acl", "# nobody\n")
+	write("top.md", "closed")
+	write("open/.quarry-acl", "user:ana@acme.com\n")
+	write("open/sub/one.md", "one")
+	write("open/sub/two.md", "two")
+	write("open/sub/three.md", "three")
+	write("open/locked/x.md", "locked")
+	os.MkdirAll(filepath.Join(root, "open/locked/.quarry-acl"), 0o755) // unreadable as a file
+	write(".private/keys.txt", "keys")
+	os.Symlink("../.private/keys.txt", filepath.Join(root, "open/keys.txt"))
+	os.Symlink("../top.md", filepath.Join(root, "open/top.md"))
+	var got []string
+	err := advisor.Dir{Root: root}.Scan(context.Background(), func(it advisor.Item) error {
+		got = append(got, it.ExternalID)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(got, ",") != "open/sub/one.md,open/sub/three.md,open/sub/two.md" {
+		t.Fatalf("scanned %v", got)
+	}
+}
