@@ -2,7 +2,8 @@
 //
 //	quarry serve                 run the API and sync runner
 //	quarry token create -kind service [-principal email] [-sources a,b] [-label text]
-//	quarry version
+//	quarry healthcheck           exit 0 if the server on QUARRY_ADDR is ready
+//	quarry version               also --version or -v
 //
 // Settings come from QUARRY_* environment variables; see the README.
 package main
@@ -40,27 +41,40 @@ import (
 	"github.com/dholliday3/quarry/syncer"
 )
 
+// version is set at build time: -ldflags "-X main.version=1.2.3".
 var version = "dev"
+
+// composeAdminToken is the admin token docker-compose.yml falls back to.
+const composeAdminToken = "qry_local_admin_token_change_me"
+
+// shutdownGrace is how long requests under way may take to finish once
+// shutdown starts, before they are cancelled; it leaves room within
+// Docker's default 10 second stop timeout for the rest of the shutdown.
+const shutdownGrace = 5 * time.Second
 
 func main() {
 	cmd := "serve"
 	if len(os.Args) > 1 {
 		cmd = os.Args[1]
 	}
+	// MCP clients see the same version as quarry version.
+	api.Version = version
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	var err error
 	switch cmd {
 	case "serve":
-		err = serve(ctx)
+		err = serve(ctx, stop)
 	case "token":
 		err = token(ctx, os.Args[2:])
+	case "healthcheck":
+		err = healthcheck(ctx)
 	case "extract-pdf":
 		err = extractPDF()
-	case "version":
+	case "version", "--version", "-version", "-v":
 		fmt.Println(version)
 	default:
-		err = fmt.Errorf("unknown command %q; expected serve, token or version", cmd)
+		err = fmt.Errorf("unknown command %q; expected serve, token, healthcheck or version", cmd)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "quarry:", err)
@@ -124,6 +138,9 @@ func open(ctx context.Context, create bool) (*app, error) {
 		return nil, fmt.Errorf("QUARRY_LOG_LEVEL: %w", err)
 	}
 	log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+	if cfg.AdminToken == composeAdminToken {
+		warnComposeToken(log, cfg.Addr)
+	}
 	st, index, closeDB, err := openDB(ctx, cfg, log, create)
 	if err != nil {
 		return nil, err
@@ -154,10 +171,8 @@ func open(ctx context.Context, create bool) (*app, error) {
 	}
 	var rr rerank.Reranker
 	if cfg.RerankProvider != "" {
-		p, ok := rerank.Providers[cfg.RerankProvider]
-		if !ok && cfg.RerankURL == "" {
-			return nil, fmt.Errorf("QUARRY_RERANK_PROVIDER must be cohere, voyage or jina, or set QUARRY_RERANK_URL")
-		}
+		// config checked that the provider is known or has a URL.
+		p := rerank.Providers[cfg.RerankProvider]
 		if cfg.RerankURL != "" {
 			p.BaseURL = cfg.RerankURL
 		}
@@ -191,8 +206,10 @@ func open(ctx context.Context, create bool) (*app, error) {
 	}
 	a.engine.LiveFetch = a.runner.Fetcher
 	if cfg.AdminToken != "" {
+		// Importing under this label revokes the token a previous
+		// QUARRY_ADMIN_TOKEN made, so changing the variable rotates it.
 		if _, err := st.ImportToken(ctx, model.Token{TenantID: cfg.Tenant, Kind: model.Admin, Label: "QUARRY_ADMIN_TOKEN"}, cfg.AdminToken); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("QUARRY_ADMIN_TOKEN: %w", err)
 		}
 	}
 	opened = true
@@ -221,7 +238,33 @@ func (a *app) upgrade(ctx context.Context) {
 	}
 }
 
-func serve(ctx context.Context) error {
+// warnComposeToken warns about docker-compose.yml's well-known admin
+// token. It warns rather than refuses: inside a container the server must
+// listen on all interfaces, and only the compose file, which Quarry cannot
+// see, keeps the port to the host's loopback.
+func warnComposeToken(log *slog.Logger, addr string) {
+	if loopback(addr) {
+		log.Warn("QUARRY_ADMIN_TOKEN is the published local-trial value; set a long random one before anyone else can reach this server")
+		return
+	}
+	log.Error("QUARRY_ADMIN_TOKEN is the published local-trial value and the server listens beyond this machine: anyone who can reach " + addr + " can administer it. Set a long random QUARRY_ADMIN_TOKEN unless the port is published only on the host's loopback, as docker-compose.yml does")
+}
+
+// loopback says whether a listen address takes connections only from this
+// machine.
+func loopback(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func serve(ctx context.Context, stop context.CancelFunc) error {
 	if err := isolatePDF(); err != nil {
 		return err
 	}
@@ -229,11 +272,26 @@ func serve(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// Deferred calls run last to first: the store closes only after the
+	// runner, the upgrade, the API's syncs, its requests and its search log
+	// have all stopped.
 	defer a.close()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	// bg ends background work (the runner, the upgrade, syncs the API
+	// starts) when shutdown starts; reqs ends requests still running once
+	// their grace is over.
+	bg, stopBG := context.WithCancel(ctx)
+	defer stopBG()
+	reqs, cancelReqs := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelReqs()
+	h := api.New(api.Deps{Engine: a.engine, Runner: a.runner, Secrets: a.secrets, Log: a.log, Tenant: a.cfg.Tenant,
+		SearchLogDays: a.cfg.SearchLogDays, Context: bg})
+	defer h.Close()
 	srv := &http.Server{
-		Addr: a.cfg.Addr,
-		Handler: api.New(api.Deps{Engine: a.engine, Runner: a.runner, Secrets: a.secrets, Log: a.log, Tenant: a.cfg.Tenant,
-			SearchLogDays: a.cfg.SearchLogDays}),
+		Addr:              a.cfg.Addr,
+		Handler:           h,
+		BaseContext:       func(net.Listener) context.Context { return reqs },
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       2 * time.Minute,
 		WriteTimeout:      6 * time.Minute,
@@ -245,14 +303,6 @@ func serve(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// The runner and the upgrade write to the store: they must stop, and
-	// release their leases, before the deferred close above.
-	bg, stopBG := context.WithCancel(ctx)
-	var wg sync.WaitGroup
-	defer func() {
-		stopBG()
-		wg.Wait()
-	}()
 	wg.Go(func() { a.upgrade(bg) })
 	wg.Go(func() { a.runner.Run(bg) })
 	errc := make(chan error, 1)
@@ -262,15 +312,59 @@ func serve(ctx context.Context) error {
 		attrs = append(attrs, "database", a.cfg.SQLitePath)
 	}
 	a.log.Info("quarry listening", attrs...)
+	var serveErr error
 	select {
-	case err := <-errc:
-		return err
+	case serveErr = <-errc:
 	case <-ctx.Done():
+		// Restore the signals' default, so a second Ctrl-C ends the
+		// process at once if shutdown hangs.
+		stop()
+		a.log.Info("shutting down")
 	}
-	shut, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	stopBG()
+	grace, cancel := context.WithTimeout(context.Background(), shutdownGrace)
 	defer cancel()
-	if err := srv.Shutdown(shut); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if err := srv.Shutdown(grace); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		a.log.Warn("requests still running after the shutdown grace are cancelled", "grace", shutdownGrace, "error", err)
+	}
+	// Cancel what is left and drop its connections; h.Close, deferred
+	// above, then waits for those handlers to return.
+	cancelReqs()
+	srv.Close()
+	return serveErr
+}
+
+// healthcheck asks the server on QUARRY_ADDR whether it is ready; it is the
+// container's HEALTHCHECK, so it reads only that one setting.
+func healthcheck(ctx context.Context) error {
+	addr := strings.TrimSpace(os.Getenv("QUARRY_ADDR"))
+	if addr == "" {
+		addr = config.DefaultAddr
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("QUARRY_ADDR %q: %w", addr, err)
+	}
+	// A server listening on every interface answers on loopback.
+	if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
+		host = "127.0.0.1"
+		if ip != nil && ip.To4() == nil {
+			host = "::1"
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+net.JoinHostPort(host, port)+"/readyz", nil)
+	if err != nil {
 		return err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("not ready: %w", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("not ready: %s", resp.Status)
 	}
 	return nil
 }

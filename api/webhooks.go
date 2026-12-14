@@ -20,7 +20,10 @@ import (
 // source config as signing_secret, normally a reference such as
 // "secret:slack_signing". Requests are authenticated by Slack's v0
 // signature, not a bearer token; anything unsigned, wrongly signed or more
-// than five minutes old is refused. A change notice records a sync request
+// than five minutes old is refused. An unknown source, one that is not
+// Slack's and one with no usable signing secret get the same 401 as a bad
+// signature, so the route does not tell a caller which source ids exist;
+// the reason is logged. A change notice records a sync request
 // for the source, which the sync runner picks up within seconds.
 //
 // Webhook routes carry no token, so the source is looked up in the API's
@@ -83,9 +86,13 @@ func (s *server) slackWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	unauthorized := func() {
+		refuse(http.StatusUnauthorized, "webhook_refused", "bad or stale signature")
+	}
 	src, err := s.Engine.Store.GetSource(ctx, s.Tenant, r.PathValue("source_id"))
 	if errors.Is(err, store.ErrNotFound) || (err == nil && src.Kind != "slack") {
-		refuse(http.StatusNotFound, "not_found", "no such Slack source")
+		s.Log.Debug("Slack webhook for no Slack source", "source", r.PathValue("source_id"))
+		unauthorized()
 		return
 	}
 	if err != nil {
@@ -97,17 +104,18 @@ func (s *server) slackWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = json.Unmarshal(src.Config, &cfg)
 	if strings.TrimSpace(cfg.SigningSecret) == "" {
-		refuse(http.StatusForbidden, "webhook_refused", "this source has no signing_secret configured")
+		s.Log.Warn("Slack webhook refused: the source has no signing_secret configured", "source", src.ID)
+		unauthorized()
 		return
 	}
 	secret, err := s.resolveRef(ctx, src.TenantID, cfg.SigningSecret)
 	if err != nil || secret == "" {
-		s.Log.Warn("cannot resolve a Slack source's signing_secret", "source", src.ID, "error", err)
-		refuse(http.StatusForbidden, "webhook_refused", "this source's signing_secret cannot be read")
+		s.Log.Warn("Slack webhook refused: cannot resolve the source's signing_secret", "source", src.ID, "error", err)
+		unauthorized()
 		return
 	}
 	if !verifySlack(secret, r.Header.Get("X-Slack-Request-Timestamp"), body, r.Header.Get("X-Slack-Signature"), time.Now()) {
-		refuse(http.StatusUnauthorized, "webhook_refused", "bad or stale signature")
+		unauthorized()
 		return
 	}
 	var ev struct {

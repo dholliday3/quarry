@@ -87,17 +87,23 @@ func TestSlackWebhook(t *testing.T) {
 		t.Errorf("message event: %d, requested %v", r.status, requested())
 	}
 
-	// Sources that are not Slack's, or not there, or without a secret.
-	if r := send("signing-secret", "/v1/webhooks/slack/"+en.wiki, time.Now(), `{}`); r.status != 404 {
-		t.Errorf("push source: %d", r.status)
-	}
-	if r := send("signing-secret", "/v1/webhooks/slack/src_nope", time.Now(), `{}`); r.status != 404 {
-		t.Errorf("missing source: %d", r.status)
-	}
+	// Sources that are not Slack's, or not there, or without a secret, are
+	// refused exactly as a bad signature is, so the route does not say
+	// which source ids exist.
+	refused := send("wrong", path, time.Now(), `{}`)
 	var bare struct{ ID string }
 	en.must(en.do("POST", "/v1/sources", en.admin, nil, map[string]any{"kind": "slack", "name": "bare", "config": map[string]any{"token": "xoxb-1"}}), 201, &bare)
-	if r := send("", "/v1/webhooks/slack/"+bare.ID, time.Now(), `{}`); r.status != http.StatusForbidden {
-		t.Errorf("no signing secret: %d", r.status)
+	for name, p := range map[string]string{
+		"push source":       "/v1/webhooks/slack/" + en.wiki,
+		"missing source":    "/v1/webhooks/slack/src_nope",
+		"no signing secret": "/v1/webhooks/slack/" + bare.ID,
+	} {
+		if r := send("signing-secret", p, time.Now(), `{}`); r.status != refused.status || string(r.body) != string(refused.body) {
+			t.Errorf("%s: %d %s, want %d %s", name, r.status, r.body, refused.status, refused.body)
+		}
+	}
+	if refused.status != http.StatusUnauthorized {
+		t.Errorf("bad signature: %d", refused.status)
 	}
 	// A literal signing secret in the config works too.
 	var literal struct{ ID string }

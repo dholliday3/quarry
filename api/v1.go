@@ -20,7 +20,16 @@ import (
 	"github.com/dholliday3/quarry/store"
 )
 
-// searchBody is POST /v1/search.
+// Search request limits: a question, not a document; a filter, not a
+// list of everything. They bound the work one request can ask for.
+const (
+	searchMaxBody   = 64 << 10
+	maxQueryBytes   = 4 << 10
+	maxFilterValues = 50
+)
+
+// searchBody is POST /v1/search, and the search tool's arguments over MCP
+// and /oc/memory.
 type searchBody struct {
 	Query string `json:"query"`
 	Limit int    `json:"limit"`
@@ -45,6 +54,12 @@ func (b searchBody) request() (engine.Request, error) {
 	}
 	if b.Limit < 0 {
 		return engine.Request{}, badRequest("limit must be 1 or more")
+	}
+	if len(b.Query) > maxQueryBytes {
+		return engine.Request{}, badRequest("query is over %d bytes", maxQueryBytes)
+	}
+	if len(b.Sources) > maxFilterValues || len(b.Authors) > maxFilterValues {
+		return engine.Request{}, badRequest("sources and authors take up to %d values each", maxFilterValues)
 	}
 	if _, err := engine.ParseTime("updated_after", b.UpdatedAfter); err != nil {
 		return engine.Request{}, badRequest("%s", err.Error())
@@ -433,14 +448,21 @@ func (s *server) syncSource(w http.ResponseWriter, r *http.Request, c *caller) e
 		}
 		return err
 	}
-	go s.runSync(src)
+	// The sync outlives this request but not the server: Close cancels it
+	// and waits.
+	if s.work.start() {
+		go func() {
+			defer s.work.done()
+			s.runSync(src)
+		}()
+	}
 	writeJSON(w, http.StatusAccepted, map[string]bool{"requested": true})
 	return nil
 }
 
 func (s *server) runSync(src model.Source) {
 	// SyncOnce records and logs a failed run itself.
-	if _, err := s.Runner.SyncOnce(context.Background(), src); errors.Is(err, store.ErrFenced) {
+	if _, err := s.Runner.SyncOnce(s.ctx, src); errors.Is(err, store.ErrFenced) {
 		s.Log.Debug("source is already syncing; the request waits for the next run", "source", src.ID)
 	}
 }

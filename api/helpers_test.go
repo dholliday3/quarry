@@ -42,6 +42,7 @@ type env struct {
 	public    string // a public document id
 	secret    string // a document only the CFO and execs may read
 	log       *logBuffer
+	api       *Server
 }
 
 // logBuffer collects server logs, so tests can check what was logged.
@@ -83,11 +84,20 @@ func (noFetch) NextBatch(_ context.Context, c string) (connector.Batch, error) {
 	return connector.Batch{Cursor: c}, nil
 }
 
+// block is a connector whose sync runs until it is cancelled.
+type block struct{}
+
+func (block) NextBatch(ctx context.Context, _ string) (connector.Batch, error) {
+	<-ctx.Done()
+	return connector.Batch{}, ctx.Err()
+}
+
 func testRegistry() *connector.Registry {
 	reg := connector.NewRegistry()
 	all.Register(reg)
 	reg.Register("fake", func(json.RawMessage, connector.Env) (connector.Connector, error) { return fake{}, nil })
 	reg.Register("nofetch", func(json.RawMessage, connector.Env) (connector.Connector, error) { return noFetch{}, nil })
+	reg.Register("block", func(json.RawMessage, connector.Env) (connector.Connector, error) { return block{}, nil })
 	return reg
 }
 
@@ -103,10 +113,11 @@ func newEnv(t *testing.T) *env {
 	e.LiveFetch = runner.Fetcher
 	logs := &logBuffer{}
 	h := New(Deps{Engine: e, Runner: runner, Secrets: sec, Log: slogTo(logs), Tenant: testenv.Tenant})
+	t.Cleanup(h.Close) // after the server below stops
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
 
-	en := &env{t: t, e: e, runner: runner, url: srv.URL, log: logs}
+	en := &env{t: t, e: e, runner: runner, url: srv.URL, log: logs, api: h}
 	en.admin = en.token(testenv.Tenant, model.Token{Kind: model.Admin})
 	en.service = en.token(testenv.Tenant, model.Token{Kind: model.Service})
 	en.user = en.token(testenv.Tenant, model.Token{Kind: model.User, Principal: "dev@acme.com"})

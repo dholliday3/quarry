@@ -9,7 +9,17 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/dholliday3/quarry/rerank"
 )
+
+// DefaultAddr is where the server listens unless QUARRY_ADDR says
+// otherwise.
+const DefaultAddr = "127.0.0.1:7700"
+
+// maxPoolSize bounds QUARRY_DATABASE_POOL_SIZE, which is passed on as an
+// int32.
+const maxPoolSize = 10000
 
 type Config struct {
 	DatabaseURL  string
@@ -66,12 +76,12 @@ type Config struct {
 func FromEnv() (Config, error) {
 	c := Config{
 		DatabaseURL:             strings.TrimSpace(os.Getenv("QUARRY_DATABASE_URL")),
-		Addr:                    env("QUARRY_ADDR", "127.0.0.1:7700"),
+		Addr:                    env("QUARRY_ADDR", DefaultAddr),
 		Tenant:                  env("QUARRY_TENANT", "default"),
 		AdminToken:              os.Getenv("QUARRY_ADMIN_TOKEN"),
 		MasterKey:               os.Getenv("QUARRY_MASTER_KEY"),
 		FilesRoot:               os.Getenv("QUARRY_FILES_ROOT"),
-		EmbeddingsURL:           os.Getenv("QUARRY_EMBEDDINGS_URL"),
+		EmbeddingsURL:           strings.TrimSpace(os.Getenv("QUARRY_EMBEDDINGS_URL")),
 		EmbeddingsKey:           os.Getenv("QUARRY_EMBEDDINGS_KEY"),
 		EmbeddingsModel:         os.Getenv("QUARRY_EMBEDDINGS_MODEL"),
 		EmbeddingsQueryPrefix:   os.Getenv("QUARRY_EMBEDDINGS_QUERY_PREFIX"),
@@ -82,7 +92,7 @@ func FromEnv() (Config, error) {
 		AssistKey:               os.Getenv("QUARRY_ASSIST_KEY"),
 		RerankKey:               os.Getenv("QUARRY_RERANK_KEY"),
 		RerankModel:             os.Getenv("QUARRY_RERANK_MODEL"),
-		RerankURL:               os.Getenv("QUARRY_RERANK_URL"),
+		RerankURL:               strings.TrimSpace(os.Getenv("QUARRY_RERANK_URL")),
 		LogLevel:                env("QUARRY_LOG_LEVEL", "info"),
 	}
 	var err error
@@ -99,6 +109,9 @@ func FromEnv() (Config, error) {
 	conns, err := intEnv("QUARRY_DATABASE_POOL_SIZE", 10)
 	if err != nil {
 		return c, err
+	}
+	if conns > maxPoolSize {
+		return c, fmt.Errorf("QUARRY_DATABASE_POOL_SIZE must be at most %d", maxPoolSize)
 	}
 	c.DatabaseConn = int32(conns)
 	if c.SQLitePath, err = SQLitePath(c.DatabaseURL); err != nil {
@@ -117,6 +130,11 @@ func FromEnv() (Config, error) {
 	secs, err := intEnv("QUARRY_SYNC_INTERVAL_SECS", 900)
 	if err != nil {
 		return c, err
+	}
+	if secs == 0 {
+		// The runner would read 0 as its own default, 15 minutes; say so
+		// rather than quietly sync on another schedule than the one set.
+		return c, fmt.Errorf("QUARRY_SYNC_INTERVAL_SECS must be 1 or more; scheduled syncs cannot be turned off, only spaced out")
 	}
 	c.SyncInterval = time.Duration(secs) * time.Second
 	if c.MinSimilarity, err = floatEnv("QUARRY_MIN_SIMILARITY", 0); err != nil {
@@ -147,17 +165,17 @@ func (c Config) validate() error {
 	if (c.AssistURL == "") != (c.AssistModel == "") || (c.AssistKey != "" && c.AssistURL == "") {
 		return fmt.Errorf("set both QUARRY_ASSIST_URL and QUARRY_ASSIST_MODEL (and QUARRY_ASSIST_KEY if it needs one), or none")
 	}
-	if c.AssistURL != "" {
-		u, err := url.Parse(c.AssistURL)
-		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-			return fmt.Errorf("QUARRY_ASSIST_URL must be an http(s) URL, such as https://api.openai.com/v1")
-		}
-		if c.AssistConcurrency < 1 {
-			return fmt.Errorf("QUARRY_ASSIST_CONCURRENCY must be 1 or more")
-		}
+	if err := httpURL("QUARRY_ASSIST_URL", c.AssistURL, "https://api.openai.com/v1"); err != nil {
+		return err
+	}
+	if c.AssistURL != "" && c.AssistConcurrency < 1 {
+		return fmt.Errorf("QUARRY_ASSIST_CONCURRENCY must be 1 or more")
 	}
 	if c.EmbeddingsConcurrency < 1 {
 		return fmt.Errorf("QUARRY_EMBEDDINGS_CONCURRENCY must be 1 or more")
+	}
+	if c.HashDims < 1 {
+		return fmt.Errorf("QUARRY_HASH_DIMS must be 1 or more")
 	}
 	if c.DatabaseURL == "" {
 		return fmt.Errorf("QUARRY_DATABASE_URL is required")
@@ -167,8 +185,20 @@ func (c Config) validate() error {
 	if s := os.Getenv("QUARRY_SEARCH"); s != "" && s != "postgres" {
 		return fmt.Errorf("QUARRY_SEARCH=%s is no longer supported: Quarry searches in its database (Postgres or SQLite); unset QUARRY_SEARCH and the QUARRY_TYPESENSE_* settings", s)
 	}
-	if (c.EmbeddingsURL == "") != (c.EmbeddingsModel == "") {
-		return fmt.Errorf("set both QUARRY_EMBEDDINGS_URL and QUARRY_EMBEDDINGS_MODEL, or neither for the offline hashing embedder")
+	if (c.EmbeddingsURL == "") != (c.EmbeddingsModel == "") || (c.EmbeddingsKey != "" && c.EmbeddingsURL == "") {
+		return fmt.Errorf("set both QUARRY_EMBEDDINGS_URL and QUARRY_EMBEDDINGS_MODEL (and QUARRY_EMBEDDINGS_KEY if it needs one), or none for the offline hashing embedder")
+	}
+	if err := httpURL("QUARRY_EMBEDDINGS_URL", c.EmbeddingsURL, "https://api.openai.com/v1"); err != nil {
+		return err
+	}
+	if c.RerankProvider == "" && (c.RerankURL != "" || c.RerankKey != "" || c.RerankModel != "") {
+		return fmt.Errorf("QUARRY_RERANK_URL, _KEY and _MODEL need QUARRY_RERANK_PROVIDER")
+	}
+	if _, known := rerank.Providers[c.RerankProvider]; c.RerankProvider != "" && !known && c.RerankURL == "" {
+		return fmt.Errorf("QUARRY_RERANK_PROVIDER must be cohere, voyage or jina, or set QUARRY_RERANK_URL")
+	}
+	if err := httpURL("QUARRY_RERANK_URL", c.RerankURL, "https://api.cohere.com/v2"); err != nil {
+		return err
 	}
 	if c.MinSimilarity < 0 || c.MinSimilarity >= 1 {
 		return fmt.Errorf("QUARRY_MIN_SIMILARITY must be at least 0 and below 1")
@@ -178,6 +208,19 @@ func (c Config) validate() error {
 	}
 	if c.AdminToken != "" && len(c.AdminToken) < 24 {
 		return fmt.Errorf("QUARRY_ADMIN_TOKEN must be at least 24 characters")
+	}
+	return nil
+}
+
+// httpURL checks that an endpoint setting, when set, is an http(s) URL
+// with a host, so a typo fails at start rather than at the first request.
+func httpURL(name, value, example string) error {
+	if value == "" {
+		return nil
+	}
+	u, err := url.Parse(value)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return fmt.Errorf("%s must be an http(s) URL, such as %s", name, example)
 	}
 	return nil
 }

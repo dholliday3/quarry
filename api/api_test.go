@@ -418,7 +418,9 @@ func TestSecretsDisabledWithoutKey(t *testing.T) {
 	e := testenv.Engine(t)
 	sec, _ := secrets.New(e.Store, "")
 	runner := &syncer.Runner{Engine: e, Registry: testRegistry(), Secrets: sec}
-	srv := httptest.NewServer(New(Deps{Engine: e, Runner: runner, Secrets: sec}))
+	h := New(Deps{Engine: e, Runner: runner, Secrets: sec})
+	defer h.Close()
+	srv := httptest.NewServer(h)
 	defer srv.Close()
 	_, admin, _ := e.Store.CreateToken(context.Background(), model.Token{TenantID: testenv.Tenant, Kind: model.Admin})
 	en := &env{t: t, e: e, url: srv.URL}
@@ -477,7 +479,9 @@ func TestServerErrorsCarryNoInternalText(t *testing.T) {
 	broken := &engine.Engine{Store: failing{en.e.Store}, Index: en.e.Index, Embedder: en.e.Embedder, Log: en.e.Log}
 	runner := &syncer.Runner{Engine: broken, Registry: en.runner.Registry, Secrets: en.runner.Secrets}
 	logs := &logBuffer{}
-	srv := httptest.NewServer(New(Deps{Engine: broken, Runner: runner, Secrets: en.runner.Secrets, Log: slogTo(logs)}))
+	h := New(Deps{Engine: broken, Runner: runner, Secrets: en.runner.Secrets, Log: slogTo(logs)})
+	defer h.Close()
+	srv := httptest.NewServer(h)
 	defer srv.Close()
 	b := &env{t: t, e: broken, url: srv.URL}
 
@@ -634,7 +638,9 @@ func TestStatusAndSearchLog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(New(Deps{Engine: en.e, Runner: en.runner, Secrets: sec, Log: slogTo(io.Discard), Tenant: testenv.Tenant, SearchLogDays: 1}))
+	h := New(Deps{Engine: en.e, Runner: en.runner, Secrets: sec, Log: slogTo(io.Discard), Tenant: testenv.Tenant, SearchLogDays: 1})
+	t.Cleanup(h.Close)
+	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
 	logged := *en
 	logged.url = srv.URL
