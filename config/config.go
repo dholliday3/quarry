@@ -26,6 +26,8 @@ type Config struct {
 	EmbeddingsPassagePrefix string
 	MinSimilarity           float64
 	HashDims                int
+	// EmbeddingsConcurrency is how many embedding requests run at once.
+	EmbeddingsConcurrency int
 
 	RequireBM25    bool
 	RerankProvider string
@@ -66,7 +68,7 @@ func FromEnv() (Config, error) {
 		name string
 		dst  *int
 		def  int
-	}{{"QUARRY_HASH_DIMS", &c.HashDims, 256}, {"QUARRY_SYNC_WORKERS", &c.SyncWorkers, 2}, {"QUARRY_SEARCH_LOG_DAYS", &c.SearchLogDays, 0}}
+	}{{"QUARRY_HASH_DIMS", &c.HashDims, 256}, {"QUARRY_EMBEDDINGS_CONCURRENCY", &c.EmbeddingsConcurrency, 4}, {"QUARRY_SYNC_WORKERS", &c.SyncWorkers, 2}, {"QUARRY_SEARCH_LOG_DAYS", &c.SearchLogDays, 0}}
 	for _, i := range ints {
 		if *i.dst, err = intEnv(i.name, i.def); err != nil {
 			return c, err
@@ -95,6 +97,9 @@ func FromEnv() (Config, error) {
 }
 
 func (c Config) validate() error {
+	if c.EmbeddingsConcurrency < 1 {
+		return fmt.Errorf("QUARRY_EMBEDDINGS_CONCURRENCY must be 1 or more")
+	}
 	if c.DatabaseURL == "" {
 		return fmt.Errorf("QUARRY_DATABASE_URL is required")
 	}

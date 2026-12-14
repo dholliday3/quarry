@@ -88,6 +88,8 @@ type runFlags struct {
 	embedder                               string
 	hashDims                               int
 	embedURL, embedModel, embedKey         string
+	queryDelay                             time.Duration
+	embedConcurrency                       int
 	embedCache                             string
 	queryPrefix, passagePrefix             string
 	contentMode, modes                     string
@@ -120,6 +122,8 @@ func parseRun(args []string, stderr io.Writer) (*runFlags, *flag.FlagSet, error)
 	fs.IntVar(&f.hashDims, "hash-dims", 256, "hash embedder dimensions")
 	fs.StringVar(&f.embedURL, "embed-url", env("QUARRY_BENCH_EMBED_URL", ""), "embeddings base url; POST {url}/embeddings (QUARRY_BENCH_EMBED_URL)")
 	fs.StringVar(&f.embedModel, "embed-model", env("QUARRY_BENCH_EMBED_MODEL", ""), "embedding model name (QUARRY_BENCH_EMBED_MODEL)")
+	fs.IntVar(&f.embedConcurrency, "embed-concurrency", embed.DefaultConcurrency, "embedding requests in flight at once, per indexing worker")
+	fs.DurationVar(&f.queryDelay, "query-embed-delay", 0, "add this delay to every query embedding, to stand in for a remote model's round trip")
 	fs.StringVar(&f.embedKey, "embed-key", "", "embeddings API key (default QUARRY_BENCH_EMBED_KEY)")
 	fs.StringVar(&f.embedCache, "embed-cache", "", "folder that keeps model vectors between runs (openai embedder only)")
 	fs.StringVar(&f.queryPrefix, "query-prefix", "", `prefix for queries, such as "query: " for E5 models`)
@@ -191,7 +195,7 @@ func (f *runFlags) embedderOf() (embed.Embedder, string, error) {
 			return nil, "", errors.New("-embedder openai needs -embed-url and -embed-model")
 		}
 		var e embed.Embedder = &embed.OpenAI{BaseURL: f.embedURL, Name: f.embedModel, APIKey: f.embedKey,
-			QueryPrefix: f.queryPrefix, PassagePrefix: f.passagePrefix}
+			QueryPrefix: f.queryPrefix, PassagePrefix: f.passagePrefix, Concurrency: f.embedConcurrency}
 		if f.embedCache != "" {
 			c, err := bench.OpenEmbedCache(e, f.embedCache)
 			if err != nil {
@@ -245,6 +249,9 @@ func runBench(ctx context.Context, args []string, stdout, stderr io.Writer) (int
 	if c, ok := emb.(*bench.CachedEmbedder); ok {
 		// Keep what was embedded even when the run fails later.
 		defer c.Close()
+	}
+	if f.queryDelay > 0 {
+		emb = slowQuery{emb, f.queryDelay}
 	}
 	modes, err := parseModes(f.modes)
 	if err != nil {

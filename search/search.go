@@ -83,6 +83,24 @@ type Index interface {
 	Search(ctx context.Context, q Query) ([]Hit, error)
 }
 
+// Halves is an index that can run the keyword and vector halves of a
+// hybrid search separately, so a caller can start the keyword half while
+// the query's embedding is still on its way. Each half returns up to
+// Candidates(q.Limit) hits; Combine fuses them as Search would.
+type Halves interface {
+	Keyword(ctx context.Context, q Query) ([]Hit, error)
+	Vector(ctx context.Context, q Query) ([]Hit, error)
+}
+
+// Combine fuses a hybrid search's halves and cuts the result to q.Limit.
+func Combine(q Query, kw, vec []Hit) []Hit {
+	out := Fuse(kw, vec)
+	if len(out) > q.Limit {
+		out = out[:q.Limit]
+	}
+	return out
+}
+
 // RRFK is the usual reciprocal rank fusion constant.
 const RRFK = 60
 

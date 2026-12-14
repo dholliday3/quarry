@@ -234,3 +234,16 @@ download was reachable, so these runs are synthetic only.
 | Indexing docs/s (passages/s) | 935 (1,613) | 736 (1,270) | 618 (1,074) |
 | Postgres documents + passages | 64 MiB | 59 MiB | 593 MiB |
 | Gates | all pass | all pass | all pass |
+
+## Search speed changes measured (Dec 2026)
+
+Synthetic 100k tier, ParadeDB on a 2-vCPU machine, hash embedder, p95 of hybrid search:
+
+| Change | Idle (concurrency 1) | Busy (concurrency 4) | Busy, with an 80 ms query embedding (`-query-embed-delay 80ms`) |
+| --- | --- | --- | --- |
+| Before | 61 ms | 82 ms | 138 ms |
+| Keyword and vector halves side by side, keyword half while the query is embedded | 47 ms | 88 ms (no change within noise) | 105 ms |
+
+The overlap helps most when the embedding model is remote. On two cores
+under load the halves compete for the same CPUs, so running them side by
+side doesn't help there.

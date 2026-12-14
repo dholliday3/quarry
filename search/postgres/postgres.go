@@ -6,6 +6,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -171,32 +172,80 @@ func (ix *Index) Search(ctx context.Context, q search.Query) ([]search.Hit, erro
 	if len(q.Tokens) == 0 || q.Limit <= 0 {
 		return nil, nil
 	}
-	n := search.Candidates(q.Limit)
+	wantKW := q.Mode != search.Vector && strings.TrimSpace(q.Text) != ""
+	wantVec := q.Mode != search.Keyword && len(q.Vector) > 0
 	var kw, vec []search.Hit
-	var err error
-	if q.Mode != search.Vector && strings.TrimSpace(q.Text) != "" {
-		if kw, err = ix.keyword(ctx, q, n); err != nil {
-			return nil, fmt.Errorf("keyword search: %w", err)
+	var kwErr, vecErr error
+	if wantKW && wantVec {
+		// The halves are independent queries; run them side by side on two
+		// connections, so a hybrid search takes as long as its slower half.
+		// A failing half cancels the other.
+		hctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			if vec, vecErr = ix.Vector(hctx, q); vecErr != nil {
+				cancel()
+			}
+		}()
+		if kw, kwErr = ix.Keyword(hctx, q); kwErr != nil {
+			cancel()
 		}
-	}
-	if q.Mode != search.Keyword && len(q.Vector) > 0 {
-		if vec, err = ix.vector(ctx, q, n); err != nil {
-			return nil, fmt.Errorf("vector search: %w", err)
+		<-done
+		// Report the failure that started it, not the cancellation it caused.
+		if kwErr != nil && vecErr != nil && ctx.Err() == nil && errors.Is(kwErr, context.Canceled) {
+			kwErr = nil
 		}
+	} else if wantKW {
+		kw, kwErr = ix.Keyword(ctx, q)
+	} else if wantVec {
+		vec, vecErr = ix.Vector(ctx, q)
 	}
-	var out []search.Hit
-	switch {
-	case q.Mode == search.Keyword:
-		out = kw
-	case q.Mode == search.Vector:
-		out = vec
-	default:
-		out = search.Fuse(kw, vec)
+	if kwErr != nil {
+		return nil, kwErr
 	}
-	if len(out) > q.Limit {
-		out = out[:q.Limit]
+	if vecErr != nil {
+		return nil, vecErr
 	}
-	return out, nil
+	switch q.Mode {
+	case search.Keyword:
+		return cut(kw, q.Limit), nil
+	case search.Vector:
+		return cut(vec, q.Limit), nil
+	}
+	return search.Combine(q, kw, vec), nil
+}
+
+func cut(hits []search.Hit, n int) []search.Hit {
+	if len(hits) > n {
+		return hits[:n]
+	}
+	return hits
+}
+
+// Keyword runs a search's keyword half (search.Halves).
+func (ix *Index) Keyword(ctx context.Context, q search.Query) ([]search.Hit, error) {
+	if len(q.Tokens) == 0 || q.Limit <= 0 || strings.TrimSpace(q.Text) == "" {
+		return nil, nil
+	}
+	hits, err := ix.keyword(ctx, q, search.Candidates(q.Limit))
+	if err != nil {
+		return nil, fmt.Errorf("keyword search: %w", err)
+	}
+	return hits, nil
+}
+
+// Vector runs a search's vector half (search.Halves).
+func (ix *Index) Vector(ctx context.Context, q search.Query) ([]search.Hit, error) {
+	if len(q.Tokens) == 0 || q.Limit <= 0 || len(q.Vector) == 0 {
+		return nil, nil
+	}
+	hits, err := ix.vector(ctx, q, search.Candidates(q.Limit))
+	if err != nil {
+		return nil, fmt.Errorf("vector search: %w", err)
+	}
+	return hits, nil
 }
 
 // filters renders the query's source, date and author filters as SQL

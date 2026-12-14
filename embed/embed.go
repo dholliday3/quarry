@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 )
@@ -136,7 +137,13 @@ type OpenAI struct {
 	// all. Good values depend on the model.
 	MinSim float64
 	HTTP   *http.Client
+	// Concurrency is how many requests one EmbedPassages call keeps in
+	// flight; 0 means DefaultConcurrency.
+	Concurrency int
 }
+
+// DefaultConcurrency is how many embedding requests run at once by default.
+const DefaultConcurrency = 4
 
 func (o *OpenAI) Model() string { return o.Name }
 
@@ -152,22 +159,70 @@ func (o *OpenAI) EmbedQuery(ctx context.Context, text string) ([]float32, error)
 }
 
 func (o *OpenAI) EmbedPassages(ctx context.Context, texts []string) ([][]float32, error) {
-	out := make([][]float32, 0, len(texts))
+	type span struct{ start, end int }
+	var spans []span
 	for start, end := 0, 0; start < len(texts); start = end {
 		end = batchEnd(texts, start)
-		batch := texts[start:end]
-		if o.PassagePrefix != "" {
-			p := make([]string, len(batch))
-			for i, t := range batch {
-				p[i] = o.PassagePrefix + t
+		spans = append(spans, span{start, end})
+	}
+	out := make([][]float32, len(texts))
+	workers := min(max(o.Concurrency, 1), len(spans))
+	if o.Concurrency == 0 {
+		workers = min(DefaultConcurrency, len(spans))
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	next := make(chan span)
+	errs := make(chan error, workers)
+	// The first failure is the one reported; the others are its
+	// cancellation reaching requests in flight.
+	var once sync.Once
+	var first error
+	fail := func(err error) {
+		once.Do(func() { first = err })
+		cancel()
+	}
+	for range workers {
+		go func() {
+			for sp := range next {
+				batch := texts[sp.start:sp.end]
+				if o.PassagePrefix != "" {
+					p := make([]string, len(batch))
+					for i, t := range batch {
+						p[i] = o.PassagePrefix + t
+					}
+					batch = p
+				}
+				v, err := o.embedSplitting(ctx, batch)
+				if err != nil {
+					fail(err)
+					errs <- err
+					for range next {
+					}
+					return
+				}
+				copy(out[sp.start:sp.end], v)
 			}
-			batch = p
+			errs <- nil
+		}()
+	}
+send:
+	for _, sp := range spans {
+		select {
+		case next <- sp:
+		case <-ctx.Done():
+			break send
 		}
-		v, err := o.embedSplitting(ctx, batch)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, v...)
+	}
+	close(next)
+	for range workers {
+		<-errs
+	}
+	if first == nil && ctx.Err() != nil {
+		first = ctx.Err()
+	}
+	if first != nil {
+		return nil, first
 	}
 	return out, nil
 }

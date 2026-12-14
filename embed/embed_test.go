@@ -3,18 +3,84 @@ package embed
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
+
+// Batches go out several at a time, and each vector still lands on its own
+// text; a failing batch fails the call.
+func TestPassageBatchesRunConcurrently(t *testing.T) {
+	var inFlight, most atomic.Int32
+	var fail atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		for {
+			m := most.Load()
+			if n <= m || most.CompareAndSwap(m, n) {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+		var req struct{ Input []string }
+		json.NewDecoder(r.Body).Decode(&req)
+		if fail.Load() && strings.HasPrefix(req.Input[0], "7") {
+			http.Error(w, "bad input", http.StatusBadRequest)
+			return
+		}
+		type item struct {
+			Index     int       `json:"index"`
+			Embedding []float32 `json:"embedding"`
+		}
+		var data []item
+		for i, s := range req.Input {
+			data = append(data, item{i, []float32{float32(s[0]), 1}})
+		}
+		json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+	defer srv.Close()
+	var texts []string
+	for i := range 40 {
+		// Large enough that each request holds a few texts.
+		texts = append(texts, string(rune('0'+i%10))+strings.Repeat("x", 30000))
+	}
+	o := &OpenAI{BaseURL: srv.URL, Name: "m", Concurrency: 3}
+	got, err := o.EmbedPassages(context.Background(), texts)
+	if err != nil || len(got) != len(texts) {
+		t.Fatalf("%d vectors, %v", len(got), err)
+	}
+	for i, v := range got {
+		want := []float32{float32(texts[i][0]), 1}
+		Normalize(want)
+		if v[0] != want[0] {
+			t.Fatalf("vector %d belongs to another text", i)
+		}
+	}
+	if m := most.Load(); m < 2 || m > 3 {
+		t.Errorf("requests in flight at once: %d", m)
+	}
+	fail.Store(true)
+	_, err = o.EmbedPassages(context.Background(), texts)
+	if err == nil || !strings.Contains(err.Error(), "bad input") || errors.Is(err, context.Canceled) {
+		t.Errorf("a failing batch should fail the call with its own error: %v", err)
+	}
+}
 
 func TestPassageRequestsStayUnderTheTokenLimit(t *testing.T) {
 	var sizes []int
+	var mu sync.Mutex
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct{ Input []string }
 		json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
 		sizes = append(sizes, len(strings.Join(req.Input, "")))
+		mu.Unlock()
 		type item struct {
 			Index     int       `json:"index"`
 			Embedding []float32 `json:"embedding"`

@@ -249,7 +249,15 @@ func Run(ctx context.Context, cfg Config) (*Results, error) {
 			ContentMode: string(cfg.ContentMode), Concurrency: cfg.Concurrency, Warmup: cfg.Warmup,
 			IndexWorkers: cfg.IndexWorkers, K: cfg.K, GoVersion: runtime.Version(), CPUs: runtime.NumCPU(), Host: host},
 	}
-	if h, ok := cfg.Embedder.(embed.Hash); ok {
+	inner := cfg.Embedder
+	for {
+		u, ok := inner.(interface{ Unwrap() embed.Embedder })
+		if !ok {
+			break
+		}
+		inner = u.Unwrap()
+	}
+	if h, ok := inner.(embed.Hash); ok {
 		r.res.Setup.Dims = h.Dims
 	}
 
