@@ -107,6 +107,7 @@ and another only engineering.
 | `QUARRY_FILES_ROOT` | | Folder that `files` sources must live under; unset disables them. |
 | `QUARRY_EMBEDDINGS_URL`, `_MODEL`, `_KEY` | | Any OpenAI-compatible embeddings endpoint (OpenAI, Text Embeddings Inference, Ollama, vLLM). |
 | `QUARRY_EMBEDDINGS_QUERY_PREFIX`, `_PASSAGE_PREFIX` | | For models that expect them. |
+| `QUARRY_EMBEDDINGS_CONCURRENCY` | 4 | Embedding requests in flight at once while indexing. Raise it for a hosted API with high rate limits; lower it for a small local model. |
 | `QUARRY_MIN_SIMILARITY` | 0 (0.15 for the hash embedder) | Drop weaker vector matches. |
 | `QUARRY_SEARCH_REQUIRE_BM25` | `false` | Refuse to start without pg_search. |
 | `QUARRY_RERANK_PROVIDER`, `_KEY`, `_MODEL`, `_URL` | | `cohere`, `voyage` or `jina`. |
