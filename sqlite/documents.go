@@ -107,7 +107,7 @@ func (db *DB) PutDocuments(ctx context.Context, f store.Fence, docs []store.Docu
 			if _, err := tx.ExecContext(ctx, `DELETE FROM passages WHERE document_id = ?`, d.ID); err != nil {
 				return err
 			}
-			put := putDoc{id: d.ID, tenant: d.TenantID, source: d.SourceID, model: embedModel, acl: d.ACL}
+			put := putDoc{id: d.ID, tenant: d.TenantID, source: d.SourceID, model: embedModel, acl: d.ACL, updated: d.UpdatedAt, author: d.Author}
 			for i, p := range w.Passages {
 				var id int64
 				if err := ins.QueryRowContext(ctx, d.TenantID, d.ID, d.SourceID, i, p.Text, embedModel, len(p.Embedding), encodeVector(p.Embedding)).Scan(&id); err != nil {
@@ -298,22 +298,23 @@ func (db *DB) loadVectors(ctx context.Context) error {
 	v := db.vec
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	docs, err := db.r.QueryContext(ctx, `SELECT id, source_id, acl FROM documents`)
+	docs, err := db.r.QueryContext(ctx, `SELECT id, source_id, acl, updated_at, author FROM documents`)
 	if err != nil {
 		return err
 	}
 	defer docs.Close()
 	byID := map[string]*docEntry{}
 	for docs.Next() {
-		var id, source, acl string
-		if err := docs.Scan(&id, &source, &acl); err != nil {
+		var id, source, acl, author string
+		var updated int64
+		if err := docs.Scan(&id, &source, &acl, &updated, &author); err != nil {
 			return err
 		}
 		a, err := parseACL(acl)
 		if err != nil {
 			return err
 		}
-		byID[id] = &docEntry{id: id, source: source, acl: a}
+		byID[id] = &docEntry{id: id, source: source, acl: a, updated: updated, author: author}
 	}
 	if err := docs.Err(); err != nil {
 		return err

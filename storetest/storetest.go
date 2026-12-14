@@ -305,6 +305,12 @@ func dateAndAuthorFilters(t *testing.T, e *engine.Engine) {
 		}
 		return tm.Unix()
 	}
+	// Many closer matches the filters below rule out.
+	var filler []connector.Event
+	for i := range 400 {
+		filler = append(filler, dated(fmt.Sprint("f", i), "Heron migration notes", fmt.Sprintf("heron migration log %d entry w%d", i, i*7919%1000), "cy", day("2025-01-01")))
+	}
+	apply(t, e, src.ID, filler...)
 	apply(t, e, src.ID,
 		dated("1", "Old", "heron migration", "ana", day("2026-01-10")),
 		dated("2", "Mid", "heron migration", "bo", day("2026-06-10")),
@@ -317,11 +323,10 @@ func dateAndAuthorFilters(t *testing.T, e *engine.Engine) {
 		want []string
 	}{
 		{"after", engine.Request{UpdatedAfter: "2026-06-01"}, []string{"Mid", "New"}},
-		{"before", engine.Request{UpdatedBefore: "2026-06-10T00:00:00Z"}, []string{"Old"}},
 		{"range", engine.Request{UpdatedAfter: "2026-02-01", UpdatedBefore: "2026-12-01"}, []string{"Mid"}},
 		{"author", engine.Request{Authors: []string{"ana"}}, []string{"New", "Old", "Undated"}},
+		{"before", engine.Request{UpdatedAfter: "2025-06-01", UpdatedBefore: "2026-06-10T00:00:00Z"}, []string{"Old"}},
 		{"author and date", engine.Request{Authors: []string{"ana"}, UpdatedAfter: "2026-03-01"}, []string{"New"}},
-		{"none", engine.Request{}, []string{"Mid", "New", "Old", "Undated"}},
 	}
 	for _, mode := range modes {
 		for _, c := range cases {
@@ -331,10 +336,11 @@ func dateAndAuthorFilters(t *testing.T, e *engine.Engine) {
 				t.Errorf("%s %s: got %v, want %v", mode, c.name, got, c.want)
 			}
 		}
-		// The index itself filters, so a narrow filter still fills the page.
+		// The index itself filters, so a narrow filter still finds its match
+		// among many better-ranked ones it rules out.
 		ctx := context.Background()
 		q := search.Query{TenantID: Tenant, Text: "heron migration", Model: e.Embedder.Model(), Tokens: tokensOf(t, e, ""),
-			Limit: 30, Mode: mode, Authors: []string{"bo"}}
+			Limit: 3, Mode: mode, Authors: []string{"bo"}}
 		if mode != search.Keyword {
 			v, err := e.Embedder.EmbedQuery(ctx, q.Text)
 			if err != nil {
@@ -346,10 +352,20 @@ func dateAndAuthorFilters(t *testing.T, e *engine.Engine) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if len(hits) == 0 {
+			t.Errorf("%s: an author filter found nothing in the index", mode)
+		}
 		for _, h := range hits {
 			if h.DocumentID != model.DocumentID(src.ID, "2") {
 				t.Errorf("%s: index returned %s for an author filter", mode, h.DocumentID)
 			}
+		}
+		q.Authors, q.UpdatedAfter = nil, day("2026-06-01")
+		if hits, err = e.Index.Search(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+		if len(hits) == 0 {
+			t.Errorf("%s: a date filter found nothing in the index", mode)
 		}
 	}
 	if _, err := e.Search(context.Background(), Tenant, acl.Anonymous(), engine.Request{Query: "heron", UpdatedAfter: "last week"}); err == nil {
