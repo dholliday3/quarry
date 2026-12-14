@@ -142,7 +142,7 @@ func (s *server) mcpSearch(ctx context.Context, req *mcp.CallToolRequest, args s
 	if err != nil {
 		return nil, searchOutput{}, err
 	}
-	out, err := s.toolSearch(ctx, c, args)
+	out, err := s.toolSearch(ctx, c, "mcp", args)
 	if err != nil {
 		return nil, out, err
 	}
@@ -151,7 +151,7 @@ func (s *server) mcpSearch(ctx context.Context, req *mcp.CallToolRequest, args s
 
 // toolSearch runs the search tool for MCP and /oc/memory. Its errors are
 // safe to show: anything internal is logged and replaced.
-func (s *server) toolSearch(ctx context.Context, c *caller, args searchArgs) (searchOutput, error) {
+func (s *server) toolSearch(ctx context.Context, c *caller, via string, args searchArgs) (searchOutput, error) {
 	if strings.TrimSpace(args.Query) == "" {
 		return searchOutput{}, errors.New("query is required")
 	}
@@ -170,11 +170,13 @@ func (s *server) toolSearch(ctx context.Context, c *caller, args searchArgs) (se
 	}
 	ctx, cancel := context.WithTimeout(ctx, defaultTimeout)
 	defer cancel()
+	start := time.Now()
 	results, err := s.Engine.Search(ctx, c.tenant, c.principal, req)
 	if err != nil {
 		s.Log.Error("search tool failed", "error", err)
 		return searchOutput{}, errToolInternal
 	}
+	s.logSearch(c, via, req, len(results), start)
 	return searchOutput{Results: results}, nil
 }
 

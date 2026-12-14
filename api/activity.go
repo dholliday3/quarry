@@ -1,0 +1,290 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/dholliday3/quarry/engine"
+	"github.com/dholliday3/quarry/search"
+	"github.com/dholliday3/quarry/store"
+)
+
+// searchLogger writes searches to the store in the background, so a
+// search never waits on its log line. When the queue is full, entries are
+// dropped and counted rather than slowing searches down.
+type searchLogger struct {
+	st     store.Activity
+	keep   time.Duration
+	log    *slog.Logger
+	queue  chan loggedSearch
+	every  time.Duration // how often to flush
+	pruned time.Time
+}
+
+type loggedSearch struct {
+	tenant string
+	entry  store.SearchEntry
+}
+
+const searchLogQueue = 1024
+
+func newSearchLogger(st store.Activity, keep time.Duration, log *slog.Logger) *searchLogger {
+	l := &searchLogger{st: st, keep: keep, log: log, queue: make(chan loggedSearch, searchLogQueue), every: time.Second}
+	go l.run()
+	return l
+}
+
+func (l *searchLogger) add(tenant string, e store.SearchEntry) {
+	select {
+	case l.queue <- loggedSearch{tenant, e}:
+	default:
+		l.log.Warn("search log queue full; dropping an entry")
+	}
+}
+
+func (l *searchLogger) run() {
+	t := time.NewTicker(l.every)
+	defer t.Stop()
+	var pending []loggedSearch
+	for {
+		select {
+		case e := <-l.queue:
+			pending = append(pending, e)
+			if len(pending) < 200 {
+				continue
+			}
+		case <-t.C:
+		}
+		l.flush(pending)
+		pending = pending[:0]
+		if time.Since(l.pruned) > time.Hour {
+			l.pruned = time.Now()
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			if n, err := l.st.PruneSearchLog(ctx, time.Now().Add(-l.keep)); err != nil {
+				l.log.Warn("pruning the search log failed", "error", err)
+			} else if n > 0 {
+				l.log.Debug("pruned the search log", "entries", n)
+			}
+			cancel()
+		}
+	}
+}
+
+func (l *searchLogger) flush(pending []loggedSearch) {
+	if len(pending) == 0 {
+		return
+	}
+	byTenant := map[string][]store.SearchEntry{}
+	for _, p := range pending {
+		byTenant[p.tenant] = append(byTenant[p.tenant], p.entry)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for tenant, entries := range byTenant {
+		if err := l.st.LogSearches(ctx, tenant, entries); err != nil {
+			l.log.Warn("writing the search log failed", "entries", len(entries), "error", err)
+		}
+	}
+}
+
+// logSearch records one search, when the log is on.
+func (s *server) logSearch(c *caller, via string, r engine.Request, results int, start time.Time) {
+	if s.searchLog == nil {
+		return
+	}
+	f := map[string]any{}
+	if len(r.SourceIDs) > 0 {
+		f["sources"] = r.SourceIDs
+	}
+	if r.UpdatedAfter != "" {
+		f["updated_after"] = r.UpdatedAfter
+	}
+	if r.UpdatedBefore != "" {
+		f["updated_before"] = r.UpdatedBefore
+	}
+	if len(r.Authors) > 0 {
+		f["authors"] = r.Authors
+	}
+	if r.RecencyBoost > 0 {
+		f["recency_boost"] = r.RecencyBoost
+	}
+	filters := ""
+	if len(f) > 0 {
+		b, _ := json.Marshal(f)
+		filters = string(b)
+	}
+	mode := string(r.Mode)
+	if mode == "" {
+		mode = string(search.Hybrid)
+	}
+	s.searchLog.add(c.tenant, store.SearchEntry{At: start.UTC(), TokenID: c.token.ID, Principal: c.principal.Email, Via: via,
+		Query: r.Query, Mode: mode, Filters: filters, Results: results, TookMS: time.Since(start).Milliseconds()})
+}
+
+func (s *server) activity() (store.Activity, error) {
+	a, ok := s.Engine.Store.(store.Activity)
+	if !ok {
+		return nil, newError(http.StatusNotImplemented, "not_implemented", "this storage keeps no sync history or search log")
+	}
+	return a, nil
+}
+
+func queryInt(r *http.Request, name string, def, max int) (int, error) {
+	v := r.URL.Query().Get(name)
+	if v == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 1 {
+		return 0, badRequest("%s must be a positive whole number", name)
+	}
+	return min(n, max), nil
+}
+
+// sourceRuns is GET /v1/sources/{id}/runs: the source's last runs.
+func (s *server) sourceRuns(w http.ResponseWriter, r *http.Request, c *caller) error {
+	a, err := s.activity()
+	if err != nil {
+		return err
+	}
+	src, err := s.getSource(r.Context(), c.tenant, r.PathValue("id"))
+	if err != nil {
+		return err
+	}
+	limit, err := queryInt(r, "limit", 20, store.KeepSyncRuns)
+	if err != nil {
+		return err
+	}
+	runs, err := a.SyncRuns(r.Context(), c.tenant, src.ID, limit)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"runs": runs})
+	return nil
+}
+
+// listSearchLog is GET /v1/search-log?since=&limit=: recent searches,
+// newest first.
+func (s *server) listSearchLog(w http.ResponseWriter, r *http.Request, c *caller) error {
+	a, err := s.activity()
+	if err != nil {
+		return err
+	}
+	since := time.Now().Add(-24 * time.Hour)
+	if v := r.URL.Query().Get("since"); v != "" {
+		at, err := engine.ParseTime("since", v)
+		if err != nil {
+			return badRequest("%s", err.Error())
+		}
+		since = time.Unix(at, 0)
+	}
+	limit, err := queryInt(r, "limit", 100, 1000)
+	if err != nil {
+		return err
+	}
+	entries, err := a.SearchLog(r.Context(), c.tenant, since, limit)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"searches": entries, "logging": s.searchLog != nil})
+	return nil
+}
+
+// sourceStatus is one source on the status page.
+type sourceStatus struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	Kind string `json:"kind"`
+	// State is ok, syncing, failing, stale (no good sync for three
+	// intervals) or never (not synced yet).
+	State      string         `json:"state"`
+	Documents  int64          `json:"documents"`
+	LastSyncAt *time.Time     `json:"last_sync_at"`
+	LagSeconds *int64         `json:"lag_seconds,omitempty"`
+	LastError  string         `json:"last_error,omitempty"`
+	LastRun    *store.SyncRun `json:"last_run,omitempty"`
+}
+
+// status is GET /v1/status: how each source and the index are doing, and
+// how search has gone over the last day.
+func (s *server) status(w http.ResponseWriter, r *http.Request, c *caller) error {
+	ctx := r.Context()
+	srcs, err := s.Engine.Store.ListSources(ctx, c.tenant)
+	if err != nil {
+		return err
+	}
+	counts, err := s.Engine.Store.DocumentCounts(ctx, c.tenant)
+	if err != nil {
+		return err
+	}
+	a, _ := s.Engine.Store.(store.Activity)
+	interval := 15 * time.Minute
+	if s.Runner != nil && s.Runner.Interval > 0 {
+		interval = s.Runner.Interval
+	}
+	now := time.Now()
+	out := make([]sourceStatus, 0, len(srcs))
+	for _, src := range srcs {
+		st := sourceStatus{ID: src.ID, Name: src.Name, Kind: src.Kind, Documents: counts[src.ID],
+			LastSyncAt: src.LastSyncAt, LastError: src.LastError}
+		if src.LastSyncAt != nil {
+			lag := int64(now.Sub(*src.LastSyncAt).Seconds())
+			st.LagSeconds = &lag
+		}
+		switch {
+		case src.Syncing:
+			st.State = "syncing"
+		case src.LastError != "":
+			st.State = "failing"
+		case src.LastSyncAt == nil:
+			st.State = "never"
+		case src.Kind != "push" && now.Sub(*src.LastSyncAt) > 3*interval:
+			st.State = "stale"
+		default:
+			st.State = "ok"
+		}
+		if a != nil {
+			if runs, err := a.SyncRuns(ctx, c.tenant, src.ID, 1); err == nil && len(runs) > 0 {
+				st.LastRun = &runs[0]
+			}
+		}
+		out = append(out, st)
+	}
+	index := map[string]any{"name": s.Engine.Index.Name()}
+	if _, mirrored := s.Engine.Index.(search.Mirror); mirrored {
+		if ob, ok := s.Engine.Store.(store.Outbox); ok {
+			if n, err := ob.OutboxLen(ctx); err == nil {
+				index["pending_documents"] = n
+			}
+		}
+		if f, ok := s.Engine.Store.(interface {
+			OutboxFailed(context.Context) (int64, error)
+		}); ok {
+			if n, err := f.OutboxFailed(ctx); err == nil {
+				index["failed_documents"] = n
+			}
+		}
+	}
+	resp := map[string]any{"sources": out, "index": index, "embedder": s.Engine.Embedder.Model()}
+	if a != nil && s.searchLog != nil {
+		day, err := a.SearchLog(ctx, c.tenant, now.Add(-24*time.Hour), 10000)
+		if err == nil {
+			empty, slow := 0, 0
+			for _, e := range day {
+				if e.Results == 0 {
+					empty++
+				}
+				if e.TookMS > 1000 {
+					slow++
+				}
+			}
+			resp["searches_24h"] = map[string]int{"total": len(day), "no_results": empty, "over_1s": slow}
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
+	return nil
+}

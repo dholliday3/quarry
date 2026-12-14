@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -601,4 +602,97 @@ func TestTokensLimitedToSources(t *testing.T) {
 	if !found {
 		t.Errorf("token listing lacks the scope: %v", tokens.Tokens)
 	}
+}
+
+func TestStatusAndSearchLog(t *testing.T) {
+	en := newEnv(t)
+	// A second server over the same store, with the search log on.
+	sec, err := secrets.New(en.e.Store, testKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(New(Deps{Engine: en.e, Runner: en.runner, Secrets: sec, Log: slogTo(io.Discard), Tenant: testenv.Tenant, SearchLogDays: 1}))
+	t.Cleanup(srv.Close)
+	logged := *en
+	logged.url = srv.URL
+
+	var src struct{ ID string }
+	logged.must(logged.do("POST", "/v1/sources", en.admin, nil, map[string]any{"kind": "fake", "name": "scope"}), 201, &src)
+	if _, err := en.runner.SyncOnce(context.Background(), mustSource(t, en, src.ID)); err != nil {
+		t.Fatal(err)
+	}
+	var runs struct{ Runs []store.SyncRun }
+	logged.must(logged.do("GET", "/v1/sources/"+src.ID+"/runs", en.admin, nil, nil), 200, &runs)
+	if len(runs.Runs) != 1 || runs.Runs[0].Upserted != 1 || runs.Runs[0].Error != "" {
+		t.Fatalf("runs: %+v", runs.Runs)
+	}
+	if r := logged.do("GET", "/v1/sources/"+src.ID+"/runs", en.service, nil, nil); r.status != 403 {
+		t.Errorf("runs as a service token: %d", r.status)
+	}
+
+	logged.must(logged.do("POST", "/v1/search", en.service, map[string]string{PrincipalHeader: "cfo@acme.com"},
+		map[string]any{"query": "telescope", "authors": []string{"nobody"}}), 200, nil)
+	logged.call(en.service, "", "search", map[string]any{"query": "payroll"})
+	var log struct {
+		Searches []store.SearchEntry
+		Logging  bool
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		logged.must(logged.do("GET", "/v1/search-log", en.admin, nil, nil), 200, &log)
+		if len(log.Searches) == 2 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !log.Logging || len(log.Searches) != 2 {
+		t.Fatalf("search log: %+v", log)
+	}
+	byVia := map[string]store.SearchEntry{}
+	for _, e := range log.Searches {
+		byVia[e.Via] = e
+	}
+	if a := byVia["api"]; a.Query != "telescope" || a.Principal != "cfo@acme.com" || a.Results != 0 || !strings.Contains(a.Filters, "nobody") {
+		t.Errorf("api entry: %+v", a)
+	}
+	if m := byVia["mcp"]; m.Query != "payroll" || m.Results == 0 {
+		t.Errorf("mcp entry: %+v", m)
+	}
+
+	var status struct {
+		Sources []struct {
+			ID, State string
+			Documents int64
+			LastRun   *store.SyncRun `json:"last_run"`
+		}
+		Index       map[string]any
+		Searches24h map[string]int `json:"searches_24h"`
+	}
+	logged.must(logged.do("GET", "/v1/status", en.admin, nil, nil), 200, &status)
+	found := false
+	for _, s := range status.Sources {
+		if s.ID == src.ID {
+			found = true
+			if s.State != "ok" || s.Documents != 1 || s.LastRun == nil {
+				t.Errorf("source status: %+v", s)
+			}
+		}
+	}
+	if !found || status.Index["name"] == nil || status.Searches24h["total"] != 2 || status.Searches24h["no_results"] != 1 {
+		t.Errorf("status: %+v", status)
+	}
+	// The default server keeps no log.
+	en.must(en.do("GET", "/v1/search-log", en.admin, nil, nil), 200, &log)
+	if log.Logging {
+		t.Error("logging without SearchLogDays")
+	}
+}
+
+func mustSource(t *testing.T, en *env, id string) model.Source {
+	t.Helper()
+	src, err := en.e.Store.GetSource(context.Background(), testenv.Tenant, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return src
 }

@@ -53,6 +53,7 @@ func Run(t *testing.T, f Factory) {
 		{"WriteAfterEndSyncIsFenced", writeAfterEndSync},
 		{"SetACLStaysInTenant", setACLStaysInTenant},
 		{"Records", records},
+		{"SyncHistoryAndSearchLog", activity},
 		{"ContentModeIsKept", contentModeIsKept},
 		{"FailedSourcesBackOff", failedSourcesBackOff},
 		{"ConcurrentSearchAndWrites", concurrentSearchAndWrites},
@@ -380,6 +381,62 @@ func recencyBoost(t *testing.T, e *engine.Engine) {
 		if len(plain) != 2 || plain[0].Score == rs[0].Score {
 			t.Errorf("%s: no boost asked, but scores look boosted: %v", mode, plain)
 		}
+	}
+}
+
+func activity(t *testing.T, e *engine.Engine) {
+	a, ok := e.Store.(store.Activity)
+	if !ok {
+		t.Fatal("the backend keeps no sync history or search log")
+	}
+	ctx := context.Background()
+	src := source(t, e, "hist")
+	base := time.Now().Add(-time.Hour).Truncate(time.Millisecond)
+	for i := range store.KeepSyncRuns + 5 {
+		r := store.SyncRun{SourceID: src.ID, Started: base.Add(time.Duration(i) * time.Minute), Upserted: i}
+		r.Finished = r.Started.Add(time.Second)
+		if i == store.KeepSyncRuns+4 {
+			r.Error = "boom"
+		}
+		if err := a.RecordSyncRun(ctx, Tenant, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runs, err := a.SyncRuns(ctx, Tenant, src.ID, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != store.KeepSyncRuns || runs[0].Error != "boom" || runs[0].Upserted != store.KeepSyncRuns+4 {
+		t.Fatalf("history: %d runs, newest %+v", len(runs), runs[0])
+	}
+	if !runs[0].Finished.Equal(base.Add(time.Duration(store.KeepSyncRuns+4)*time.Minute + time.Second)) {
+		t.Errorf("finished at %v", runs[0].Finished)
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	err = a.LogSearches(ctx, Tenant, []store.SearchEntry{
+		{At: old, TokenID: "tok_1", Via: "api", Query: "old", Mode: "hybrid"},
+		{At: time.Now(), TokenID: "tok_1", Principal: "ana@example.com", Via: "mcp", Query: "new", Mode: "keyword",
+			Filters: `{"authors":["ana"]}`, Results: 3, TookMS: 12},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := a.SearchLog(ctx, Tenant, time.Now().Add(-24*time.Hour), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Query != "new" || got[0].Principal != "ana@example.com" || got[0].Results != 3 || got[0].Filters == "" {
+		t.Fatalf("log: %+v", got)
+	}
+	if n, err := a.PruneSearchLog(ctx, time.Now().Add(-24*time.Hour)); err != nil || n != 1 {
+		t.Fatalf("pruned %d, %v", n, err)
+	}
+	// Deleting a source takes its history with it.
+	if err := e.Store.DeleteSource(ctx, Tenant, src.ID); err != nil {
+		t.Fatal(err)
+	}
+	if runs, _ := a.SyncRuns(ctx, Tenant, src.ID, 10); len(runs) != 0 {
+		t.Errorf("history outlived its source: %d", len(runs))
 	}
 }
 

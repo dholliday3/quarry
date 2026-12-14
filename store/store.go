@@ -201,6 +201,38 @@ BEGIN
 	END IF;
 END $$;
 
+-- The last runs of each source, for status pages.
+CREATE TABLE IF NOT EXISTS sync_runs (
+	id          bigserial PRIMARY KEY,
+	tenant_id   text NOT NULL REFERENCES tenants ON DELETE CASCADE,
+	source_id   text NOT NULL REFERENCES sources ON DELETE CASCADE,
+	started_at  timestamptz NOT NULL,
+	finished_at timestamptz NOT NULL,
+	error       text NOT NULL DEFAULT '',
+	batches     int NOT NULL DEFAULT 0,
+	upserted    int NOT NULL DEFAULT 0,
+	unchanged   int NOT NULL DEFAULT 0,
+	deleted     int NOT NULL DEFAULT 0,
+	failed      int NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS sync_runs_source ON sync_runs (source_id, finished_at DESC);
+
+-- Searches, kept for QUARRY_SEARCH_LOG_DAYS when the log is on.
+CREATE TABLE IF NOT EXISTS search_log (
+	id        bigserial PRIMARY KEY,
+	tenant_id text NOT NULL REFERENCES tenants ON DELETE CASCADE,
+	at        timestamptz NOT NULL,
+	token_id  text NOT NULL DEFAULT '',
+	principal text NOT NULL DEFAULT '',
+	via       text NOT NULL DEFAULT '',
+	query     text NOT NULL,
+	mode      text NOT NULL DEFAULT '',
+	filters   text NOT NULL DEFAULT '',
+	results   int NOT NULL DEFAULT 0,
+	took_ms   bigint NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS search_log_at ON search_log (tenant_id, at DESC);
+
 CREATE TABLE IF NOT EXISTS group_members (
 	tenant_id text NOT NULL REFERENCES tenants ON DELETE CASCADE,
 	source_id text NOT NULL REFERENCES sources ON DELETE CASCADE,

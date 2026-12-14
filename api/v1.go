@@ -94,10 +94,12 @@ func (s *server) search(w http.ResponseWriter, r *http.Request, c *caller) error
 	if req.SourceIDs, err = s.resolveSources(r.Context(), c, req.SourceIDs); err != nil {
 		return err
 	}
+	start := time.Now()
 	results, err := s.Engine.Search(r.Context(), c.tenant, c.principal, req)
 	if err != nil {
 		return err
 	}
+	s.logSearch(c, "api", req, len(results), start)
 	writeJSON(w, http.StatusOK, map[string]any{"results": results})
 	return nil
 }

@@ -32,6 +32,7 @@ import (
 	"github.com/dholliday3/quarry/engine"
 	"github.com/dholliday3/quarry/model"
 	"github.com/dholliday3/quarry/secrets"
+	"github.com/dholliday3/quarry/store"
 	"github.com/dholliday3/quarry/syncer"
 )
 
@@ -60,10 +61,14 @@ type Deps struct {
 	// MaxBody limits request bodies; 0 means DefaultMaxBody. /oc/memory
 	// always allows 64 KiB.
 	MaxBody int64
+	// SearchLogDays keeps a log of searches this many days, when the store
+	// keeps one; 0 keeps none.
+	SearchLogDays int
 }
 
 type server struct {
 	Deps
+	searchLog *searchLogger
 }
 
 // New returns the HTTP handler for every route.
@@ -81,6 +86,9 @@ func New(d Deps) http.Handler {
 		d.MaxBody = DefaultMaxBody
 	}
 	s := &server{Deps: d}
+	if a, ok := d.Engine.Store.(store.Activity); ok && d.SearchLogDays > 0 {
+		s.searchLog = newSearchLogger(a, time.Duration(d.SearchLogDays)*24*time.Hour, d.Log)
+	}
 	mux := http.NewServeMux()
 
 	all := []model.TokenKind{model.Admin, model.Service, model.User}
@@ -97,6 +105,9 @@ func New(d Deps) http.Handler {
 	s.route(mux, "DELETE /v1/sources/{id}", admin, s.deleteSource)
 	s.route(mux, "POST /v1/sources/{id}/sync", admin, s.syncSource)
 	s.routeWith(mux, "POST /v1/sources/{id}/documents", []model.TokenKind{model.Admin, model.Connector}, s.MaxBody, pushTimeout, s.push)
+	s.route(mux, "GET /v1/sources/{id}/runs", admin, s.sourceRuns)
+	s.route(mux, "GET /v1/status", admin, s.status)
+	s.route(mux, "GET /v1/search-log", admin, s.listSearchLog)
 	s.route(mux, "PUT /v1/principals/{email}", admin, s.putPrincipal)
 	s.route(mux, "GET /v1/tokens", admin, s.listTokens)
 	s.route(mux, "POST /v1/tokens", admin, s.createToken)

@@ -171,7 +171,8 @@ func serve(ctx context.Context) error {
 	defer a.store.Close()
 	srv := &http.Server{
 		Addr:              a.cfg.Addr,
-		Handler:           api.New(api.Deps{Engine: a.engine, Runner: a.runner, Secrets: a.secrets, Log: a.log, Tenant: a.cfg.Tenant}),
+		Handler:           api.New(api.Deps{Engine: a.engine, Runner: a.runner, Secrets: a.secrets, Log: a.log, Tenant: a.cfg.Tenant,
+			SearchLogDays: a.cfg.SearchLogDays}),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       2 * time.Minute,
 		WriteTimeout:      6 * time.Minute,

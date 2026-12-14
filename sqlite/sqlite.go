@@ -315,6 +315,36 @@ CREATE TRIGGER IF NOT EXISTS passages_fts_delete AFTER DELETE ON passages BEGIN
 	DELETE FROM passages_fts WHERE rowid = old.id;
 END;
 
+CREATE TABLE IF NOT EXISTS sync_runs (
+	id          INTEGER PRIMARY KEY,
+	tenant_id   TEXT NOT NULL REFERENCES tenants ON DELETE CASCADE,
+	source_id   TEXT NOT NULL REFERENCES sources ON DELETE CASCADE,
+	started_at  INTEGER NOT NULL,
+	finished_at INTEGER NOT NULL,
+	error       TEXT NOT NULL DEFAULT '',
+	batches     INTEGER NOT NULL DEFAULT 0,
+	upserted    INTEGER NOT NULL DEFAULT 0,
+	unchanged   INTEGER NOT NULL DEFAULT 0,
+	deleted     INTEGER NOT NULL DEFAULT 0,
+	failed      INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS sync_runs_source ON sync_runs (source_id, finished_at DESC);
+
+CREATE TABLE IF NOT EXISTS search_log (
+	id        INTEGER PRIMARY KEY,
+	tenant_id TEXT NOT NULL REFERENCES tenants ON DELETE CASCADE,
+	at        INTEGER NOT NULL,
+	token_id  TEXT NOT NULL DEFAULT '',
+	principal TEXT NOT NULL DEFAULT '',
+	via       TEXT NOT NULL DEFAULT '',
+	query     TEXT NOT NULL,
+	mode      TEXT NOT NULL DEFAULT '',
+	filters   TEXT NOT NULL DEFAULT '',
+	results   INTEGER NOT NULL DEFAULT 0,
+	took_ms   INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS search_log_at ON search_log (tenant_id, at DESC);
+
 CREATE TABLE IF NOT EXISTS group_members (
 	tenant_id TEXT NOT NULL REFERENCES tenants ON DELETE CASCADE,
 	source_id TEXT NOT NULL REFERENCES sources ON DELETE CASCADE,
