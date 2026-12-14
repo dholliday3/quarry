@@ -16,7 +16,7 @@ concurrency:
 jobs:
   bench:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
@@ -41,7 +41,7 @@ jobs:
     env:
       QUARRY_BENCH_DATABASE_URL: postgres://quarry:quarry@localhost:5432/quarry?sslmode=disable
       TS: -typesense-url http://localhost:8108 -typesense-key quarry
-      EMBED: -embedder openai -embed-url http://localhost:8080/v1 -embed-model BAAI/bge-small-en-v1.5
+      EMBED: -embedder openai -embed-url http://localhost:8080/v1 -embed-model BAAI/bge-small-en-v1.5 -embed-cache bench/embed-cache
       # bge models expect this before queries, not passages.
       QUERY_PREFIX: "Represent this sentence for searching relevant passages: "
     steps:
@@ -57,6 +57,14 @@ jobs:
         with:
           path: bench/data
           key: beir-v1
+      # Vectors are kept between runs and shared by both backends, so only
+      # new or changed passages are embedded; the first run takes about an
+      # hour on CI's CPUs, later ones minutes.
+      - uses: actions/cache@v4
+        with:
+          path: bench/embed-cache
+          key: embed-bge-small-${{ matrix.backend }}-${{ github.run_id }}
+          restore-keys: embed-bge-small-
       - run: bench/fetch-beir.sh scifact nfcorpus fiqa
       - run: go build -o quarry-bench ./cmd/quarry-bench
       - name: BEIR SciFact, NFCorpus and FiQA

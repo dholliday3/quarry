@@ -88,6 +88,7 @@ type runFlags struct {
 	embedder                               string
 	hashDims                               int
 	embedURL, embedModel, embedKey         string
+	embedCache                             string
 	queryPrefix, passagePrefix             string
 	contentMode, modes                     string
 	k, concurrency, warmup, workers, batch int
@@ -124,6 +125,7 @@ func parseRun(args []string, stderr io.Writer) (*runFlags, *flag.FlagSet, error)
 	fs.StringVar(&f.embedURL, "embed-url", env("QUARRY_BENCH_EMBED_URL", ""), "embeddings base url; POST {url}/embeddings (QUARRY_BENCH_EMBED_URL)")
 	fs.StringVar(&f.embedModel, "embed-model", env("QUARRY_BENCH_EMBED_MODEL", ""), "embedding model name (QUARRY_BENCH_EMBED_MODEL)")
 	fs.StringVar(&f.embedKey, "embed-key", "", "embeddings API key (default QUARRY_BENCH_EMBED_KEY)")
+	fs.StringVar(&f.embedCache, "embed-cache", "", "folder that keeps model vectors between runs (openai embedder only)")
 	fs.StringVar(&f.queryPrefix, "query-prefix", "", `prefix for queries, such as "query: " for E5 models`)
 	fs.StringVar(&f.passagePrefix, "passage-prefix", "", `prefix for passages, such as "passage: " for E5 models`)
 	fs.StringVar(&f.contentMode, "content-mode", "full", "full or index_only")
@@ -192,8 +194,16 @@ func (f *runFlags) embedderOf() (embed.Embedder, string, error) {
 		if f.embedURL == "" || f.embedModel == "" {
 			return nil, "", errors.New("-embedder openai needs -embed-url and -embed-model")
 		}
-		return &embed.OpenAI{BaseURL: f.embedURL, Name: f.embedModel, APIKey: f.embedKey,
-			QueryPrefix: f.queryPrefix, PassagePrefix: f.passagePrefix}, "model", nil
+		var e embed.Embedder = &embed.OpenAI{BaseURL: f.embedURL, Name: f.embedModel, APIKey: f.embedKey,
+			QueryPrefix: f.queryPrefix, PassagePrefix: f.passagePrefix}
+		if f.embedCache != "" {
+			c, err := bench.OpenEmbedCache(e, f.embedCache)
+			if err != nil {
+				return nil, "", err
+			}
+			e = c
+		}
+		return e, "model", nil
 	}
 	return nil, "", fmt.Errorf("-embedder must be hash or openai, not %q", f.embedder)
 }
@@ -235,6 +245,10 @@ func runBench(ctx context.Context, args []string, stdout, stderr io.Writer) (int
 	emb, kind, err := f.embedderOf()
 	if err != nil {
 		return exitError, err
+	}
+	if c, ok := emb.(*bench.CachedEmbedder); ok {
+		// Keep what was embedded even when the run fails later.
+		defer c.Close()
 	}
 	modes, err := parseModes(f.modes)
 	if err != nil {
