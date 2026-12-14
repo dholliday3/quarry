@@ -1,6 +1,9 @@
 package search
 
-import "testing"
+import (
+	"math"
+	"testing"
+)
 
 func TestFuseScores(t *testing.T) {
 	kw := []Hit{{PassageID: 1, Score: 12}, {PassageID: 2, Score: 11.9}, {PassageID: 3, Score: 2}}
@@ -21,6 +24,12 @@ func TestFuseScores(t *testing.T) {
 	flat := FuseScores([]Hit{{PassageID: 5, Score: 3}, {PassageID: 6, Score: 3}}, nil, 0.5)
 	if flat[0].Score != 0.5 || flat[1].Score != 0.5 {
 		t.Errorf("equal scores: %+v", flat)
+	}
+	nan := FuseScores(kw, []Hit{{PassageID: 9, Score: math.NaN()}, {PassageID: 4, Score: 0.5}}, 0.5)
+	for _, h := range nan {
+		if math.IsNaN(h.Score) || h.PassageID == 9 {
+			t.Fatalf("a NaN score leaked through: %+v", nan)
+		}
 	}
 	if v := FuseScores(kw, vec, 1); v[0].PassageID != 3 {
 		t.Errorf("vector only: %v", ids(v))

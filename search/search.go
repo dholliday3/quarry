@@ -6,6 +6,7 @@ package search
 import (
 	"context"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 )
@@ -44,7 +45,8 @@ type Query struct {
 	Mode    Mode
 	// Fusion is how a hybrid search merges its keyword and vector lists:
 	// FuseScore (the default) or FuseRank. Alpha is the vector list's weight
-	// in FuseScore, from 0 to 1; 0 means DefaultAlpha.
+	// in FuseScore, above 0 and at most 1; 0 means DefaultAlpha. (A
+	// keyword-only search is Mode Keyword.)
 	Fusion Fusion
 	Alpha  float64
 }
@@ -186,11 +188,22 @@ func FuseScores(kw, vec []Hit, alpha float64) []Hit {
 		if len(list) == 0 {
 			return
 		}
-		lo, hi := list[0].Score, list[0].Score
+		// A non-finite score (pgvector's NaN for a zero vector) would make
+		// every scaled score NaN; such hits are left out.
+		finite := list[:0:0]
 		for _, h := range list {
+			if !math.IsNaN(h.Score) && !math.IsInf(h.Score, 0) {
+				finite = append(finite, h)
+			}
+		}
+		if len(finite) == 0 {
+			return
+		}
+		lo, hi := finite[0].Score, finite[0].Score
+		for _, h := range finite {
 			lo, hi = min(lo, h.Score), max(hi, h.Score)
 		}
-		for _, h := range list {
+		for _, h := range finite {
 			norm := 1.0
 			if hi > lo {
 				norm = (h.Score - lo) / (hi - lo)

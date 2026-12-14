@@ -99,6 +99,9 @@ func FromEnv() (Config, error) {
 	if err != nil {
 		return c, err
 	}
+	if ttl < 0 || c.QueryCacheSize < 0 {
+		return c, fmt.Errorf("QUARRY_QUERY_CACHE_SIZE and QUARRY_QUERY_CACHE_TTL_SECS must be 0 or more")
+	}
 	c.QueryCacheTTL = time.Duration(ttl) * time.Second
 	c.Fusion = os.Getenv("QUARRY_FUSION")
 	if c.HybridAlpha, err = floatEnv("QUARRY_HYBRID_ALPHA", 0.5); err != nil {

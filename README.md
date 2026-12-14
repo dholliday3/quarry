@@ -109,7 +109,7 @@ and another only engineering.
 | `QUARRY_EMBEDDINGS_QUERY_PREFIX`, `_PASSAGE_PREFIX` | | For models that expect them. |
 | `QUARRY_EMBEDDINGS_CONCURRENCY` | 4 | Embedding requests in flight per batch being indexed, so up to this times `QUARRY_SYNC_WORKERS` at once. Raise it for a hosted API with high rate limits; set 1 for a small local model. |
 | `QUARRY_FUSION`, `QUARRY_HYBRID_ALPHA` | `score`, 0.5 | How hybrid search merges keyword and vector results: `score` scales each list's scores to 0..1 and adds them, the vector list weighted by alpha (Onyx's method); `rrf` uses rank positions only. Responses carry ranks either way, never raw scores. |
-| `QUARRY_QUERY_CACHE_SIZE`, `QUARRY_QUERY_CACHE_TTL_SECS` | 2000, 3600 | Query embeddings kept in memory, so a repeated search skips the model. 0 turns the cache off. |
+| `QUARRY_QUERY_CACHE_SIZE`, `QUARRY_QUERY_CACHE_TTL_SECS` | 2000, 3600 | Query embeddings kept in memory, so a repeated search skips the model. A size of 0 turns the cache off; a TTL of 0 keeps entries until they're pushed out. |
 | `QUARRY_MIN_SIMILARITY` | 0 (0.15 for the hash embedder) | Drop weaker vector matches. |
 | `QUARRY_SEARCH_REQUIRE_BM25` | `false` | Refuse to start without pg_search. |
 | `QUARRY_RERANK_PROVIDER`, `_KEY`, `_MODEL`, `_URL` | | `cohere`, `voyage` or `jina`. |

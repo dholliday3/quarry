@@ -320,7 +320,7 @@ func (ix *Index) vector(ctx context.Context, q search.Query, n int) ([]search.Hi
 				FROM passages
 				WHERE dims = %[1]d AND model = $2 AND tenant_id = $3 AND acl && $4%[3]s
 				ORDER BY embedding::%[2]s(%[1]d) <=> $1::vector::%[2]s(%[1]d) LIMIT $5
-			) t WHERE 1 - distance >= $6 ORDER BY distance`, dims, vectorType(dims, ix.halfvec), filter)
+			) t WHERE 1 - distance >= $6 AND distance = distance ORDER BY distance`, dims, vectorType(dims, ix.halfvec), filter)
 		var err error
 		hits, err = collect(tx.Query(ctx, sql, args...))
 		return err

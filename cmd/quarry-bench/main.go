@@ -276,6 +276,9 @@ func runBench(ctx context.Context, args []string, stdout, stderr io.Writer) (int
 	if err != nil {
 		return exitError, err
 	}
+	if f.alpha <= 0 || f.alpha > 1 {
+		return exitError, errors.New("-alpha must be above 0 and at most 1")
+	}
 	cfg := bench.Config{
 		Label: f.label, Dataset: ds, Synth: synth,
 		Backend: f.backend, PGURL: f.pgURL, Isolate: f.isolate, SQLitePath: f.sqlitePath, RequireBM25: f.requireBM25, Keep: f.keep,

@@ -3,6 +3,7 @@ package embed
 import (
 	"container/list"
 	"context"
+	"crypto/sha256"
 	"sync"
 	"time"
 )
@@ -28,8 +29,13 @@ type cached struct {
 	at  time.Time
 }
 
+// maxCachedQuery is the longest query text cached; longer ones are rare,
+// and keying on them would let a few hold a lot of memory.
+const maxCachedQuery = 4096
+
 // CacheQueries wraps e with a cache of up to size query embeddings, each
-// kept up to ttl. A size of 0 or less returns e as it is.
+// kept up to ttl (0: until pushed out). A size of 0 or less returns e as it
+// is.
 func CacheQueries(e Embedder, size int, ttl time.Duration) Embedder {
 	if size <= 0 {
 		return e
@@ -39,7 +45,11 @@ func CacheQueries(e Embedder, size int, ttl time.Duration) Embedder {
 
 // EmbedQuery implements Embedder.
 func (c *QueryCache) EmbedQuery(ctx context.Context, text string) ([]float32, error) {
-	key := c.Model() + "\x00" + text
+	if len(text) > maxCachedQuery {
+		return c.Embedder.EmbedQuery(ctx, text)
+	}
+	sum := sha256.Sum256([]byte(c.Model() + "\x00" + text))
+	key := string(sum[:])
 	c.mu.Lock()
 	if el, ok := c.items[key]; ok {
 		e := el.Value.(*cached)
