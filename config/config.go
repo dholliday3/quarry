@@ -98,6 +98,11 @@ func (c Config) validate() error {
 	if c.DatabaseURL == "" {
 		return fmt.Errorf("QUARRY_DATABASE_URL is required")
 	}
+	// Typesense was removed; an install still asking for it should hear so
+	// rather than quietly search in Postgres.
+	if s := os.Getenv("QUARRY_SEARCH"); s != "" && s != "postgres" {
+		return fmt.Errorf("QUARRY_SEARCH=%s is no longer supported: Quarry searches in Postgres only; unset QUARRY_SEARCH and the QUARRY_TYPESENSE_* settings", s)
+	}
 	if (c.EmbeddingsURL == "") != (c.EmbeddingsModel == "") {
 		return fmt.Errorf("set both QUARRY_EMBEDDINGS_URL and QUARRY_EMBEDDINGS_MODEL, or neither for the offline hashing embedder")
 	}
