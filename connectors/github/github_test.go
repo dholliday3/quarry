@@ -13,6 +13,7 @@ import (
 	"github.com/dholliday3/quarry/acl"
 	"github.com/dholliday3/quarry/connector"
 	"github.com/dholliday3/quarry/connector/conformance"
+	"github.com/dholliday3/quarry/internal/connutil"
 )
 
 // mutable is a world a test changes between runs.
@@ -230,7 +231,10 @@ func TestRateLimitIsWaitedOut(t *testing.T) {
 	c := f.connector(t, nil)
 	var waited []time.Duration
 	// go-github refuses requests itself until the reset, so really wait.
-	c.sleep = func(ctx context.Context, d time.Duration) error { waited = append(waited, d); return sleepCtx(ctx, d) }
+	c.sleep = func(ctx context.Context, d time.Duration) error {
+		waited = append(waited, d)
+		return connutil.Sleep(ctx, d)
+	}
 	f.rateLimitOnce.Store(true)
 	sink := conformance.NewSink()
 	runAll(t, c, sink, "")

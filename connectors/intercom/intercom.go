@@ -55,6 +55,7 @@ import (
 
 	"github.com/dholliday3/quarry/acl"
 	"github.com/dholliday3/quarry/connector"
+	"github.com/dholliday3/quarry/internal/connutil"
 	"github.com/dholliday3/quarry/parse"
 )
 
@@ -108,13 +109,6 @@ type admin struct{ name, email string }
 
 const (
 	defaultPerPage = 150
-	// maxWait is the longest a rate limit is waited out; a longer wait
-	// fails the run, which is retried later.
-	maxWait = 15 * time.Minute
-	// overlap is how far back each read reaches before the last one.
-	overlap = 2 * time.Minute
-	// maxRunAge restarts a run that has gone on this long.
-	maxRunAge = 48 * time.Hour
 )
 
 // maxCarry caps the ids kept from one creation second across pages of a
@@ -140,7 +134,7 @@ func New(config json.RawMessage, env connector.Env) (connector.Connector, error)
 		return nil, fmt.Errorf("intercom source config: region is us, eu or au, not %q", cfg.Region)
 	}
 	c := &Connector{token: strings.TrimSpace(cfg.Token), app: r.app, conversations: true, articles: true,
-		reconcile: 24 * time.Hour, log: env.Log, now: time.Now, sleep: sleepCtx, perPage: defaultPerPage}
+		reconcile: 24 * time.Hour, log: env.Log, now: time.Now, sleep: connutil.Sleep, perPage: defaultPerPage}
 	if cfg.Conversations != nil {
 		c.conversations = *cfg.Conversations
 	}
@@ -184,17 +178,6 @@ func New(config json.RawMessage, env connector.Env) (connector.Connector, error)
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	c.http = &hc
 	return c, nil
-}
-
-func sleepCtx(ctx context.Context, d time.Duration) error {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
-	}
 }
 
 // WorkspaceGroup is the token of a workspace's teammates.
@@ -281,7 +264,7 @@ func (c *Connector) NextBatch(ctx context.Context, cursor string) (connector.Bat
 			return connector.Batch{}, fmt.Errorf("intercom: bad cursor: %w", err)
 		}
 	}
-	if st.Phase != "" && st.Started != 0 && c.now().Sub(time.Unix(st.Started, 0)) > maxRunAge {
+	if st.Phase != "" && st.Started != 0 && c.now().Sub(time.Unix(st.Started, 0)) > connutil.MaxRunAge {
 		c.log.Warn("intercom: a run went on too long; starting again")
 		st.Phase = ""
 	}
@@ -423,7 +406,7 @@ func (c *Connector) start(ctx context.Context, st *cursorState) ([]connector.Eve
 	st.From, st.Carry, st.SkipSec, st.Page, st.Keep = convPrefix, nil, 0, 1, nil
 	st.Fresh = st.Since == 0
 	if st.Since > 0 {
-		st.Window = st.Since - int64(overlap/time.Second)
+		st.Window = st.Since - int64(connutil.Overlap/time.Second)
 	}
 	c.advance(st, "")
 	return events, nil
@@ -582,7 +565,7 @@ func (c *Connector) changed(ctx context.Context, st *cursorState) ([]connector.E
 			st.Since = st.Newest
 		}
 		// Only what the next run's overlap reaches needs remembering.
-		floor := st.Since - int64(overlap/time.Second)
+		floor := st.Since - int64(connutil.Overlap/time.Second)
 		for id, t := range st.Recent {
 			if t < floor {
 				delete(st.Recent, id)
@@ -595,7 +578,7 @@ func (c *Connector) changed(ctx context.Context, st *cursorState) ([]connector.E
 	// Nothing below the window is asked for again this run, and the next
 	// run reaches back only from Since, which is past the window.
 	for id, t := range st.Recent {
-		if t < st.Window-int64(overlap/time.Second)-1 {
+		if t < st.Window-int64(connutil.Overlap/time.Second)-1 {
 			delete(st.Recent, id)
 		}
 	}
@@ -813,7 +796,7 @@ func (c *Connector) articleStep(ctx context.Context, st *cursorState) ([]connect
 	if err := c.do(ctx, http.MethodGet, path, nil, &list); err != nil {
 		return nil, err
 	}
-	floor := st.ArticlesSince - int64(overlap/time.Second)
+	floor := st.ArticlesSince - int64(connutil.Overlap/time.Second)
 	var events []connector.Event
 	for _, a := range list.Data {
 		if a.ID == "" {
@@ -998,7 +981,7 @@ func (e *errStatus) Error() string {
 }
 
 // do sends one API request and decodes the answer into out, waiting out
-// rate limits (up to maxWait) and retrying server errors a few times. A
+// rate limits (up to connutil.MaxWait) and retrying server errors a few times. A
 // missing item is connector.ErrGone.
 func (c *Connector) do(ctx context.Context, method, path string, body, out any) error {
 	var payload []byte
@@ -1060,11 +1043,8 @@ func (c *Connector) do(ctx context.Context, method, path string, body, out any) 
 		default:
 			return fmt.Errorf("intercom: %s: %w", path, &errStatus{resp.StatusCode, string(data)})
 		}
-		if wait > maxWait || attempt >= 6 {
-			return fmt.Errorf("intercom: rate limited for %s; the run will be retried: %w", wait.Round(time.Second), &errStatus{resp.StatusCode, string(data)})
-		}
-		c.log.Info("intercom: waiting before retrying", "wait", wait.Round(time.Second), "status", resp.StatusCode)
-		if err := c.sleep(ctx, max(wait, 0)); err != nil {
+		r := connutil.Retry{Name: "intercom", Log: c.log, Sleep: c.sleep}
+		if err := r.Wait(ctx, attempt, wait, &errStatus{resp.StatusCode, string(data)}, "status", resp.StatusCode); err != nil {
 			return err
 		}
 	}
