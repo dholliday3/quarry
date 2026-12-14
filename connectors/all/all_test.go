@@ -11,7 +11,7 @@ import (
 func TestRegister(t *testing.T) {
 	r := connector.NewRegistry()
 	Register(r)
-	if got := strings.Join(r.Kinds(), ","); got != "files,github,google_drive,google_groups,push,slack" {
+	if got := strings.Join(r.Kinds(), ","); got != "files,github,google_drive,google_groups,intercom,push,slack" {
 		t.Fatalf("kinds %s", got)
 	}
 	root := t.TempDir()

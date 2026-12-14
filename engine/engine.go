@@ -57,6 +57,7 @@ var builtinNamespaces = map[string][]string{
 	"google_drive":  {"google"},
 	"google_groups": {"google"},
 	"github":        {"github"},
+	"intercom":      {"intercom"},
 }
 
 // MayDefineGroup reports whether src may set the members of group. A
@@ -198,6 +199,7 @@ var sourceLabels = map[string]string{
 	"google_drive": "Google Drive",
 	"slack":        "Slack",
 	"github":       "GitHub",
+	"intercom":     "Intercom",
 }
 
 // passagesFor splits a document into passages, and returns with them the
