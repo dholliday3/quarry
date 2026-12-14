@@ -647,9 +647,10 @@ func (c *Connector) listed(ctx context.Context, st *cursorState, repo runRepo, k
 		st.Seen.each(func(n int) { keep = append(keep, ExternalID(c.owner, repo.Name, n)) })
 		events = append(events, connector.RetainRange{From: key + "#", To: key + "$", Keep: keep})
 		st.Known[key] = st.Listed
-		if since == "" {
-			// Everything was read: the next run starts from when this
-			// listing began.
+		if st.From > since {
+			// Everything updated before this listing began was read, so
+			// the next run starts from then. Not from Newest: an issue
+			// updated meanwhile on a page already read is not in it.
 			st.Since[key] = st.From
 		}
 	} else if st.Newest > since {

@@ -294,3 +294,38 @@ func TestConfigIsChecked(t *testing.T) {
 		}
 	}
 }
+
+// A reconciling run moves the point the next run reads from, as a normal
+// run does; otherwise every run after it reads again everything updated
+// since the last normal run.
+func TestReconcilingRunAdvancesSince(t *testing.T) {
+	base := time.Now().Unix() - 3600
+	m := newWorld(base)
+	f := newFake(t, m.get)
+	c := f.connector(t, map[string]any{"reconcile_hours": 24})
+	sink := conformance.NewSink()
+	_, cur := runAll(t, c, sink, "")
+	var st cursorState
+	if err := json.Unmarshal([]byte(cur), &st); err != nil {
+		t.Fatal(err)
+	}
+	old := "2020-01-01T00:00:00Z"
+	for key := range st.Since {
+		st.Since[key] = old
+	}
+	st.LastFull = 0 // the next run reconciles
+	b, _ := json.Marshal(st)
+	_, cur = runAll(t, c, sink, string(b))
+	st = cursorState{}
+	if err := json.Unmarshal([]byte(cur), &st); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Since) == 0 {
+		t.Fatal("no repository in the cursor")
+	}
+	for key, since := range st.Since {
+		if since <= old {
+			t.Errorf("%s: a reconciling run left Since at %s", key, since)
+		}
+	}
+}
