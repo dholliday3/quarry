@@ -132,6 +132,10 @@ func (c *CachedEmbedder) EmbedPassages(ctx context.Context, texts []string) ([][
 			return nil, err
 		}
 	}
+	// Flush every batch, so vectors survive a run that is stopped or killed.
+	if err := c.w.Flush(); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 
