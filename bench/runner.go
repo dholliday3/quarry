@@ -21,6 +21,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/dholliday3/quarry/acl"
+	"github.com/dholliday3/quarry/assist"
 	"github.com/dholliday3/quarry/connector"
 	"github.com/dholliday3/quarry/embed"
 	"github.com/dholliday3/quarry/engine"
@@ -56,6 +57,10 @@ type Config struct {
 	Keep bool
 
 	Embedder embed.Embedder
+	// Assist is the model for the Assisted mode, which runs LLM-assisted
+	// hybrid search (engine.AssistedSearch). It costs model calls, so
+	// Assisted searches get no warm-up and stay out of the permission check.
+	Assist *assist.Client
 	// Fusion and Alpha set the engine's hybrid merging (search.Query).
 	Fusion search.Fusion
 	Alpha  float64
@@ -119,6 +124,11 @@ func (c *Config) defaults() error {
 	}
 	if len(c.Modes) == 0 {
 		c.Modes = []search.Mode{search.Keyword, search.Vector, search.Hybrid}
+	}
+	for _, m := range c.Modes {
+		if m == Assisted && c.Assist == nil {
+			return errors.New("the assisted mode needs a model (Config.Assist)")
+		}
 	}
 	if c.K <= 0 {
 		c.K = 10
@@ -327,6 +337,7 @@ func (r *runner) open(ctx context.Context, dbURL string) error {
 	}
 	r.res.Setup.Index = index.Name()
 	r.eng = &engine.Engine{Store: st, Index: index, Embedder: cfg.Embedder, Log: cfg.Log, LiveFetch: r.liveFetch, Fusion: cfg.Fusion, HybridAlpha: cfg.Alpha}
+	r.useAssist()
 	r.src, err = st.CreateSource(ctx, model.Source{TenantID: Tenant, Kind: "push", Name: "bench", ContentMode: cfg.ContentMode})
 	return err
 }
@@ -360,8 +371,18 @@ func (r *runner) openSQLite(ctx context.Context) (func(), error) {
 	}
 	r.res.Setup.Index = db.Name()
 	r.eng = &engine.Engine{Store: db, Index: db, Embedder: cfg.Embedder, Log: cfg.Log, LiveFetch: r.liveFetch, Fusion: cfg.Fusion, HybridAlpha: cfg.Alpha}
+	r.useAssist()
 	r.src, err = db.CreateSource(ctx, model.Source{TenantID: Tenant, Kind: "push", Name: "bench", ContentMode: cfg.ContentMode})
 	return cleanup, err
+}
+
+// useAssist gives the engine the assisted mode's model, with as many
+// assisted searches at once as the run has concurrent searches.
+func (r *runner) useAssist() {
+	if r.cfg.Assist != nil {
+		r.eng.Assist = r.cfg.Assist
+		r.eng.LimitAssist(r.cfg.Concurrency)
+	}
 }
 
 func (r *runner) close() {
@@ -561,7 +582,11 @@ type searchOut struct {
 	unk    int
 	dur    time.Duration
 	err    error
+	assist *engine.AssistInfo // Assisted mode only
 }
+
+// Assisted is the bench's own mode for LLM-assisted hybrid search.
+const Assisted search.Mode = "assisted"
 
 // search runs one search as a person, principal expansion included, as the
 // API does for every request.
@@ -571,8 +596,16 @@ func (r *runner) search(ctx context.Context, who, text string, mode search.Mode)
 	if err != nil {
 		return searchOut{err: err, dur: time.Since(start)}
 	}
-	res, err := r.eng.Search(ctx, Tenant, p, engine.Request{Query: text, Limit: r.cfg.K, Mode: mode})
-	out := searchOut{dur: time.Since(start), err: err}
+	var res []engine.Result
+	var info *engine.AssistInfo
+	if mode == Assisted {
+		var ai engine.AssistInfo
+		res, ai, err = r.eng.AssistedSearch(ctx, Tenant, p, engine.Request{Query: text, Limit: r.cfg.K, Mode: search.Hybrid})
+		info = &ai
+	} else {
+		res, err = r.eng.Search(ctx, Tenant, p, engine.Request{Query: text, Limit: r.cfg.K, Mode: mode})
+	}
+	out := searchOut{dur: time.Since(start), err: err, assist: info}
 	for _, x := range res {
 		ext, ok := r.ids[x.DocumentID]
 		if !ok {
@@ -610,7 +643,11 @@ func (r *runner) measure(ctx context.Context, mode search.Mode) (ModeResult, err
 	if len(qs) == 0 {
 		return mr, nil
 	}
-	for i := range r.cfg.Warmup {
+	warmup := r.cfg.Warmup
+	if mode == Assisted {
+		warmup = 0 // each one costs model calls
+	}
+	for i := range warmup {
 		q := qs[i%len(qs)]
 		r.search(ctx, r.asker(q), q.Text, mode)
 	}
@@ -624,8 +661,10 @@ func (r *runner) measure(ctx context.Context, mode search.Mode) (ModeResult, err
 	var durs []time.Duration
 	styles := map[string][]float64{}
 	var firstErr error
+	var as assistSums
 	for i, o := range outs {
 		durs = append(durs, o.dur)
+		as.add(o.assist)
 		if o.err != nil {
 			mr.Errors++
 			if firstErr == nil {
@@ -654,11 +693,18 @@ func (r *runner) measure(ctx context.Context, mode search.Mode) (ModeResult, err
 	mr.NDCG, mr.Recall, mr.MRR = round(mean(ndcg)), round(mean(recall)), round(mean(mrr))
 	mr.Latency = Summarize(durs)
 	mr.QPS = round(float64(len(qs)) / wall.Seconds())
+	if mode == Assisted {
+		mr.Assist = as.stats()
+	}
 	if len(styles) > 0 {
 		mr.ByStyle = map[string]float64{}
 		for s, v := range styles {
 			mr.ByStyle[s] = round(mean(v))
 		}
+	}
+	if a := mr.Assist; a != nil {
+		r.progress("%-7s %.0f prompt + %.0f completion tokens and %.1f model calls per search, model %.0f ms mean, %d fell back",
+			mode, a.PromptTokens, a.CompletionTokens, a.ModelCalls, a.ModelMs, a.Fallbacks)
 	}
 	r.progress("%-7s nDCG@%d %.3f  Recall@%d %.3f  MRR@%d %.3f  p50 %.1fms p95 %.1fms p99 %.1fms",
 		mode, r.cfg.K, mr.NDCG, r.cfg.K, mr.Recall, r.cfg.K, mr.MRR, mr.Latency.P50, mr.Latency.P95, mr.Latency.P99)
@@ -680,6 +726,9 @@ func (r *runner) permissions(ctx context.Context) *PermResult {
 		q := qs[k*step]
 		for _, who := range r.ds.Truth.Principals(q) {
 			for _, m := range r.cfg.Modes {
+				if m == Assisted {
+					continue // model calls per person per query; engine tests check what the model sees
+				}
 				jobs = append(jobs, job{q, who, m})
 			}
 		}
@@ -776,4 +825,39 @@ func (r *runner) contentModes(ctx context.Context) (*ContentResult, error) {
 	r.progress("content modes: full %.0f bytes/doc, fetch p95 %.2fms; index_only %.0f bytes/doc, fetch p95 %.2fms",
 		out.Full.BytesPerDoc, out.Full.Fetch.P95, out.IndexOnly.BytesPerDoc, out.IndexOnly.Fetch.P95)
 	return out, nil
+}
+
+// assistSums adds up what assisted searches did and cost.
+type assistSums struct {
+	n, fallbacks                          int
+	prompt, completion, calls, ms, picked float64
+	firstFallback                         string
+}
+
+func (a *assistSums) add(i *engine.AssistInfo) {
+	if i == nil || i.Model == "" {
+		return
+	}
+	a.n++
+	a.prompt += float64(i.PromptTokens)
+	a.completion += float64(i.CompletionTokens)
+	a.calls += float64(i.ModelCalls)
+	a.ms += float64(i.Millis)
+	a.picked += float64(i.Picked)
+	if i.Error != "" {
+		a.fallbacks++
+		if a.firstFallback == "" {
+			a.firstFallback = i.Error
+		}
+	}
+}
+
+func (a *assistSums) stats() *AssistStats {
+	if a.n == 0 {
+		return &AssistStats{}
+	}
+	n := float64(a.n)
+	return &AssistStats{Searches: a.n, PromptTokens: round(a.prompt / n), CompletionTokens: round(a.completion / n),
+		ModelCalls: round(a.calls / n), ModelMs: round(a.ms / n), Picked: round(a.picked / n),
+		Fallbacks: a.fallbacks, FirstFallback: a.firstFallback}
 }

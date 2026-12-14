@@ -36,6 +36,8 @@ func TestBadInvocations(t *testing.T) {
 		{"run", "-backend", "elastic", "-pg-url", "postgres://x"},
 		{"run", "-embedder", "openai", "-pg-url", "postgres://x"},
 		{"run", "-modes", "fuzzy", "-pg-url", "postgres://x"},
+		{"run", "-modes", "hybrid,assisted", "-pg-url", "postgres://x"},
+		{"run", "-modes", "assisted", "-assist-url", "ftp://x", "-assist-model", "m", "-pg-url", "postgres://x"},
 		{"run", "-content-mode", "partial", "-pg-url", "postgres://x"},
 		{"run", "-pg-url", ""},
 		{"run", "-gates", "no/such/gates.json", "-pg-url", "postgres://x"},

@@ -72,6 +72,23 @@ type ModeResult struct {
 	QPS     float64            `json:"qps"`
 	Errors  int                `json:"errors"`
 	ByStyle map[string]float64 `json:"ndcg_by_style,omitempty"`
+	// Assist is what the assisted mode's model calls cost, per search.
+	Assist *AssistStats `json:"assist,omitempty"`
+}
+
+// AssistStats are means per assisted search, over the searches that ran.
+type AssistStats struct {
+	Searches         int     `json:"searches"`
+	PromptTokens     float64 `json:"prompt_tokens"`
+	CompletionTokens float64 `json:"completion_tokens"`
+	ModelCalls       float64 `json:"model_calls"`
+	// ModelMs is the whole assisted search as the engine timed it.
+	ModelMs float64 `json:"ms"`
+	Picked  float64 `json:"picked"`
+	// Fallbacks counts searches where a model step failed and plain
+	// results were returned instead.
+	Fallbacks     int    `json:"fallbacks"`
+	FirstFallback string `json:"first_fallback,omitempty"`
 }
 
 type PermResult struct {
@@ -164,6 +181,11 @@ func (r *Results) Metrics() map[string]float64 {
 		m[p+"mean_ms"] = mr.Latency.Mean
 		m[p+"qps"] = mr.QPS
 		m[p+"errors"] = float64(mr.Errors)
+		if a := mr.Assist; a != nil {
+			m[p+"prompt_tokens"] = a.PromptTokens
+			m[p+"completion_tokens"] = a.CompletionTokens
+			m[p+"fallbacks"] = float64(a.Fallbacks)
+		}
 	}
 	if pr := r.Permissions; pr != nil {
 		m["permissions.leaks"] = float64(pr.Leaks)
@@ -237,6 +259,15 @@ func (r *Results) Markdown() string {
 	for _, m := range r.Modes {
 		fmt.Fprintf(&b, "| %s | %s | %s | %s | %s | %s | %s | %.0f | %d |\n", m.Mode, f3(m.NDCG), f3(m.Recall), f3(m.MRR),
 			ms(m.Latency.P50), ms(m.Latency.P95), ms(m.Latency.P99), m.QPS, m.Errors)
+	}
+	for _, m := range r.Modes {
+		if a := m.Assist; a != nil {
+			fmt.Fprintf(&b, "\n%s: %.0f prompt and %.0f completion tokens, %.1f model calls and %.1f documents picked per search; %d of %d searches fell back to plain results.\n",
+				m.Mode, a.PromptTokens, a.CompletionTokens, a.ModelCalls, a.Picked, a.Fallbacks, a.Searches)
+			if a.FirstFallback != "" {
+				fmt.Fprintf(&b, "First fallback: %s\n", a.FirstFallback)
+			}
+		}
 	}
 	if len(r.Modes) > 0 && len(r.Modes[0].ByStyle) > 0 {
 		var styles []string
@@ -392,6 +423,14 @@ func CompareMarkdown(runs []*Results) string {
 		row(mode+" p50 / p95 / p99 ms", mf(func(m *ModeResult) string {
 			return ms(m.Latency.P50) + " / " + ms(m.Latency.P95) + " / " + ms(m.Latency.P99)
 		}))
+		if mode == string(Assisted) {
+			row(mode+" tokens per search (prompt + completion)", mf(func(m *ModeResult) string {
+				if m.Assist == nil {
+					return ""
+				}
+				return fmt.Sprintf("%.0f + %.0f", m.Assist.PromptTokens, m.Assist.CompletionTokens)
+			}))
+		}
 	}
 	row("Permission leaks (results checked)", func(r *Results) string {
 		if r.Permissions == nil {
