@@ -61,7 +61,9 @@ func modelWorld(m *conformance.Model, base int64) *world {
 }
 
 func TestConformance(t *testing.T) {
-	base := time.Now().Unix() - 3600
+	// Updates happen now, as on GitHub, where an edit's update time is
+	// the server's clock.
+	base := time.Now().Unix()
 	conformance.Run(t, conformance.Case{
 		Start: func(t *testing.T, m *conformance.Model) []connector.Connector {
 			fake := newFake(t, func() *world {

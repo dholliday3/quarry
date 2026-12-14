@@ -134,7 +134,7 @@ func TestIncrementalRunsReadOnlyWhatChanged(t *testing.T) {
 	}
 	m.edit(func(w *world) {
 		w.Repos[0].Issues[3].Body = "edited body mentions kestrel"
-		w.Repos[0].Issues[3].Updated = base + 100
+		w.Repos[0].Issues[3].Updated = time.Now().Unix()
 	})
 	st, cur = runAll(t, c, sink, cur)
 	if st.Upserted != 1 || !strings.Contains(sink.Docs["gh"]["acme/api#4"].Text, "kestrel") {
@@ -280,6 +280,7 @@ func TestConfigIsChecked(t *testing.T) {
 		`{"token": "t", "owner": "acme", "include_issues": false, "include_prs": false}`,
 		`{"token": "t", "owner": "acme", "emails": {"x": "not-an-email"}}`,
 		`{"token": "t", "owner": "acme", "reconcile_hours": -1}`,
+		`{"token": "t", "owner": "acme", "repos": [" "]}`,
 		`{"token": "t", "owner": "acme", "api_url": "https://evil.example/"}`,
 	} {
 		if _, err := New(json.RawMessage(cfg), connector.Env{}); err == nil {

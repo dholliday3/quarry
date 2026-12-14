@@ -191,7 +191,11 @@ that system's permissions.
 - `include_issues`, `include_prs` and `include_comments` default to true. Comments are part of the document; Onyx's connector indexes only the body.
 - People are matched to GitHub logins by `emails` first, then by the public email on their profile. A collaborator with neither can't be matched, so they won't see private repositories in Quarry; the sync log counts them.
 - The token needs read access to issues, pull requests and metadata (classic: `repo`). GitHub lists a repository's collaborators only to someone with push access, so the token's account needs that on private repositories; without it a private repository is indexed but nobody can see it, and the run logs a warning. For internal repositories it also needs to read the organization's members.
-- Each run reads what changed since the last one. Every `reconcile_hours` (6 by default, 0 for every run) a run lists every issue so that deleted ones are removed. A repository whose visibility changes is read again in full.
+- Each run reads what changed since the last one, by update time, then re-reads issues whose comments were edited. Every `reconcile_hours` (6 by default, 0 for every run) a run lists every issue so that deleted ones are removed; an issue it indexed before but no longer lists is read directly first, so a listing that shifted while it was paged can't remove a live issue. A repository whose visibility changes is read again in full, and if its audience narrowed its documents are hidden until then.
+- A repository with issues turned off has its pull requests read through the pull requests API.
+- A repository whose issues the token can't list is skipped with a warning and keeps what was indexed; the rest of the run goes on.
+- Profile lookups are cached for a day and capped at 1,000 per run, so a large organization's people are matched over its first few runs.
+- Known gaps: a deleted comment stays in its issue's document until the issue next changes, and with Enterprise Managed Users, guest collaborators listed as organization members can see internal repositories here though GitHub hides them.
 - Rate limits are waited out, up to 15 minutes; a longer wait fails the run and the next run resumes.
 - `api_url` points at GitHub Enterprise Server and needs `QUARRY_ALLOW_CUSTOM_ENDPOINTS`.
 

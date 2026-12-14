@@ -24,8 +24,8 @@ type fakeUser struct {
 }
 
 type fakeComment struct {
-	User, Body string
-	Created    int64
+	User, Body       string
+	Created, Updated int64 // Updated 0 means never edited
 }
 
 type fakeIssue struct {
@@ -36,6 +36,9 @@ type fakeIssue struct {
 	State            string
 	Created, Updated int64
 	Comments         []fakeComment
+	// MovedTo answers a read of the issue with a redirect there, as for a
+	// transferred issue.
+	MovedTo string
 }
 
 type fakeRepo struct {
@@ -43,6 +46,7 @@ type fakeRepo struct {
 	Visibility    string // public, private, internal
 	Collaborators []string
 	Issues        []fakeIssue
+	NoIssues      bool // issues turned off; pull requests only via /pulls
 }
 
 type world struct {
@@ -50,7 +54,9 @@ type world struct {
 	Org     bool
 	Users   []fakeUser
 	Members []string // org members' logins
-	Repos   []fakeRepo
+	// Me is the token's account; the owner when empty.
+	Me    string
+	Repos []fakeRepo
 }
 
 type fakeGitHub struct {
@@ -62,8 +68,12 @@ type fakeGitHub struct {
 	rateLimitOnce atomic.Bool
 	// forbidCollaborators answers collaborator listings with 403.
 	forbidCollaborators atomic.Bool
-	mu                  sync.Mutex
-	calls               map[string]int
+	// forbidIssues answers issue listings of this repository with 403.
+	forbidIssues atomic.Value
+	// onList, when set, runs before each issue listing is answered.
+	onList func(r *http.Request)
+	mu     sync.Mutex
+	calls  map[string]int
 }
 
 func newFake(t *testing.T, w func() *world) *fakeGitHub {
@@ -117,6 +127,12 @@ func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 		return map[string]any{"login": login, "type": "User"}
 	}
 	switch {
+	case len(parts) == 1 && parts[0] == "user":
+		me := wd.Me
+		if me == "" {
+			me = wd.Owner
+		}
+		writeJSON(w, map[string]any{"login": me, "type": "User"})
 	case len(parts) == 2 && parts[0] == "users":
 		if strings.EqualFold(parts[1], wd.Owner) && wd.Org {
 			typ := "User"
@@ -179,7 +195,33 @@ func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 				out = append(out, user(c))
 			}
 			f.page(w, r, out)
+		case len(parts) == 5 && parts[3] == "issues" && parts[4] == "comments":
+			f.repoComments(w, r, wd, rp)
+		case len(parts) == 4 && parts[3] == "pulls":
+			f.pulls(w, r, wd, rp)
+		case len(parts) == 5 && parts[3] == "pulls":
+			n, _ := strconv.Atoi(parts[4])
+			for _, is := range rp.Issues {
+				if is.Number == n && is.PR {
+					writeJSON(w, pullJSON(wd, rp, is))
+					return
+				}
+			}
+			sendNotFound(w)
 		case len(parts) == 4 && parts[3] == "issues":
+			if rp.NoIssues {
+				sendStatus(w, http.StatusGone, "Issues are disabled for this repo")
+				return
+			}
+			if name, _ := f.forbidIssues.Load().(string); strings.EqualFold(name, rp.Name) {
+				sendStatus(w, http.StatusForbidden, "Resource not accessible by personal access token")
+				return
+			}
+			if f.onList != nil {
+				f.onList(r)
+				wd = f.world()
+				rp = findRepo(wd, parts[2])
+			}
 			if f.rateLimitOnce.CompareAndSwap(true, false) {
 				w.Header().Set("X-RateLimit-Limit", "5000")
 				w.Header().Set("X-RateLimit-Remaining", "0")
@@ -192,8 +234,17 @@ func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 			f.issues(w, r, wd, rp)
 		case len(parts) == 5 && parts[3] == "issues":
 			n, _ := strconv.Atoi(parts[4])
+			if rp.NoIssues {
+				sendStatus(w, http.StatusGone, "Issues are disabled for this repo")
+				return
+			}
 			for _, is := range rp.Issues {
 				if is.Number == n {
+					if is.MovedTo != "" {
+						w.Header().Set("Location", "http://"+r.Host+"/api/v3/repos/"+is.MovedTo)
+						w.WriteHeader(http.StatusMovedPermanently)
+						return
+					}
 					writeJSON(w, issueJSON(wd, rp, is))
 					return
 				}
@@ -205,7 +256,7 @@ func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 				if is.Number == n {
 					var out []any
 					for _, c := range is.Comments {
-						out = append(out, map[string]any{"body": c.Body, "user": user(c.User), "created_at": ts(c.Created)})
+						out = append(out, commentJSON(wd, rp, is, c))
 					}
 					f.page(w, r, out)
 					return
@@ -257,6 +308,82 @@ func (f *fakeGitHub) issues(w http.ResponseWriter, r *http.Request, wd *world, r
 	f.page(w, r, out)
 }
 
+// repoComments lists a repository's comments by update time.
+func (f *fakeGitHub) repoComments(w http.ResponseWriter, r *http.Request, wd *world, rp *fakeRepo) {
+	q := r.URL.Query()
+	if q.Get("sort") != "updated" || q.Get("direction") != "asc" {
+		http.Error(w, "the connector should list comments by update time", http.StatusBadRequest)
+		return
+	}
+	var since int64
+	if s := q.Get("since"); s != "" {
+		t, err := time.Parse(time.RFC3339, s)
+		if err != nil {
+			http.Error(w, "bad since", http.StatusBadRequest)
+			return
+		}
+		since = t.Unix()
+	}
+	type row struct {
+		updated int64
+		v       map[string]any
+	}
+	var rows []row
+	for _, is := range rp.Issues {
+		for _, c := range is.Comments {
+			u := max(c.Updated, c.Created)
+			if u >= since {
+				rows = append(rows, row{u, commentJSON(wd, rp, is, c)})
+			}
+		}
+	}
+	sort.SliceStable(rows, func(i, j int) bool { return rows[i].updated < rows[j].updated })
+	out := make([]any, len(rows))
+	for i, rw := range rows {
+		out[i] = rw.v
+	}
+	f.page(w, r, out)
+}
+
+// pulls lists a repository's pull requests, newest update first.
+func (f *fakeGitHub) pulls(w http.ResponseWriter, r *http.Request, wd *world, rp *fakeRepo) {
+	q := r.URL.Query()
+	if q.Get("state") != "all" || q.Get("sort") != "updated" || q.Get("direction") != "desc" {
+		http.Error(w, "the connector should list every pull request by update time, newest first", http.StatusBadRequest)
+		return
+	}
+	var list []fakeIssue
+	for _, is := range rp.Issues {
+		if is.PR {
+			list = append(list, is)
+		}
+	}
+	sort.SliceStable(list, func(i, j int) bool { return list[i].Updated > list[j].Updated })
+	out := make([]any, len(list))
+	for i, is := range list {
+		out[i] = pullJSON(wd, rp, is)
+	}
+	f.page(w, r, out)
+}
+
+func commentJSON(wd *world, rp *fakeRepo, is fakeIssue, c fakeComment) map[string]any {
+	return map[string]any{"body": c.Body, "user": map[string]any{"login": c.User}, "created_at": ts(c.Created),
+		"updated_at": ts(max(c.Updated, c.Created)),
+		"issue_url":  fmt.Sprintf("http://x/api/v3/repos/%s/%s/issues/%d", wd.Owner, rp.Name, is.Number)}
+}
+
+func pullJSON(wd *world, rp *fakeRepo, is fakeIssue) map[string]any {
+	v := map[string]any{
+		"number": is.Number, "title": is.Title, "body": is.Body, "state": is.State,
+		"user": map[string]any{"login": is.User}, "created_at": ts(is.Created), "updated_at": ts(is.Updated),
+		"html_url": fmt.Sprintf("https://github.com/%s/%s/pull/%d", wd.Owner, rp.Name, is.Number),
+	}
+	if is.Merged {
+		v["merged_at"] = ts(is.Updated)
+	}
+	return v
+}
+
 func findRepo(wd *world, name string) *fakeRepo {
 	for i := range wd.Repos {
 		if strings.EqualFold(wd.Repos[i].Name, name) {
@@ -268,7 +395,7 @@ func findRepo(wd *world, name string) *fakeRepo {
 
 func repoJSON(wd *world, rp fakeRepo) map[string]any {
 	return map[string]any{"name": rp.Name, "full_name": wd.Owner + "/" + rp.Name, "private": rp.Visibility != "public",
-		"visibility": rp.Visibility, "owner": map[string]any{"login": wd.Owner}}
+		"visibility": rp.Visibility, "owner": map[string]any{"login": wd.Owner}, "has_issues": !rp.NoIssues}
 }
 
 func issueJSON(wd *world, rp *fakeRepo, is fakeIssue) map[string]any {
@@ -280,7 +407,8 @@ func issueJSON(wd *world, rp *fakeRepo, is fakeIssue) map[string]any {
 		"number": is.Number, "title": is.Title, "body": is.Body, "state": is.State,
 		"user": map[string]any{"login": is.User}, "comments": len(is.Comments),
 		"created_at": ts(is.Created), "updated_at": ts(is.Updated),
-		"html_url": fmt.Sprintf("https://github.com/%s/%s/%s/%d", wd.Owner, rp.Name, kind, is.Number),
+		"html_url":       fmt.Sprintf("https://github.com/%s/%s/%s/%d", wd.Owner, rp.Name, kind, is.Number),
+		"repository_url": fmt.Sprintf("http://x/api/v3/repos/%s/%s", wd.Owner, rp.Name),
 	}
 	if is.PR {
 		pr := map[string]any{"url": "x"}
@@ -323,6 +451,12 @@ func writeJSON(w http.ResponseWriter, v any) {
 		w.Header().Set("Content-Type", "application/json")
 	}
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func sendStatus(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{"message": msg})
 }
 
 func sendNotFound(w http.ResponseWriter) {
