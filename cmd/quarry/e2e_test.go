@@ -29,6 +29,24 @@ func TestEndToEnd(t *testing.T) {
 	endToEnd(t, bin, dbURL)
 }
 
+// TestEndToEndSQLite runs the same journey on the small tier: the server
+// on one SQLite file, which must still hold everything after a restart.
+func TestEndToEndSQLite(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "quarry")
+	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	path := filepath.Join(t.TempDir(), "quarry.db")
+	s := endToEnd(t, bin, "sqlite://"+path)
+	status := s.call("GET", "/v1/status", admin, "", nil, 200)
+	if name, _ := status["index"].(map[string]any)["name"].(string); !strings.HasPrefix(name, "sqlite") {
+		t.Fatalf("search index %q, want the SQLite file", name)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("the database file: %v", err)
+	}
+}
+
 const admin = "qry_e2e_admin_token_0123456789abcdef"
 
 type server struct {
@@ -115,7 +133,7 @@ func titlesOf(res map[string]any) string {
 	return strings.Join(t, ",")
 }
 
-func endToEnd(t *testing.T, bin, dbURL string) {
+func endToEnd(t *testing.T, bin, dbURL string) *server {
 	root := t.TempDir()
 	os.MkdirAll(filepath.Join(root, "handbook"), 0o755)
 	os.WriteFile(filepath.Join(root, "handbook", "expenses.md"), []byte("# Expenses\n\nSubmit receipts for travel within thirty days."), 0o644)
@@ -168,4 +186,5 @@ func endToEnd(t *testing.T, bin, dbURL string) {
 	s.stop()
 	s = start(t, bin, dbURL, root)
 	waitFor("gina@acme.com", "Travel budget,Expenses")
+	return s
 }

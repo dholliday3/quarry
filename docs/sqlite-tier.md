@@ -13,6 +13,42 @@ Quarry has two storage tiers behind one engine (`store.Backend` plus a
 `quarry-advise` looks at a workspace before anything is indexed and says
 which tier fits.
 
+## Running the server on SQLite
+
+`quarry serve` picks the tier from `QUARRY_DATABASE_URL`: a `sqlite:` (or
+`file:`) URL opens that file, created if missing, as both the store and the
+search index; anything else is Postgres.
+
+```sh
+QUARRY_DATABASE_URL=sqlite:///var/lib/quarry/quarry.db quarry serve   # absolute
+QUARRY_DATABASE_URL=sqlite:quarry.db quarry serve                     # relative to the working directory
+```
+
+Hosts other than `localhost` and query options (`?mode=memory`) are
+refused. `QUARRY_DATABASE_POOL_SIZE` sets the read connections that serve
+searches; writes always go through one connection.
+
+Everything the server does runs on the file: sync leases and fences, the
+scheduled runner, sync history, the search log, tokens, secrets, groups,
+partitions, and the background passage-format upgrade (`store.Meta`). Two
+Postgres-only steps are skipped because the file does not need them:
+pg_search detection (`QUARRY_SEARCH_REQUIRE_BM25` is always met, by FTS5)
+and the one-time fill of passage dates and authors, which SQLite reads from
+the document.
+
+SQLite holds one writer. Every write takes the writer connection under one
+mutex for a single short transaction, never across a connector call, so
+the sync workers and the API queue for each other's transactions rather
+than deadlock; reads use their own connections (WAL) and never wait for a
+write. The file lock means one process: `quarry token create` against a
+running server's file fails with "open in another process"; use
+`POST /v1/tokens` instead, or stop the server.
+
+`TestEndToEndSQLite` (in `cmd/quarry`) builds the binary and runs the same
+journey as the Postgres end-to-end test on a temporary file: a folder and
+a push source, searches over REST, MCP and the memory API as different
+people, and a restart on the same file.
+
 ## How the SQLite tier works
 
 | Part | Choice | Why |

@@ -28,8 +28,10 @@ import (
 	"github.com/dholliday3/quarry/engine"
 	"github.com/dholliday3/quarry/model"
 	"github.com/dholliday3/quarry/rerank"
+	"github.com/dholliday3/quarry/search"
 	pgsearch "github.com/dholliday3/quarry/search/postgres"
 	"github.com/dholliday3/quarry/secrets"
+	"github.com/dholliday3/quarry/sqlite"
 	"github.com/dholliday3/quarry/store"
 	"github.com/dholliday3/quarry/syncer"
 )
@@ -64,12 +66,39 @@ func main() {
 
 // app is everything the commands share.
 type app struct {
-	cfg     config.Config
-	log     *slog.Logger
-	store   *store.Store
+	cfg config.Config
+	log *slog.Logger
+	// store is Postgres or a SQLite file; close releases it.
+	store   store.Backend
+	close   func()
 	engine  *engine.Engine
 	secrets *secrets.Secrets
 	runner  *syncer.Runner
+}
+
+// openDB opens the database QUARRY_DATABASE_URL names: a SQLite file, which
+// is also its own search index, or Postgres with its index.
+func openDB(ctx context.Context, cfg config.Config, log *slog.Logger) (store.Backend, search.Index, func(), error) {
+	if cfg.SQLitePath != "" {
+		db, err := sqlite.Open(ctx, cfg.SQLitePath, sqlite.Options{ReadConns: int(cfg.DatabaseConn)})
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("database: %w", err)
+		}
+		return db, db, func() { db.Close() }, nil
+	}
+	st, err := store.Open(ctx, cfg.DatabaseURL, cfg.DatabaseConn)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("database: %w", err)
+	}
+	index, err := pgsearch.Open(ctx, st.Pool, cfg.RequireBM25)
+	if err != nil {
+		st.Close()
+		return nil, nil, nil, err
+	}
+	if !index.BM25 {
+		log.Warn("pg_search is not installed; keyword search uses Postgres full-text ranking, which is weaker and slower at scale")
+	}
+	return st, index, st.Close, nil
 }
 
 func open(ctx context.Context) (*app, error) {
@@ -82,14 +111,20 @@ func open(ctx context.Context) (*app, error) {
 		return nil, fmt.Errorf("QUARRY_LOG_LEVEL: %w", err)
 	}
 	log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
-	st, err := store.Open(ctx, cfg.DatabaseURL, cfg.DatabaseConn)
+	st, index, closeDB, err := openDB(ctx, cfg, log)
 	if err != nil {
-		return nil, fmt.Errorf("database: %w", err)
+		return nil, err
 	}
+	a := &app{cfg: cfg, log: log, store: st, close: closeDB}
+	opened := false
+	defer func() {
+		if !opened {
+			closeDB()
+		}
+	}()
 	if err := st.EnsureTenant(ctx, cfg.Tenant, cfg.Tenant); err != nil {
 		return nil, err
 	}
-	a := &app{cfg: cfg, log: log, store: st}
 	hashMin := cfg.MinSimilarity
 	if os.Getenv("QUARRY_MIN_SIMILARITY") == "" {
 		hashMin = 0.15 // unrelated texts share a few hashed words
@@ -101,13 +136,6 @@ func open(ctx context.Context) (*app, error) {
 			Concurrency: cfg.EmbeddingsConcurrency}
 	} else {
 		log.Warn("no embedding model set; using the offline hashing embedder, which finds shared words, not meaning")
-	}
-	index, err := pgsearch.Open(ctx, st.Pool, cfg.RequireBM25)
-	if err != nil {
-		return nil, err
-	}
-	if !index.BM25 {
-		log.Warn("pg_search is not installed; keyword search uses Postgres full-text ranking, which is weaker and slower at scale")
 	}
 	var rr rerank.Reranker
 	if cfg.RerankProvider != "" {
@@ -140,6 +168,7 @@ func open(ctx context.Context) (*app, error) {
 			return nil, err
 		}
 	}
+	opened = true
 	return a, nil
 }
 
@@ -148,13 +177,17 @@ func open(ctx context.Context) (*app, error) {
 // every passage is rebuilt if the passage format changed.
 func (a *app) upgrade(ctx context.Context) {
 	start := time.Now()
-	if n, err := a.store.BackfillPassageMeta(ctx); err != nil {
-		if ctx.Err() == nil {
-			a.log.Error("upgrade: filling passage dates and authors failed; it is retried on the next start", "error", err)
+	// Only Postgres has passages from before they carried dates and
+	// authors; SQLite reads them from the document.
+	if pg, ok := a.store.(*store.Store); ok {
+		if n, err := pg.BackfillPassageMeta(ctx); err != nil {
+			if ctx.Err() == nil {
+				a.log.Error("upgrade: filling passage dates and authors failed; it is retried on the next start", "error", err)
+			}
+			return
+		} else if n > 0 {
+			a.log.Info("upgrade: filled passage dates and authors", "passages", n, "took", time.Since(start))
 		}
-		return
-	} else if n > 0 {
-		a.log.Info("upgrade: filled passage dates and authors", "passages", n, "took", time.Since(start))
 	}
 	if err := a.engine.Upgrade(ctx, a.cfg.Tenant); err != nil && ctx.Err() == nil {
 		a.log.Error("upgrade: rebuilding passages failed; it is retried on the next start", "error", err)
@@ -169,7 +202,7 @@ func serve(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer a.store.Close()
+	defer a.close()
 	srv := &http.Server{
 		Addr: a.cfg.Addr,
 		Handler: api.New(api.Deps{Engine: a.engine, Runner: a.runner, Secrets: a.secrets, Log: a.log, Tenant: a.cfg.Tenant,
@@ -224,7 +257,7 @@ func token(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	defer a.store.Close()
+	defer a.close()
 	if k == model.Connector {
 		src, err := a.store.GetSource(ctx, a.cfg.Tenant, *source)
 		if err != nil {
