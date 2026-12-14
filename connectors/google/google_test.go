@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"google.golang.org/api/drive/v3"
 
@@ -319,5 +320,51 @@ func TestLinkOnlySharesDoNotWidenSearch(t *testing.T) {
 	})
 	if strings.Join(got, ",") != "user:ana@acme.com" {
 		t.Fatalf("link-only shares widened the ACL: %v", got)
+	}
+}
+
+// A change about a shared drive itself has no file id: it is passed over,
+// not read as a file nobody can open any more.
+func TestSharedDriveChangesAreSkipped(t *testing.T) {
+	w := driveWorld()
+	fake := newFakeGoogle(t, func() *gWorld { return w })
+	drive := fake.drive(t, map[string]any{"users": []string{"ana@acme.com"}})
+	s := conformance.NewSink()
+	_, cur, _ := s.Run(t, drive, "drive", "")
+	before := s.Count()
+	fake.mu.Lock()
+	w.Changes = append(w.Changes, gChange{w.Seq, "drive:0AsharedDrive", "ana@acme.com"})
+	w.Seq++
+	fake.mu.Unlock()
+	gets := fake.count("drive/v3/files/")
+	st, _, _ := s.Run(t, drive, "drive", cur)
+	if st.Deleted != 0 || st.Upserted != 0 || s.Count() != before {
+		t.Errorf("a shared drive change touched documents: %+v", st)
+	}
+	if got := fake.count("drive/v3/files/"); got != gets {
+		t.Errorf("a shared drive change was read as a file with no id: %d requests", got-gets)
+	}
+}
+
+// Fetch lists the domain's users once, not on every call.
+func TestFetchKeepsTheUserList(t *testing.T) {
+	w := driveWorld()
+	w.Users = []map[string]any{{"primaryEmail": "ana@acme.com"}, {"primaryEmail": "ben@acme.com"}}
+	fake := newFakeGoogle(t, func() *gWorld { return w })
+	drive := fake.drive(t, map[string]any{"all_users": true, "admin": "admin@acme.com"})
+	for range 3 {
+		if _, err := drive.Fetch(context.Background(), "f-roadmap"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := fake.count("admin/directory/v1/users"); got != 1 {
+		t.Errorf("three fetches listed users %d times", got)
+	}
+	drive.now = func() time.Time { return time.Now().Add(subjectsTTL + time.Minute) }
+	if _, err := drive.Fetch(context.Background(), "f-roadmap"); err != nil {
+		t.Fatal(err)
+	}
+	if got := fake.count("admin/directory/v1/users"); got != 2 {
+		t.Errorf("an old user list is read again: %d lists", got)
 	}
 }

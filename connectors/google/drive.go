@@ -48,10 +48,20 @@ type Drive struct {
 	auth  *auth
 	cfg   driveConfig
 	users []string
+	now   func() time.Time
 
 	mu       sync.Mutex
 	services map[string]*drive.Service
+
+	// The users last crawled, kept for Fetch so a live read does not list
+	// the domain's users each time.
+	subjectsMu sync.Mutex
+	known      []string
+	knownAt    time.Time
 }
+
+// subjectsTTL is how long Fetch trusts the user list it read last.
+const subjectsTTL = 10 * time.Minute
 
 type driveConfig struct {
 	authConfig
@@ -78,7 +88,7 @@ func NewDrive(config json.RawMessage, env connector.Env) (connector.Connector, e
 	if cfg.AllUsers && !a.impersonates() {
 		return nil, errors.New("google_drive source config: all_users needs a service_account")
 	}
-	d := &Drive{auth: a, cfg: cfg, services: map[string]*drive.Service{}}
+	d := &Drive{auth: a, cfg: cfg, now: time.Now, services: map[string]*drive.Service{}}
 	for _, u := range cfg.Users {
 		if u = acl.NormalizeEmail(u); u != "" {
 			d.users = append(d.users, u)
@@ -104,8 +114,36 @@ func (d *Drive) service(ctx context.Context, subject string) (*drive.Service, er
 	return s, nil
 }
 
-// subjects lists who to crawl as. With an access token, its own user.
+// subjects lists who to crawl as, read now, and keeps the list for Fetch.
 func (d *Drive) subjects(ctx context.Context) ([]string, error) {
+	users, err := d.listSubjects(ctx)
+	if err != nil {
+		return nil, err
+	}
+	d.subjectsMu.Lock()
+	d.known, d.knownAt = users, d.now()
+	d.subjectsMu.Unlock()
+	return users, nil
+}
+
+// knownSubjects is the list of who to crawl as, read within subjectsTTL.
+// One read serves concurrent callers.
+func (d *Drive) knownSubjects(ctx context.Context) ([]string, error) {
+	d.subjectsMu.Lock()
+	defer d.subjectsMu.Unlock()
+	if d.known != nil && d.now().Sub(d.knownAt) < subjectsTTL {
+		return d.known, nil
+	}
+	users, err := d.listSubjects(ctx)
+	if err != nil {
+		return nil, err
+	}
+	d.known, d.knownAt = users, d.now()
+	return users, nil
+}
+
+// listSubjects reads who to crawl as. With an access token, its own user.
+func (d *Drive) listSubjects(ctx context.Context) ([]string, error) {
 	if !d.auth.impersonates() {
 		srv, err := d.service(ctx, "")
 		if err != nil {
@@ -478,13 +516,20 @@ func (d *Drive) changes(ctx context.Context, st *driveCursor, subject string, sr
 		page = st.Page
 	}
 	list, err := srv.Changes.List(page).PageSize(200).
-		Fields(googleapi.Field("nextPageToken,newStartPageToken,changes(fileId,removed,file(" + fileFields + "))")).
+		Fields(googleapi.Field("nextPageToken,newStartPageToken,changes(changeType,fileId,removed,file(" + fileFields + "))")).
 		SupportsAllDrives(true).IncludeItemsFromAllDrives(true).Context(ctx).Do()
 	if err != nil {
 		return nil, false, fmt.Errorf("drive changes.list as %s: %w", subject, err)
 	}
 	var events []connector.Event
 	for _, c := range list.Changes {
+		if c.FileId == "" || (c.ChangeType != "" && c.ChangeType != "file") {
+			// About a shared drive itself (renamed, or the user added or
+			// removed), not a file: there is no file id to read or remove.
+			// Drive may not list, one by one, the files a user lost with a
+			// shared drive; only a full crawl would notice those.
+			continue
+		}
 		switch {
 		case c.File != nil && !c.Removed && !c.File.Trashed:
 			doc, err := d.document(ctx, subject, srv, c.File)
@@ -531,7 +576,7 @@ func (d *Drive) Fetch(ctx context.Context, externalID string) (connector.Documen
 	if externalID == "" || strings.ContainsAny(externalID, "/?#") {
 		return connector.Document{}, connector.ErrGone
 	}
-	subjects, err := d.subjects(ctx)
+	subjects, err := d.knownSubjects(ctx)
 	if err != nil {
 		return connector.Document{}, err
 	}
