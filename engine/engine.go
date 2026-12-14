@@ -213,12 +213,12 @@ var sourceLabels = map[string]string{
 	"intercom":     "Intercom",
 }
 
-// passagesFor splits a document into passages, and returns with them the
+// Passages splits a document into passages, and returns with them the
 // text each passage's vector is made from. Every vector carries the
 // document's title and source, so a passage deep in a long document still
 // matches a query about that document; the stored text repeats the title
 // only in the first passage, where keyword search and snippets expect it.
-func passagesFor(src model.Source, title, body string) (texts, inputs []string) {
+func Passages(src model.Source, title, body string) (texts, inputs []string) {
 	title = strings.Join(strings.Fields(title), " ")
 	context := truncateUTF8(title, maxContextBytes)
 	if label := sourceLabels[src.Kind]; label != "" {
@@ -348,7 +348,7 @@ func (e *Engine) upsertExpecting(ctx context.Context, f store.Fence, src model.S
 		default:
 			p.state = "new"
 			var inputs []string
-			p.chunks, inputs = passagesFor(src, p.doc.Title, p.doc.Body)
+			p.chunks, inputs = Passages(src, p.doc.Title, p.doc.Body)
 			texts = append(texts, inputs...)
 		}
 	}

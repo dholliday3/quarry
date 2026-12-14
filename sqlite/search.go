@@ -145,7 +145,9 @@ func (db *DB) vectorSearch(ctx context.Context, q search.Query, n int) ([]search
 }
 
 // TitleWeight is how much a match in the title counts against one in the
-// text, as the Postgres BM25 index boosts titles.
+// text. Postgres weights titles no higher than text: its BM25 index reads
+// passage text alone (a document's first passage starts with its title),
+// and its full-text fallback reads title and text as one.
 const TitleWeight = 2.0
 
 // maxTerms caps a query's distinct terms, so a pasted page stays one quick
