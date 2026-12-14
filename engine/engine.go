@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dholliday3/quarry/acl"
 	"github.com/dholliday3/quarry/chunk"
@@ -181,6 +182,58 @@ func (e *Engine) Apply(ctx context.Context, f store.Fence, tenantID, sourceID st
 	return st, flush()
 }
 
+// passageFormat names how passages and their vectors are built. Changing
+// it changes every content hash, so the next sync re-embeds everything.
+const passageFormat = "passages-v2"
+
+// maxContextBytes caps the title and source label repeated in each vector.
+const maxContextBytes = 300
+
+// sourceLabels name where a document came from, for its vectors. Push
+// sources and unknown kinds get none.
+var sourceLabels = map[string]string{
+	"files":        "File",
+	"google_drive": "Google Drive",
+	"slack":        "Slack",
+}
+
+// passagesFor splits a document into passages, and returns with them the
+// text each passage's vector is made from. Every vector carries the
+// document's title and source, so a passage deep in a long document still
+// matches a query about that document; the stored text repeats the title
+// only in the first passage, where keyword search and snippets expect it.
+func passagesFor(src model.Source, title, body string) (texts, inputs []string) {
+	title = strings.Join(strings.Fields(title), " ")
+	context := truncateUTF8(title, maxContextBytes)
+	if label := sourceLabels[src.Kind]; label != "" {
+		context = strings.TrimSpace(context + " - " + label)
+	}
+	chunks := chunk.Words(body, chunk.WordsPerChunk, chunk.OverlapWords, chunk.MaxBytes-2*maxContextBytes)
+	if len(chunks) == 0 {
+		return []string{title}, []string{context}
+	}
+	texts = make([]string, len(chunks))
+	inputs = make([]string, len(chunks))
+	for i, c := range chunks {
+		texts[i] = c
+		if i == 0 && title != "" {
+			texts[i] = truncateUTF8(title, maxContextBytes) + " " + c
+		}
+		inputs[i] = strings.TrimSpace(context + " " + c)
+	}
+	return texts, inputs
+}
+
+func truncateUTF8(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
 // prepared is a document ready to write.
 type prepared struct {
 	doc    model.Document
@@ -190,7 +243,7 @@ type prepared struct {
 
 func (e *Engine) contentHash(d connector.Document, text string) string {
 	h := sha256.New()
-	for _, part := range []string{e.Embedder.Model(), d.Title, text, d.URL, d.Author, strconv.FormatInt(d.UpdatedAt, 10)} {
+	for _, part := range []string{passageFormat, e.Embedder.Model(), d.Title, text, d.URL, d.Author, strconv.FormatInt(d.UpdatedAt, 10)} {
 		h.Write([]byte(part))
 		h.Write([]byte{0x1f})
 	}
@@ -260,8 +313,9 @@ func (e *Engine) upsert(ctx context.Context, f store.Fence, src model.Source, do
 			p.state = "acl"
 		default:
 			p.state = "new"
-			p.chunks = chunk.Text(p.doc.Title + "\n\n" + p.doc.Body)
-			texts = append(texts, p.chunks...)
+			var inputs []string
+			p.chunks, inputs = passagesFor(src, p.doc.Title, p.doc.Body)
+			texts = append(texts, inputs...)
 		}
 	}
 	var vectors [][]float32
