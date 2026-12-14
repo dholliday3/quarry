@@ -35,8 +35,30 @@ type AssistInfo struct {
 	Error string `json:"error,omitempty"`
 }
 
-// assistCandidates is how many documents the model is shown to pick from.
+// assistCandidates is how many documents the model is shown to pick from,
+// so also the most an assisted search returns.
 const assistCandidates = 20
+
+// rewriteTimeout bounds the first model call and pickTimeout the second;
+// pickReserve is kept back from each so plain results can still be
+// returned before the request's deadline. Variables for tests.
+var (
+	rewriteTimeout = 8 * time.Second
+	pickTimeout    = 20 * time.Second
+	pickReserve    = 2 * time.Second
+)
+
+// ErrAssistBusy is returned when too many assisted searches are running.
+var ErrAssistBusy = errors.New("too many assisted searches are running; try again shortly")
+
+// stepContext gives a model step its own deadline, at most d and ending
+// reserve before the request's own.
+func stepContext(ctx context.Context, d, reserve time.Duration) (context.Context, context.CancelFunc) {
+	if dl, ok := ctx.Deadline(); ok {
+		d = min(d, time.Until(dl)-reserve)
+	}
+	return context.WithTimeout(ctx, max(d, 0))
+}
 
 // AssistedSearch is Search with a language model's help: it asks the model
 // for a few more ways to put the question, searches with each (as p, with
@@ -48,19 +70,32 @@ func (e *Engine) AssistedSearch(ctx context.Context, tenantID string, p acl.Prin
 	if e.Assist == nil {
 		return nil, AssistInfo{}, ErrAssistOff
 	}
+	// Each assisted search costs model calls and several searches; a few
+	// at a time is plenty.
+	if e.assistSlots != nil {
+		select {
+		case e.assistSlots <- struct{}{}:
+			defer func() { <-e.assistSlots }()
+		case <-ctx.Done():
+			return nil, AssistInfo{}, ErrAssistBusy
+		}
+	}
 	start := time.Now()
 	info := AssistInfo{Model: e.Assist.Model}
 	if r.Limit <= 0 {
 		r.Limit = 10
 	}
-	limit := r.Limit
+	limit := min(r.Limit, MaxLimit, assistCandidates)
 	var usage assist.Usage
-	queries, u, err := e.Assist.Rewrite(ctx, r.Query)
+	rctx, cancel := stepContext(ctx, rewriteTimeout, pickReserve)
+	queries, u, err := e.Assist.Rewrite(rctx, r.Query)
+	cancel()
 	usage = assist.Add(usage, u)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, info, ctx.Err()
 		}
+		// Logged without the model's words, which can quote documents.
 		e.Log.Warn("assisted search: rewriting the question failed; searching it as asked", "error", err)
 		info.Error = "rewrite failed"
 	}
@@ -87,7 +122,7 @@ func (e *Engine) AssistedSearch(ctx context.Context, tenantID string, p acl.Prin
 	}
 	for i, err := range errs[1:] {
 		if err != nil {
-			e.Log.Warn("assisted search: a rewritten query failed", "query", all[i+1], "error", err)
+			e.Log.Warn("assisted search: a rewritten query failed", "error", err)
 			lists[i+1] = nil
 		}
 	}
@@ -104,7 +139,9 @@ func (e *Engine) AssistedSearch(ctx context.Context, tenantID string, p acl.Prin
 		docs[i] = assist.Doc{Title: res.Title, Text: strings.Join(text, " … ")}
 	}
 	out := merged
-	picked, u, err := e.Assist.Pick(ctx, r.Query, docs)
+	pctx, cancel := stepContext(ctx, pickTimeout, pickReserve)
+	picked, u, err := e.Assist.Pick(pctx, r.Query, docs)
+	cancel()
 	usage = assist.Add(usage, u)
 	switch {
 	case err != nil && ctx.Err() != nil:
@@ -167,4 +204,13 @@ func fuseResults(lists [][]Result) []Result {
 		out[i] = en.res
 	}
 	return out
+}
+
+// LimitAssist lets at most n assisted searches run at once; a search that
+// can't get a slot before its deadline fails with ErrAssistBusy. 0 or less
+// means no cap.
+func (e *Engine) LimitAssist(n int) {
+	if n > 0 {
+		e.assistSlots = make(chan struct{}, n)
+	}
 }

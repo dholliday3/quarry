@@ -111,20 +111,26 @@ func (c *Client) Pick(ctx context.Context, question string, docs []Doc) ([]int, 
 		return nil, u, err
 	}
 	var parsed struct {
-		Relevant []json.RawMessage `json:"relevant"`
+		Relevant *[]json.RawMessage `json:"relevant"`
 	}
 	if err := decodeJSON(out, &parsed); err != nil {
 		return nil, u, err
 	}
+	if parsed.Relevant == nil {
+		return nil, u, errors.New("assist model reply has no list of relevant documents")
+	}
 	seen := map[int]bool{}
 	var picked []int
-	for _, n := range parsed.Relevant {
+	for _, n := range *parsed.Relevant {
 		i, err := strconv.Atoi(strings.Trim(string(n), `" `))
 		if err != nil || i < 1 || i > len(docs) || seen[i] {
 			continue
 		}
 		seen[i] = true
 		picked = append(picked, i-1)
+	}
+	if len(picked) == 0 && len(*parsed.Relevant) > 0 {
+		return nil, u, errors.New("assist model picked no document that was offered")
 	}
 	return picked, u, nil
 }
@@ -158,7 +164,8 @@ func (c *Client) chat(ctx context.Context, system, user string) (string, Usage, 
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", Usage{Calls: 1}, fmt.Errorf("assist model returned %d: %.300s", resp.StatusCode, data)
+		// The body can echo the prompt, which holds documents; leave it out.
+		return "", Usage{Calls: 1}, fmt.Errorf("assist model returned %d", resp.StatusCode)
 	}
 	var parsed struct {
 		Choices []struct {
@@ -187,12 +194,12 @@ func decodeJSON(s string, v any) error {
 	start := strings.Index(s, "{")
 	end := strings.LastIndex(s, "}")
 	if start < 0 || end < start {
-		return fmt.Errorf("assist model reply has no JSON: %.200s", s)
+		return fmt.Errorf("assist model reply has no JSON (%d bytes)", len(s))
 	}
 	dec := json.NewDecoder(strings.NewReader(s[start : end+1]))
 	dec.UseNumber()
 	if err := dec.Decode(v); err != nil {
-		return fmt.Errorf("assist model reply: %w", err)
+		return fmt.Errorf("assist model reply is not the JSON asked for (%d bytes)", len(s))
 	}
 	return nil
 }

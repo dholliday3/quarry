@@ -39,7 +39,9 @@ type Engine struct {
 	// Assist, when set, lets a search ask for a language model's help
 	// (AssistedSearch).
 	Assist *assist.Client
-	Log    *slog.Logger
+	// assistSlots, set by LimitAssist, caps assisted searches at once.
+	assistSlots chan struct{}
+	Log         *slog.Logger
 	// Fusion and HybridAlpha say how hybrid searches merge their keyword
 	// and vector lists (search.Query); zero values mean score fusion,
 	// equally weighted.

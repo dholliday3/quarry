@@ -202,6 +202,8 @@ func (s *server) ocTool(ctx context.Context, w http.ResponseWriter, c *caller, r
 		if err := json.Unmarshal(args, &a); err != nil {
 			return newError(http.StatusBadRequest, "invalid_arguments", "search takes {query, limit?, mode?}")
 		}
+		// The memory API's short deadline leaves no room for model calls.
+		a.Assist = false
 		out, err := s.toolSearch(ctx, c, "memory", a)
 		if err != nil {
 			return toolFailed(ctx, err)

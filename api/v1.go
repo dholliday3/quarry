@@ -103,6 +103,9 @@ func (s *server) search(w http.ResponseWriter, r *http.Request, c *caller) error
 		if errors.Is(err, engine.ErrAssistOff) {
 			return badRequest("assist: %s (set QUARRY_ASSIST_URL and QUARRY_ASSIST_MODEL)", err.Error())
 		}
+		if errors.Is(err, engine.ErrAssistBusy) {
+			return newError(http.StatusTooManyRequests, "assist_busy", err.Error())
+		}
 		if err != nil {
 			return err
 		}

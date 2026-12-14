@@ -151,7 +151,11 @@ func (s *server) mcpSearch(ctx context.Context, req *mcp.CallToolRequest, args s
 	}
 	text := searchText(out.Results)
 	if a := out.Assist; a != nil {
-		text = fmt.Sprintf("Assisted by %s: %d ms, %d model calls, %d tokens in, %d out.", a.Model, a.Millis, a.ModelCalls, a.PromptTokens, a.CompletionTokens) + "\n\n" + text
+		head := fmt.Sprintf("Assisted by %s: %d ms, %d model calls, %d tokens in, %d out.", a.Model, a.Millis, a.ModelCalls, a.PromptTokens, a.CompletionTokens)
+		if a.Error != "" {
+			head += " Not fully assisted (" + a.Error + "); these are plain search results."
+		}
+		text = head + "\n\n" + text
 	}
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}, out, nil
 }
@@ -180,7 +184,7 @@ func (s *server) toolSearch(ctx context.Context, c *caller, via string, args sea
 	start := time.Now()
 	if args.Assist {
 		results, info, err := s.Engine.AssistedSearch(ctx, c.tenant, c.principal, req)
-		if errors.Is(err, engine.ErrAssistOff) {
+		if errors.Is(err, engine.ErrAssistOff) || errors.Is(err, engine.ErrAssistBusy) {
 			return searchOutput{}, err
 		}
 		if err != nil {

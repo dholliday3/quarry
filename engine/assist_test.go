@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/dholliday3/quarry/acl"
 	"github.com/dholliday3/quarry/assist"
@@ -20,9 +21,11 @@ import (
 // meals", and picks the documents whose text holds "meal", recording every
 // prompt it was sent.
 type chatModel struct {
-	mu       sync.Mutex
-	prompts  []string
-	failPick bool
+	mu          sync.Mutex
+	prompts     []string
+	failPick    bool
+	slowRewrite time.Duration
+	pickReply   string
 }
 
 func (m *chatModel) serve(w http.ResponseWriter, r *http.Request) {
@@ -35,7 +38,16 @@ func (m *chatModel) serve(w http.ResponseWriter, r *http.Request) {
 	m.prompts = append(m.prompts, user)
 	m.mu.Unlock()
 	reply := `{"queries": ["reimburse meals"]}`
-	if strings.Contains(body.Messages[0].Content, "Pick") {
+	if !strings.Contains(body.Messages[0].Content, "Pick") && m.slowRewrite > 0 {
+		select {
+		case <-time.After(m.slowRewrite):
+		case <-r.Context().Done():
+			return
+		}
+	}
+	if strings.Contains(body.Messages[0].Content, "Pick") && m.pickReply != "" {
+		reply = m.pickReply
+	} else if strings.Contains(body.Messages[0].Content, "Pick") {
 		if m.failPick {
 			http.Error(w, "down", http.StatusBadGateway)
 			return
@@ -98,4 +110,37 @@ func TestAssistedSearch(t *testing.T) {
 	if err != nil || len(rs) == 0 || !strings.Contains(info.Error, "pick failed") {
 		t.Errorf("fallback: %q %+v %v", titles(rs), info, err)
 	}
+
+	// A reply without the list asked for is a failure, not "nothing fits".
+	m.failPick, m.pickReply = false, `{"answer": "none"}`
+	rs, info, _ = e.AssistedSearch(context.Background(), testenv.Tenant, p, engine.Request{Query: "travel", Limit: 5})
+	if len(rs) == 0 || !strings.Contains(info.Error, "pick failed") {
+		t.Errorf("missing list: %q %+v", titles(rs), info)
+	}
+
+	// A model that hangs on the rewrite still leaves time for results.
+	defer engine.SetAssistTimeouts(200*time.Millisecond, 200*time.Millisecond)()
+	m.pickReply, m.slowRewrite = "", 5*time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	rs, info, err = e.AssistedSearch(ctx, testenv.Tenant, p, engine.Request{Query: "travel", Limit: 500})
+	if err != nil || len(rs) == 0 || !strings.Contains(info.Error, "rewrite failed") || len(rs) > 20 {
+		t.Errorf("slow rewrite: %q %+v %v", titles(rs), info, err)
+	}
+
+	// Past the cap of assisted searches at once, a search waits, then gives up.
+	e.LimitAssist(1)
+	m.slowRewrite = 300 * time.Millisecond
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.AssistedSearch(context.Background(), testenv.Tenant, p, engine.Request{Query: "travel"})
+	}()
+	time.Sleep(50 * time.Millisecond)
+	short, cancel2 := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel2()
+	if _, _, err := e.AssistedSearch(short, testenv.Tenant, p, engine.Request{Query: "travel"}); !errors.Is(err, engine.ErrAssistBusy) {
+		t.Errorf("over the cap: %v", err)
+	}
+	<-done
 }
