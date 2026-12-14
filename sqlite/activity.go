@@ -87,6 +87,12 @@ func (db *DB) SearchLog(ctx context.Context, tenantID string, since time.Time, l
 	return out, rows.Err()
 }
 
+func (db *DB) SearchStats(ctx context.Context, tenantID string, since time.Time, slowMS int64) (total, empty, slow int64, err error) {
+	err = db.r.QueryRowContext(ctx, `SELECT count(*), coalesce(sum(results = 0), 0), coalesce(sum(took_ms > ?3), 0)
+		FROM search_log WHERE tenant_id = ?1 AND at >= ?2`, tenantID, since.UnixMilli(), slowMS).Scan(&total, &empty, &slow)
+	return
+}
+
 func (db *DB) PruneSearchLog(ctx context.Context, before time.Time) (int64, error) {
 	res, err := db.plain(ctx, `DELETE FROM search_log WHERE at < ?`, before.UnixMilli())
 	if err != nil {

@@ -46,6 +46,9 @@ type Activity interface {
 	LogSearches(ctx context.Context, tenantID string, entries []SearchEntry) error
 	SearchLog(ctx context.Context, tenantID string, since time.Time, limit int) ([]SearchEntry, error)
 	PruneSearchLog(ctx context.Context, before time.Time) (int64, error)
+	// SearchStats counts searches since a time: all, those that found
+	// nothing, and those that took over slowMS.
+	SearchStats(ctx context.Context, tenantID string, since time.Time, slowMS int64) (total, empty, slow int64, err error)
 }
 
 var _ Activity = (*Store)(nil)
@@ -112,6 +115,12 @@ func (s *Store) SearchLog(ctx context.Context, tenantID string, since time.Time,
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) SearchStats(ctx context.Context, tenantID string, since time.Time, slowMS int64) (total, empty, slow int64, err error) {
+	err = s.Pool.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE results = 0), count(*) FILTER (WHERE took_ms > $3)
+		FROM search_log WHERE tenant_id = $1 AND at >= $2`, tenantID, since, slowMS).Scan(&total, &empty, &slow)
+	return
 }
 
 func (s *Store) PruneSearchLog(ctx context.Context, before time.Time) (int64, error) {

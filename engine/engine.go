@@ -211,14 +211,14 @@ func passagesFor(src model.Source, title, body string) (texts, inputs []string) 
 	}
 	chunks := chunk.Words(body, chunk.WordsPerChunk, chunk.OverlapWords, chunk.MaxBytes-2*maxContextBytes)
 	if len(chunks) == 0 {
-		return []string{title}, []string{context}
+		return []string{truncateUTF8(title, 2*maxContextBytes)}, []string{context}
 	}
 	texts = make([]string, len(chunks))
 	inputs = make([]string, len(chunks))
 	for i, c := range chunks {
 		texts[i] = c
 		if i == 0 && title != "" {
-			texts[i] = truncateUTF8(title, maxContextBytes) + " " + c
+			texts[i] = truncateUTF8(title, 2*maxContextBytes) + " " + c
 		}
 		inputs[i] = strings.TrimSpace(context + " " + c)
 	}
@@ -448,6 +448,10 @@ func ParseTime(field, v string) (int64, error) {
 	}
 	for _, layout := range []string{time.RFC3339Nano, "2006-01-02"} {
 		if t, err := time.Parse(layout, v); err == nil {
+			if t.Unix() <= 0 {
+				// 0 means "no bound", and no source dates anything before 1970.
+				return 0, fmt.Errorf("%s must be after 1970-01-01", field)
+			}
 			return t.Unix(), nil
 		}
 	}

@@ -78,12 +78,13 @@ Every request carries `Authorization: Bearer <token>`. Token kinds:
 | `admin` | Manage its tenant: sources, tokens, secrets, principals, partitions. |
 | `service` | An agent platform: search and fetch as the person named in `X-Quarry-Principal` (public documents only without it); use memory partitions. |
 | `user` | Search and fetch as its own person only. |
-
-A service or user token can be limited to some sources (`"sources"` when
-creating it, or `quarry token create -sources hr,slack`): it then searches,
-fetches and lists only those, whatever else the person could see. One agent
-can get the HR wiki and another only engineering.
 | `connector` | Push events to one push source, and members of `group:<that source's name>:…`, nothing else. |
+
+A service or user token can be limited to some sources, named by id or
+exact name (`"sources"` when creating it, or `quarry token create -sources
+hr-wiki,eng-drive`). It then searches, fetches, recalls and lists only
+those, whatever else the person could see, so one agent can get the HR wiki
+and another only engineering.
 
 | Route | |
 | --- | --- |
@@ -117,14 +118,18 @@ can get the HR wiki and another only engineering.
 | `QUARRY_SEARCH_REQUIRE_BM25` | `false` | Refuse to start without pg_search. |
 | `QUARRY_RERANK_PROVIDER`, `_KEY`, `_MODEL`, `_URL` | | `cohere`, `voyage` or `jina`. |
 | `QUARRY_SYNC_INTERVAL_SECS`, `QUARRY_SYNC_WORKERS` | 900, 2 | Scheduled sync. |
-| `QUARRY_SEARCH_LOG_DAYS` | 30 | Keep each search this long; 0 keeps no search log. |
+| `QUARRY_SEARCH_LOG_DAYS` | 0 | Keep a log of searches (query up to 1,000 bytes, who, filters, results, time) this many days. 0 keeps none and deletes any kept before. |
 | `QUARRY_ALLOW_CUSTOM_ENDPOINTS` | `false` | Let source configs point API base urls elsewhere (tests, proxies). |
 | `QUARRY_DATABASE_POOL_SIZE`, `QUARRY_LOG_LEVEL`, `QUARRY_TENANT`, `QUARRY_HASH_DIMS` | | |
 
-Upgrading re-embeds every document on its next sync (passages now carry
-their title and source) and rebuilds the BM25 index once. With Typesense,
-run `quarry rebuild-index` after upgrading so date and author filters see
-every passage.
+Upgrading to this version: stop older servers first, since they write
+passages without dates and authors. On first start the server rebuilds the
+BM25 index (searches wait while it builds on a large index), then in the
+background fills passage dates and authors and rebuilds every passage in
+the new format: full-text sources from the text Postgres holds, index-only
+sources by crawling them again. With Typesense, every document is queued
+for the mirror once. An index-only push source keeps its older passages
+until its documents are pushed again.
 
 Commands: `quarry serve`, `quarry token create -kind ...`, `quarry
 rebuild-index`, `quarry version`.

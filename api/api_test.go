@@ -529,6 +529,7 @@ func TestSearchFiltersBySourceNameAndRefusesBadValues(t *testing.T) {
 		{"query": "payroll", "updated_after": "yesterday"},
 		{"query": "payroll", "updated_before": "12/01/2026"},
 		{"query": "payroll", "recency_boost": 2},
+		{"query": "payroll", "updated_before": "1970-01-01"},
 	} {
 		if r := search(bad); r.status != 400 {
 			t.Errorf("%v: %d %s", bad, r.status, r.body)

@@ -28,19 +28,20 @@ type Config struct {
 	HashDims                int
 
 	// Search is "postgres" or "typesense".
-	Search            string
-	RequireBM25       bool
-	TypesenseURL      string
-	TypesenseKey      string
-	TypesenseCollect  string
-	RerankProvider    string
-	RerankKey         string
-	RerankModel       string
-	RerankURL         string
-	SyncInterval      time.Duration
-	SyncWorkers       int
-	// SearchLogDays keeps each search this many days; 0 turns the log off.
-	SearchLogDays int
+	Search           string
+	RequireBM25      bool
+	TypesenseURL     string
+	TypesenseKey     string
+	TypesenseCollect string
+	RerankProvider   string
+	RerankKey        string
+	RerankModel      string
+	RerankURL        string
+	SyncInterval     time.Duration
+	SyncWorkers      int
+	// SearchLogDays keeps each search this many days; 0 (the default)
+	// keeps no log and deletes any kept before.
+	SearchLogDays     int
 	AllowCustomEndpts bool
 	LogLevel          string
 }
@@ -74,7 +75,7 @@ func FromEnv() (Config, error) {
 		name string
 		dst  *int
 		def  int
-	}{{"QUARRY_HASH_DIMS", &c.HashDims, 256}, {"QUARRY_SYNC_WORKERS", &c.SyncWorkers, 2}, {"QUARRY_SEARCH_LOG_DAYS", &c.SearchLogDays, 30}}
+	}{{"QUARRY_HASH_DIMS", &c.HashDims, 256}, {"QUARRY_SYNC_WORKERS", &c.SyncWorkers, 2}, {"QUARRY_SEARCH_LOG_DAYS", &c.SearchLogDays, 0}}
 	for _, i := range ints {
 		if *i.dst, err = intEnv(i.name, i.def); err != nil {
 			return c, err

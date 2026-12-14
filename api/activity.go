@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/dholliday3/quarry/engine"
@@ -17,12 +19,13 @@ import (
 // search never waits on its log line. When the queue is full, entries are
 // dropped and counted rather than slowing searches down.
 type searchLogger struct {
-	st     store.Activity
-	keep   time.Duration
-	log    *slog.Logger
-	queue  chan loggedSearch
-	every  time.Duration // how often to flush
-	pruned time.Time
+	st      store.Activity
+	keep    time.Duration
+	log     *slog.Logger
+	queue   chan loggedSearch
+	every   time.Duration // how often to flush
+	pruned  time.Time
+	dropped atomic.Int64
 }
 
 type loggedSearch struct {
@@ -42,7 +45,7 @@ func (l *searchLogger) add(tenant string, e store.SearchEntry) {
 	select {
 	case l.queue <- loggedSearch{tenant, e}:
 	default:
-		l.log.Warn("search log queue full; dropping an entry")
+		l.dropped.Add(1)
 	}
 }
 
@@ -61,6 +64,9 @@ func (l *searchLogger) run() {
 		}
 		l.flush(pending)
 		pending = pending[:0]
+		if n := l.dropped.Swap(0); n > 0 {
+			l.log.Warn("search log queue full; entries dropped", "entries", n)
+		}
 		if time.Since(l.pruned) > time.Hour {
 			l.pruned = time.Now()
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -88,6 +94,20 @@ func (l *searchLogger) flush(pending []loggedSearch) {
 		if err := l.st.LogSearches(ctx, tenant, entries); err != nil {
 			l.log.Warn("writing the search log failed", "entries", len(entries), "error", err)
 		}
+	}
+}
+
+// maxLoggedQuery caps how much of a query the log keeps.
+const maxLoggedQuery = 1000
+
+// purgeSearchLog deletes a search log kept before the log was turned off.
+func purgeSearchLog(st store.Activity, log *slog.Logger) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	if n, err := st.PruneSearchLog(ctx, time.Now().Add(time.Hour)); err != nil {
+		log.Warn("deleting the old search log failed", "error", err)
+	} else if n > 0 {
+		log.Info("search log is off; deleted the entries kept before", "entries", n)
 	}
 }
 
@@ -121,8 +141,12 @@ func (s *server) logSearch(c *caller, via string, r engine.Request, results int,
 	if mode == "" {
 		mode = string(search.Hybrid)
 	}
+	query := r.Query
+	if len(query) > maxLoggedQuery {
+		query = strings.ToValidUTF8(query[:maxLoggedQuery], "")
+	}
 	s.searchLog.add(c.tenant, store.SearchEntry{At: start.UTC(), TokenID: c.token.ID, Principal: c.principal.Email, Via: via,
-		Query: r.Query, Mode: mode, Filters: filters, Results: results, TookMS: time.Since(start).Milliseconds()})
+		Query: query, Mode: mode, Filters: filters, Results: results, TookMS: time.Since(start).Milliseconds()})
 }
 
 func (s *server) activity() (store.Activity, error) {
@@ -271,19 +295,11 @@ func (s *server) status(w http.ResponseWriter, r *http.Request, c *caller) error
 	}
 	resp := map[string]any{"sources": out, "index": index, "embedder": s.Engine.Embedder.Model()}
 	if a != nil && s.searchLog != nil {
-		day, err := a.SearchLog(ctx, c.tenant, now.Add(-24*time.Hour), 10000)
-		if err == nil {
-			empty, slow := 0, 0
-			for _, e := range day {
-				if e.Results == 0 {
-					empty++
-				}
-				if e.TookMS > 1000 {
-					slow++
-				}
-			}
-			resp["searches_24h"] = map[string]int{"total": len(day), "no_results": empty, "over_1s": slow}
+		total, empty, slow, err := a.SearchStats(ctx, c.tenant, now.Add(-24*time.Hour), 1000)
+		if err != nil {
+			return err
 		}
+		resp["searches_24h"] = map[string]int64{"total": total, "no_results": empty, "over_1s": slow}
 	}
 	writeJSON(w, http.StatusOK, resp)
 	return nil

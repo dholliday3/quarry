@@ -444,6 +444,9 @@ func activity(t *testing.T, e *engine.Engine) {
 	if len(got) != 1 || got[0].Query != "new" || got[0].Principal != "ana@example.com" || got[0].Results != 3 || got[0].Filters == "" {
 		t.Fatalf("log: %+v", got)
 	}
+	if total, empty, slow, err := a.SearchStats(ctx, Tenant, time.Now().Add(-72*time.Hour), 10); err != nil || total != 2 || empty != 1 || slow != 1 {
+		t.Fatalf("stats: %d %d %d %v", total, empty, slow, err)
+	}
 	if n, err := a.PruneSearchLog(ctx, time.Now().Add(-24*time.Hour)); err != nil || n != 1 {
 		t.Fatalf("pruned %d, %v", n, err)
 	}

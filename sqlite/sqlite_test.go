@@ -278,6 +278,18 @@ func TestSchemaOneGainsTokenSources(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw.Close()
+	// An open that added the column but stopped before recording version 2
+	// is finished by the next one.
+	defer func() {
+		raw, _ := sql.Open("sqlite", "file:"+path)
+		raw.Exec(`PRAGMA user_version = 1`)
+		raw.Close()
+		db, err := sqlite.Open(ctx, path, sqlite.Options{})
+		if err != nil {
+			t.Fatalf("reopening at version 1 with the column present: %v", err)
+		}
+		db.Close()
+	}()
 	db, err = sqlite.Open(ctx, path, sqlite.Options{})
 	if err != nil {
 		t.Fatal(err)

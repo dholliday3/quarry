@@ -104,9 +104,16 @@ func Open(ctx context.Context, path string, opt Options) (*DB, error) {
 		return fail(fmt.Errorf("sqlite: %s was written by a newer Quarry (schema %d, this build knows %d)", path, version, schemaVersion))
 	}
 	if version == 1 {
-		// 2: tokens may be limited to some sources.
-		if _, err := db.w.ExecContext(ctx, `ALTER TABLE tokens ADD COLUMN sources TEXT NOT NULL DEFAULT '[]'`); err != nil {
-			return fail(fmt.Errorf("sqlite: migrate to schema 2: %w", err))
+		// 2: tokens may be limited to some sources. The column may already
+		// be there if an earlier open stopped before recording version 2.
+		var has bool
+		if err := db.w.QueryRowContext(ctx, `SELECT count(*) > 0 FROM pragma_table_info('tokens') WHERE name = 'sources'`).Scan(&has); err != nil {
+			return fail(err)
+		}
+		if !has {
+			if _, err := db.w.ExecContext(ctx, `ALTER TABLE tokens ADD COLUMN sources TEXT NOT NULL DEFAULT '[]'`); err != nil {
+				return fail(fmt.Errorf("sqlite: migrate to schema 2: %w", err))
+			}
 		}
 	}
 	if _, err := db.w.ExecContext(ctx, schema+fmt.Sprintf("PRAGMA user_version = %d;", schemaVersion)); err != nil {

@@ -86,8 +86,12 @@ func New(d Deps) http.Handler {
 		d.MaxBody = DefaultMaxBody
 	}
 	s := &server{Deps: d}
-	if a, ok := d.Engine.Store.(store.Activity); ok && d.SearchLogDays > 0 {
-		s.searchLog = newSearchLogger(a, time.Duration(d.SearchLogDays)*24*time.Hour, d.Log)
+	if a, ok := d.Engine.Store.(store.Activity); ok {
+		if d.SearchLogDays > 0 {
+			s.searchLog = newSearchLogger(a, time.Duration(d.SearchLogDays)*24*time.Hour, d.Log)
+		} else {
+			purgeSearchLog(a, d.Log)
+		}
 	}
 	mux := http.NewServeMux()
 
