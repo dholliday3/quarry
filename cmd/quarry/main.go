@@ -28,6 +28,7 @@ import (
 	"github.com/dholliday3/quarry/engine"
 	"github.com/dholliday3/quarry/model"
 	"github.com/dholliday3/quarry/rerank"
+	"github.com/dholliday3/quarry/search"
 	pgsearch "github.com/dholliday3/quarry/search/postgres"
 	"github.com/dholliday3/quarry/secrets"
 	"github.com/dholliday3/quarry/store"
@@ -99,6 +100,8 @@ func open(ctx context.Context) (*app, error) {
 		emb = &embed.OpenAI{BaseURL: cfg.EmbeddingsURL, Name: cfg.EmbeddingsModel, APIKey: cfg.EmbeddingsKey,
 			QueryPrefix: cfg.EmbeddingsQueryPrefix, PassagePrefix: cfg.EmbeddingsPassagePrefix, MinSim: cfg.MinSimilarity,
 			Concurrency: cfg.EmbeddingsConcurrency}
+		// A repeated search skips the model's round trip.
+		emb = embed.CacheQueries(emb, cfg.QueryCacheSize, cfg.QueryCacheTTL)
 	} else {
 		log.Warn("no embedding model set; using the offline hashing embedder, which finds shared words, not meaning")
 	}
@@ -123,7 +126,11 @@ func open(ctx context.Context) (*app, error) {
 		}
 		rr = &rerank.HTTP{BaseURL: p.BaseURL, Model: p.Model, APIKey: cfg.RerankKey}
 	}
-	a.engine = &engine.Engine{Store: st, Index: index, Embedder: emb, Reranker: rr, Log: log}
+	fusion, err := search.ParseFusion(cfg.Fusion)
+	if err != nil {
+		return nil, fmt.Errorf("QUARRY_FUSION: %w", err)
+	}
+	a.engine = &engine.Engine{Store: st, Index: index, Embedder: emb, Reranker: rr, Log: log, Fusion: fusion, HybridAlpha: cfg.HybridAlpha}
 	if a.secrets, err = secrets.New(st, cfg.MasterKey); err != nil {
 		return nil, err
 	}

@@ -36,6 +36,11 @@ type Engine struct {
 	// Reranker, when set, reorders the best passages of each search.
 	Reranker rerank.Reranker
 	Log      *slog.Logger
+	// Fusion and HybridAlpha say how hybrid searches merge their keyword
+	// and vector lists (search.Query); zero values mean score fusion,
+	// equally weighted.
+	Fusion      search.Fusion
+	HybridAlpha float64
 	// LiveFetch reads items of index-only sources from the source itself.
 	LiveFetch func(ctx context.Context, src model.Source) (connector.Fetcher, error)
 
@@ -502,7 +507,8 @@ func (e *Engine) Search(ctx context.Context, tenantID string, p acl.Principal, r
 	if !inScope {
 		return []Result{}, nil
 	}
-	q := search.Query{TenantID: tenantID, Text: r.Query, Tokens: p.Tokens, SourceIDs: sources, Mode: r.Mode, Model: e.Embedder.Model()}
+	q := search.Query{TenantID: tenantID, Text: r.Query, Tokens: p.Tokens, SourceIDs: sources, Mode: r.Mode, Model: e.Embedder.Model(),
+		Fusion: e.Fusion, Alpha: e.HybridAlpha}
 	var err error
 	if q.UpdatedAfter, err = ParseTime("updated_after", r.UpdatedAfter); err != nil {
 		return nil, err
@@ -560,9 +566,10 @@ func (e *Engine) Search(ctx context.Context, tenantID string, p acl.Principal, r
 		hits, docs := bestPerDocument(hits)
 		if docs >= r.Limit || exhausted {
 			hits = hits[:min(page, len(hits))]
-			if q.Mode == search.Keyword {
+			if q.Mode != search.Vector {
 				// BM25 scores depend on every passage in the index, including
-				// ones this caller cannot see; return ranks instead.
+				// ones this caller cannot see, and a hybrid score carries
+				// them along; return ranks instead.
 				for i := range hits {
 					hits[i].Score = 1 / float64(search.RRFK+i+1)
 				}

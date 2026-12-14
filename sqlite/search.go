@@ -17,8 +17,8 @@ import (
 func (db *DB) Name() string { return "sqlite (fts5 bm25 + exact vectors)" }
 
 // Search finds passages the caller may see: FTS5 BM25 for keywords, an exact
-// pass over the in-memory embeddings for vectors, fused by reciprocal rank
-// fusion, as the Postgres index does.
+// pass over the in-memory embeddings for vectors, fused as the query says
+// (search.Combine), as the Postgres index does.
 func (db *DB) Search(ctx context.Context, q search.Query) ([]search.Hit, error) {
 	if len(q.Tokens) == 0 || q.Limit <= 0 {
 		return nil, nil
@@ -53,7 +53,7 @@ func (db *DB) Search(ctx context.Context, q search.Query) ([]search.Hit, error) 
 	case search.Vector:
 		out = vec
 	default:
-		out = search.Fuse(kw, vec)
+		return search.Combine(q, kw, vec), nil
 	}
 	if len(out) > q.Limit {
 		out = out[:q.Limit]
