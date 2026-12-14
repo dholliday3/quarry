@@ -490,7 +490,11 @@ func (e *Engine) Search(ctx context.Context, tenantID string, p acl.Principal, r
 	if r.Mode != search.Hybrid && r.Mode != search.Keyword && r.Mode != search.Vector {
 		return nil, fmt.Errorf("mode must be hybrid, keyword or vector")
 	}
-	q := search.Query{TenantID: tenantID, Text: r.Query, Tokens: p.Tokens, SourceIDs: r.SourceIDs, Mode: r.Mode, Model: e.Embedder.Model()}
+	sources, inScope := p.Scope(r.SourceIDs)
+	if !inScope {
+		return []Result{}, nil
+	}
+	q := search.Query{TenantID: tenantID, Text: r.Query, Tokens: p.Tokens, SourceIDs: sources, Mode: r.Mode, Model: e.Embedder.Model()}
 	var err error
 	if q.UpdatedAfter, err = ParseTime("updated_after", r.UpdatedAfter); err != nil {
 		return nil, err
@@ -685,7 +689,7 @@ func (e *Engine) Fetch(ctx context.Context, tenantID string, p acl.Principal, id
 		return model.Document{}, err
 	}
 	d, ok := docs[id]
-	if !ok || !p.CanSee(d.ACL) {
+	if !ok || !p.CanSee(d.ACL) || !p.InScope(d.SourceID) {
 		return model.Document{}, store.ErrNotFound
 	}
 	src, err := e.Store.GetSource(ctx, tenantID, d.SourceID)

@@ -132,6 +132,9 @@ CREATE TABLE IF NOT EXISTS tokens (
 	revoked_at timestamptz
 );
 
+-- Source ids a service or user token is limited to; empty means all.
+ALTER TABLE tokens ADD COLUMN IF NOT EXISTS sources text[] NOT NULL DEFAULT '{}';
+
 CREATE TABLE IF NOT EXISTS sources (
 	id                text PRIMARY KEY,
 	tenant_id         text NOT NULL REFERENCES tenants ON DELETE CASCADE,

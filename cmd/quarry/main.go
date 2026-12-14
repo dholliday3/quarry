@@ -1,7 +1,7 @@
 // Command quarry runs the Quarry server and its admin tasks.
 //
 //	quarry serve                 run the API, sync runner and index copier
-//	quarry token create -kind service [-principal email] [-label text]
+//	quarry token create -kind service [-principal email] [-sources a,b] [-label text]
 //	quarry rebuild-index         rebuild the Typesense copy from Postgres
 //	quarry version
 //
@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -198,12 +199,13 @@ func serve(ctx context.Context) error {
 
 func token(ctx context.Context, args []string) error {
 	if len(args) == 0 || args[0] != "create" {
-		return errors.New("usage: quarry token create -kind admin|service|user|connector [-principal email] [-source id] [-label text]")
+		return errors.New("usage: quarry token create -kind admin|service|user|connector [-principal email] [-source id] [-sources ids,names or kinds] [-label text]")
 	}
 	fs := flag.NewFlagSet("token create", flag.ContinueOnError)
 	kind := fs.String("kind", "", "admin, service, user or connector")
 	principal := fs.String("principal", "", "the person, for user tokens")
 	source := fs.String("source", "", "the push source, for connector tokens")
+	sources := fs.String("sources", "", "comma-separated source ids, names or kinds a service or user token is limited to")
 	label := fs.String("label", "", "a note on what the token is for")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
@@ -232,7 +234,21 @@ func token(ctx context.Context, args []string) error {
 			return errors.New("connector tokens are only for push sources")
 		}
 	}
-	_, secret, err := a.store.CreateToken(ctx, model.Token{TenantID: a.cfg.Tenant, Kind: k, Principal: *principal, SourceID: *source, Label: *label})
+	var scope []string
+	if strings.TrimSpace(*sources) != "" {
+		if k != model.Service && k != model.User {
+			return errors.New("-sources is only for service and user tokens")
+		}
+		all, err := a.store.ListSources(ctx, a.cfg.Tenant)
+		if err != nil {
+			return err
+		}
+		var unmatched string
+		if scope, unmatched = model.MatchSources(all, strings.Split(*sources, ",")); unmatched != "" {
+			return fmt.Errorf("no source with the id, name or kind %q", unmatched)
+		}
+	}
+	_, secret, err := a.store.CreateToken(ctx, model.Token{TenantID: a.cfg.Tenant, Kind: k, Principal: *principal, SourceID: *source, Sources: scope, Label: *label})
 	if err != nil {
 		return err
 	}

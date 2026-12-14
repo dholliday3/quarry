@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -533,4 +534,71 @@ func TestSearchFiltersBySourceNameAndRefusesBadValues(t *testing.T) {
 		}
 	}
 	en.must(search(map[string]any{"query": "payroll", "updated_after": "2026-01-01"}), 200, &out)
+}
+
+func TestTokensLimitedToSources(t *testing.T) {
+	en := newEnv(t)
+	var hr struct{ ID string }
+	en.must(en.do("POST", "/v1/sources", en.admin, nil, map[string]any{"kind": "push", "name": "hr"}), 201, &hr)
+	en.must(en.do("POST", "/v1/sources/"+hr.ID+"/documents", en.admin, nil, map[string]any{"upsert": []map[string]any{
+		{"external_id": "leave", "title": "Payroll leave policy", "text": "How payroll handles parental leave.", "acl": []string{"public"}},
+	}}), 200, nil)
+	// Admin tokens and connector tokens take no scope; names resolve to ids.
+	if r := en.do("POST", "/v1/tokens", en.admin, nil, map[string]any{"kind": "admin", "sources": []string{"hr"}}); r.status != 400 {
+		t.Errorf("admin with sources: %d", r.status)
+	}
+	if r := en.do("POST", "/v1/tokens", en.admin, nil, map[string]any{"kind": "service", "sources": []string{"nope"}}); r.status != 400 {
+		t.Errorf("unknown source: %d", r.status)
+	}
+	var tok struct {
+		Token   string
+		Sources []string
+	}
+	en.must(en.do("POST", "/v1/tokens", en.admin, nil, map[string]any{"kind": "service", "sources": []string{"hr"}}), 201, &tok)
+	if len(tok.Sources) != 1 || tok.Sources[0] != hr.ID {
+		t.Fatalf("scope stored as %v", tok.Sources)
+	}
+	scoped := tok.Token
+
+	if got := en.titles(en.service, "", "payroll"); len(got) != 2 {
+		t.Errorf("unscoped token sees both sources: %v", got)
+	}
+	if got := en.titles(scoped, "", "payroll"); len(got) != 1 || got[0] != "Payroll leave policy" {
+		t.Errorf("scoped token: %v", got)
+	}
+	// Naming a source outside the scope finds no such source.
+	if r := en.do("POST", "/v1/search", scoped, nil, map[string]any{"query": "payroll", "sources": []string{"wiki"}}); r.status != 400 {
+		t.Errorf("out-of-scope source: %d %s", r.status, r.body)
+	}
+	if r := en.do("POST", "/v1/search", scoped, nil, map[string]any{"query": "payroll", "sources": []string{en.wiki}}); r.status != 400 {
+		t.Errorf("out-of-scope source id: %d %s", r.status, r.body)
+	}
+	// Fetch and listing stay inside the scope too.
+	if r := en.do("GET", "/v1/documents/"+en.public, scoped, nil, nil); r.status != 404 {
+		t.Errorf("fetch outside scope: %d", r.status)
+	}
+	en.must(en.do("GET", "/v1/documents/"+model.DocumentID(hr.ID, "leave"), scoped, nil, nil), 200, nil)
+	var list struct{ Sources []struct{ ID string } }
+	en.must(en.do("GET", "/v1/sources", scoped, nil, nil), 200, &list)
+	if len(list.Sources) != 1 || list.Sources[0].ID != hr.ID {
+		t.Errorf("listing: %v", list.Sources)
+	}
+	// MCP and the token listing.
+	res := en.call(scoped, "", "search", map[string]any{"query": "payroll"})
+	if s, _ := json.Marshal(res); strings.Contains(string(s), "Onboarding") || !strings.Contains(string(s), "Payroll leave policy") {
+		t.Errorf("MCP search: %s", s)
+	}
+	res = en.call(scoped, "", "fetch", map[string]any{"id": en.public})
+	if res["isError"] != true {
+		t.Errorf("MCP fetch outside scope: %v", res)
+	}
+	var tokens struct{ Tokens []model.Token }
+	en.must(en.do("GET", "/v1/tokens", en.admin, nil, nil), 200, &tokens)
+	found := false
+	for _, tk := range tokens.Tokens {
+		found = found || (len(tk.Sources) == 1 && tk.Sources[0] == hr.ID)
+	}
+	if !found {
+		t.Errorf("token listing lacks the scope: %v", tokens.Tokens)
+	}
 }

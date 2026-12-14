@@ -507,6 +507,19 @@ func records(t *testing.T, e *engine.Engine) {
 	if list, _ := s.ListTokens(ctx, Tenant); len(list) != 1 {
 		t.Fatalf("tokens %v", list)
 	}
+	if len(got.Sources) != 0 {
+		t.Fatalf("an unscoped token came back scoped: %v", got.Sources)
+	}
+	_, scopedSecret, err := s.CreateToken(ctx, model.Token{TenantID: Tenant, Kind: model.Service, Sources: []string{"src_a", "src_b"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.LookupToken(ctx, scopedSecret); err != nil || !slices.Equal(got.Sources, []string{"src_a", "src_b"}) {
+		t.Fatalf("scoped token: %+v %v", got, err)
+	}
+	if list, _ := s.ListTokens(ctx, Tenant); len(list) != 2 {
+		t.Fatalf("tokens %v", list)
+	}
 	if err := s.RevokeToken(ctx, Tenant, tok.ID); err != nil {
 		t.Fatal(err)
 	}

@@ -103,6 +103,12 @@ func Open(ctx context.Context, path string, opt Options) (*DB, error) {
 	if version > schemaVersion {
 		return fail(fmt.Errorf("sqlite: %s was written by a newer Quarry (schema %d, this build knows %d)", path, version, schemaVersion))
 	}
+	if version == 1 {
+		// 2: tokens may be limited to some sources.
+		if _, err := db.w.ExecContext(ctx, `ALTER TABLE tokens ADD COLUMN sources TEXT NOT NULL DEFAULT '[]'`); err != nil {
+			return fail(fmt.Errorf("sqlite: migrate to schema 2: %w", err))
+		}
+	}
 	if _, err := db.w.ExecContext(ctx, schema+fmt.Sprintf("PRAGMA user_version = %d;", schemaVersion)); err != nil {
 		return fail(fmt.Errorf("sqlite: migrate: %w", err))
 	}
@@ -219,7 +225,7 @@ func affected(res sql.Result, err error) error {
 }
 
 // schemaVersion is stored in PRAGMA user_version, for future migrations.
-const schemaVersion = 1
+const schemaVersion = 2
 
 const schema = `
 CREATE TABLE IF NOT EXISTS tenants (
@@ -236,7 +242,8 @@ CREATE TABLE IF NOT EXISTS tokens (
 	source_id  TEXT NOT NULL DEFAULT '',
 	label      TEXT NOT NULL DEFAULT '',
 	created_at INTEGER NOT NULL,
-	revoked_at INTEGER
+	revoked_at INTEGER,
+	sources    TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE TABLE IF NOT EXISTS sources (

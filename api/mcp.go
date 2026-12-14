@@ -160,7 +160,7 @@ func (s *server) toolSearch(ctx context.Context, c *caller, args searchArgs) (se
 	if err != nil {
 		return searchOutput{}, errors.New(err.(*apiError).message)
 	}
-	if req.SourceIDs, err = s.resolveSources(ctx, c.tenant, req.SourceIDs); err != nil {
+	if req.SourceIDs, err = s.resolveSources(ctx, c, req.SourceIDs); err != nil {
 		var ae *apiError
 		if errors.As(err, &ae) {
 			return searchOutput{}, errors.New(ae.message)

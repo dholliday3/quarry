@@ -51,12 +51,12 @@ func (s *Store) ImportToken(ctx context.Context, t model.Token, secret string) (
 	t.ID = randomID("tok_", 8)
 	t.Principal = strings.ToLower(strings.TrimSpace(t.Principal))
 	err := s.Pool.QueryRow(ctx, `
-		INSERT INTO tokens (id, tenant_id, hash, kind, principal, source_id, label)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		INSERT INTO tokens (id, tenant_id, hash, kind, principal, source_id, label, sources)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		ON CONFLICT (hash) DO UPDATE SET hash = EXCLUDED.hash
-		RETURNING id, created_at`,
-		t.ID, t.TenantID, hashToken(secret), string(t.Kind), t.Principal, t.SourceID, t.Label,
-	).Scan(&t.ID, &t.CreatedAt)
+		RETURNING id, created_at, sources`,
+		t.ID, t.TenantID, hashToken(secret), string(t.Kind), t.Principal, t.SourceID, t.Label, nonNil(t.Sources),
+	).Scan(&t.ID, &t.CreatedAt, &t.Sources)
 	return t, err
 }
 
@@ -65,16 +65,16 @@ func (s *Store) LookupToken(ctx context.Context, secret string) (model.Token, er
 	var t model.Token
 	var kind string
 	err := s.Pool.QueryRow(ctx, `
-		SELECT id, tenant_id, kind, principal, source_id, label, created_at
+		SELECT id, tenant_id, kind, principal, source_id, label, created_at, sources
 		FROM tokens WHERE hash = $1 AND revoked_at IS NULL`, hashToken(secret),
-	).Scan(&t.ID, &t.TenantID, &kind, &t.Principal, &t.SourceID, &t.Label, &t.CreatedAt)
+	).Scan(&t.ID, &t.TenantID, &kind, &t.Principal, &t.SourceID, &t.Label, &t.CreatedAt, &t.Sources)
 	t.Kind = model.TokenKind(kind)
 	return t, notFound(err)
 }
 
 func (s *Store) ListTokens(ctx context.Context, tenantID string) ([]model.Token, error) {
 	rows, err := s.Pool.Query(ctx, `
-		SELECT id, kind, principal, source_id, label, created_at FROM tokens
+		SELECT id, kind, principal, source_id, label, created_at, sources FROM tokens
 		WHERE tenant_id = $1 AND revoked_at IS NULL ORDER BY created_at`, tenantID)
 	if err != nil {
 		return nil, err
@@ -84,7 +84,7 @@ func (s *Store) ListTokens(ctx context.Context, tenantID string) ([]model.Token,
 	for rows.Next() {
 		var t model.Token
 		var kind string
-		if err := rows.Scan(&t.ID, &kind, &t.Principal, &t.SourceID, &t.Label, &t.CreatedAt); err != nil {
+		if err := rows.Scan(&t.ID, &kind, &t.Principal, &t.SourceID, &t.Label, &t.CreatedAt, &t.Sources); err != nil {
 			return nil, err
 		}
 		t.Kind = model.TokenKind(kind)
@@ -100,4 +100,11 @@ func (s *Store) RevokeToken(ctx context.Context, tenantID, id string) error {
 		return ErrNotFound
 	}
 	return err
+}
+
+func nonNil(xs []string) []string {
+	if xs == nil {
+		return []string{}
+	}
+	return xs
 }

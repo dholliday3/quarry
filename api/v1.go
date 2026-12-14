@@ -56,10 +56,12 @@ func (b searchBody) request() (engine.Request, error) {
 		UpdatedAfter: b.UpdatedAfter, UpdatedBefore: b.UpdatedBefore, Authors: b.Authors, RecencyBoost: b.RecencyBoost}, nil
 }
 
-// resolveSources turns source ids, names and kinds into ids. A value that
-// names no source of the tenant is an error, so a typo does not quietly
-// search everything or nothing.
-func (s *server) resolveSources(ctx context.Context, tenantID string, values []string) ([]string, error) {
+// resolveSources turns source ids, names and kinds into ids, among the
+// sources the caller may read. A value that names none is an error, so a
+// typo (or a source outside a token's scope) does not quietly search
+// everything or nothing.
+func (s *server) resolveSources(ctx context.Context, c *caller, values []string) ([]string, error) {
+	tenantID := c.tenant
 	if len(values) == 0 {
 		return nil, nil
 	}
@@ -67,21 +69,15 @@ func (s *server) resolveSources(ctx context.Context, tenantID string, values []s
 	if err != nil {
 		return nil, err
 	}
-	var ids []string
-	for _, v := range values {
-		v = strings.TrimSpace(v)
-		found := false
-		for _, src := range all {
-			if src.ID == v || strings.EqualFold(src.Name, v) || strings.EqualFold(src.Kind, v) {
-				if !slices.Contains(ids, src.ID) {
-					ids = append(ids, src.ID)
-				}
-				found = true
-			}
+	var visible []model.Source
+	for _, src := range all {
+		if c.principal.InScope(src.ID) {
+			visible = append(visible, src)
 		}
-		if !found {
-			return nil, badRequest("no source with the id, name or kind %q", v)
-		}
+	}
+	ids, unmatched := model.MatchSources(visible, values)
+	if unmatched != "" {
+		return nil, badRequest("no source with the id, name or kind %q", unmatched)
 	}
 	return ids, nil
 }
@@ -95,7 +91,7 @@ func (s *server) search(w http.ResponseWriter, r *http.Request, c *caller) error
 	if err != nil {
 		return err
 	}
-	if req.SourceIDs, err = s.resolveSources(r.Context(), c.tenant, req.SourceIDs); err != nil {
+	if req.SourceIDs, err = s.resolveSources(r.Context(), c, req.SourceIDs); err != nil {
 		return err
 	}
 	results, err := s.Engine.Search(r.Context(), c.tenant, c.principal, req)
@@ -166,9 +162,15 @@ func viewSource(src model.Source, admin bool, count int64) sourceView {
 }
 
 func (s *server) listSources(w http.ResponseWriter, r *http.Request, c *caller) error {
-	srcs, err := s.Engine.Store.ListSources(r.Context(), c.tenant)
+	all, err := s.Engine.Store.ListSources(r.Context(), c.tenant)
 	if err != nil {
 		return err
+	}
+	var srcs []model.Source
+	for _, src := range all {
+		if c.principal.InScope(src.ID) {
+			srcs = append(srcs, src)
+		}
 	}
 	admin := c.kind == model.Admin
 	var counts map[string]int64
@@ -484,7 +486,10 @@ type tokenBody struct {
 	Kind      string `json:"kind"`
 	Principal string `json:"principal"`
 	SourceID  string `json:"source_id"`
-	Label     string `json:"label"`
+	// Sources limits a service or user token to these sources (ids, names
+	// or kinds, stored as the ids they name now).
+	Sources []string `json:"sources"`
+	Label   string   `json:"label"`
 }
 
 type createdToken struct {
@@ -533,6 +538,14 @@ func (s *server) createToken(w http.ResponseWriter, r *http.Request, c *caller) 
 	}
 	if kind != model.Connector && sourceID != "" {
 		return badRequest("only connector tokens take a source_id")
+	}
+	if len(body.Sources) > 0 {
+		if kind != model.Service && kind != model.User {
+			return badRequest("only service and user tokens take sources")
+		}
+		if t.Sources, err = s.resolveSources(r.Context(), c, body.Sources); err != nil {
+			return err
+		}
 	}
 	tok, secret, err := s.Engine.Store.CreateToken(r.Context(), t)
 	if err != nil {

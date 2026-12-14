@@ -70,6 +70,9 @@ func (s *server) authenticate(r *http.Request) (*caller, error) {
 			return nil, err
 		}
 	}
+	if tok.Kind == model.Service || tok.Kind == model.User {
+		c.principal.Sources = tok.Sources
+	}
 	return c, nil
 }
 
