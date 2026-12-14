@@ -3,3 +3,4 @@ target
 data
 reference/
 bench/data/
+bench/embed-cache/

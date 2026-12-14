@@ -1,22 +1,111 @@
 name: bench
-# The search quality and speed gate: BEIR datasets with a real embedding
-# model, and the synthetic enterprise corpus at the 100k tier, on both
-# search backends. Runs on demand and on every push to main.
+# The search quality and speed gate. BEIR datasets with a real embedding
+# model (bge-small through Text Embeddings Inference) on both search
+# backends, and the synthetic enterprise corpus for latency, permission
+# leaks and resource use.
+#
+# Runs only when started by hand (Actions > bench > Run workflow), because a
+# cold run takes hours of runner time on a private repository's 2-CPU
+# runners. Model vectors are cached per dataset and saved even when a run
+# stops early, so a later run picks up where the last one ended and a warm
+# run takes minutes.
 on:
   workflow_dispatch:
     inputs:
       passages:
         description: synthetic tier (10k, 100k, 1m)
         default: 100k
-  push:
-    branches: [main]
 concurrency:
   group: bench-${{ github.ref }}
   cancel-in-progress: true
+env:
+  QUARRY_BENCH_DATABASE_URL: postgres://quarry:quarry@localhost:5432/quarry?sslmode=disable
+  TS: -typesense-url http://localhost:8108 -typesense-key quarry
 jobs:
-  bench:
+  beir:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        dataset: [scifact, nfcorpus, fiqa]
+    services:
+      postgres:
+        image: paradedb/paradedb:0.28.0-pg17
+        env:
+          POSTGRES_USER: quarry
+          POSTGRES_PASSWORD: quarry
+          POSTGRES_DB: quarry
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U quarry" --health-interval 5s
+          --health-timeout 5s --health-retries 10
+      typesense:
+        image: typesense/typesense:30.1
+        env:
+          TYPESENSE_API_KEY: quarry
+          TYPESENSE_DATA_DIR: /tmp
+        ports: ["8108:8108"]
+    env:
+      EMBED: -embedder openai -embed-url http://localhost:8080/v1 -embed-model BAAI/bge-small-en-v1.5 -embed-cache bench/embed-cache
+      # bge models expect this before queries, not passages.
+      QUERY_PREFIX: "Represent this sentence for searching relevant passages: "
+      DS: ${{ matrix.dataset }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Start the embedding model (Text Embeddings Inference, bge-small)
+        run: |
+          docker run -d --name tei -p 8080:80 ghcr.io/huggingface/text-embeddings-inference:cpu-1.8 --model-id BAAI/bge-small-en-v1.5 --auto-truncate
+          timeout 600 sh -c 'until curl -fs localhost:8080/health; do sleep 3; done'
+      - uses: actions/cache@v4
+        with:
+          path: bench/data
+          key: beir-v1-${{ matrix.dataset }}
+      - name: Restore model vectors
+        uses: actions/cache/restore@v4
+        with:
+          path: bench/embed-cache
+          key: embed-bge-small-${{ matrix.dataset }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: embed-bge-small-${{ matrix.dataset }}-
+      - run: bench/fetch-beir.sh "$DS"
+      - run: go build -o quarry-bench ./cmd/quarry-bench
+      # Postgres goes first and embeds the corpus; the time limit leaves room
+      # to save the vectors if it doesn't finish.
+      - name: Postgres
+        id: postgres
+        run: |
+          timeout 290m ./quarry-bench run -backend postgres $EMBED -query-prefix "$QUERY_PREFIX" -dataset "bench/data/$DS" \
+            -out "results-$DS-postgres.json" -md "results-$DS-postgres.md"
+          cat "results-$DS-postgres.md"
+      - name: Save model vectors
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: bench/embed-cache
+          key: embed-bge-small-${{ matrix.dataset }}-${{ github.run_id }}-${{ github.run_attempt }}
+      # Typesense reuses the vectors Postgres just embedded.
+      - name: Typesense
+        if: always() && steps.postgres.outcome == 'success'
+        run: |
+          ./quarry-bench run -backend typesense $TS $EMBED -query-prefix "$QUERY_PREFIX" -dataset "bench/data/$DS" \
+            -out "results-$DS-typesense.json" -md "results-$DS-typesense.md"
+          cat "results-$DS-typesense.md"
+      - name: Summary
+        if: always()
+        run: cat results-*.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-${{ matrix.dataset }}
+          path: results-*
+          if-no-files-found: ignore
+
+  synthetic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -38,44 +127,23 @@ jobs:
           TYPESENSE_API_KEY: quarry
           TYPESENSE_DATA_DIR: /tmp
         ports: ["8108:8108"]
-    env:
-      QUARRY_BENCH_DATABASE_URL: postgres://quarry:quarry@localhost:5432/quarry?sslmode=disable
-      TS: -typesense-url http://localhost:8108 -typesense-key quarry
-      EMBED: -embedder openai -embed-url http://localhost:8080/v1 -embed-model BAAI/bge-small-en-v1.5
-      # bge models expect this before queries, not passages.
-      QUERY_PREFIX: "Represent this sentence for searching relevant passages: "
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Start the embedding model (Text Embeddings Inference, bge-small)
-        run: |
-          docker run -d --name tei -p 8080:80 ghcr.io/huggingface/text-embeddings-inference:cpu-1.8 --model-id BAAI/bge-small-en-v1.5 --auto-truncate
-          timeout 600 sh -c 'until curl -fs localhost:8080/health; do sleep 3; done'
-      - uses: actions/cache@v4
-        with:
-          path: bench/data
-          key: beir-v1
-      - run: bench/fetch-beir.sh scifact nfcorpus fiqa
       - run: go build -o quarry-bench ./cmd/quarry-bench
-      - name: BEIR SciFact, NFCorpus and FiQA
-        run: |
-          for d in scifact nfcorpus fiqa; do
-            ./quarry-bench run -backend ${{ matrix.backend }} $TS $EMBED -query-prefix "$QUERY_PREFIX" -dataset bench/data/$d \
-              -out results-$d-${{ matrix.backend }}.json -md results-$d-${{ matrix.backend }}.md || status=1
-          done
-          exit ${status:-0}
       - name: Synthetic enterprise corpus (hash embedder; latency, leaks, resources)
-        if: always()
         run: |
           ./quarry-bench run -backend ${{ matrix.backend }} $TS -passages ${{ inputs.passages || '100k' }} \
             -out results-synthetic-${{ matrix.backend }}.json -md results-synthetic-${{ matrix.backend }}.md
+          cat results-synthetic-${{ matrix.backend }}.md
       - name: Summary
         if: always()
         run: cat results-*.md >> "$GITHUB_STEP_SUMMARY" || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: bench-${{ matrix.backend }}
+          name: bench-synthetic-${{ matrix.backend }}
           path: results-*
+          if-no-files-found: ignore
