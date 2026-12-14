@@ -12,11 +12,14 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -28,8 +31,10 @@ import (
 	"github.com/dholliday3/quarry/engine"
 	"github.com/dholliday3/quarry/model"
 	"github.com/dholliday3/quarry/rerank"
+	"github.com/dholliday3/quarry/search"
 	pgsearch "github.com/dholliday3/quarry/search/postgres"
 	"github.com/dholliday3/quarry/secrets"
+	"github.com/dholliday3/quarry/sqlite"
 	"github.com/dholliday3/quarry/store"
 	"github.com/dholliday3/quarry/syncer"
 )
@@ -64,15 +69,51 @@ func main() {
 
 // app is everything the commands share.
 type app struct {
-	cfg     config.Config
-	log     *slog.Logger
-	store   *store.Store
+	cfg config.Config
+	log *slog.Logger
+	// store is Postgres or a SQLite file; close releases it.
+	store   store.Backend
+	close   func()
 	engine  *engine.Engine
 	secrets *secrets.Secrets
 	runner  *syncer.Runner
 }
 
-func open(ctx context.Context) (*app, error) {
+// openDB opens the database QUARRY_DATABASE_URL names: a SQLite file, which
+// is also its own search index, or Postgres with its index. Only serve
+// creates a SQLite file; other commands refuse one that is missing, which
+// is most often a relative path read from another directory.
+func openDB(ctx context.Context, cfg config.Config, log *slog.Logger, create bool) (store.Backend, search.Index, func(), error) {
+	if cfg.SQLitePath != "" {
+		if !create {
+			if _, err := os.Stat(cfg.SQLitePath); errors.Is(err, fs.ErrNotExist) {
+				return nil, nil, nil, fmt.Errorf("database: there is no SQLite database at %s; check QUARRY_DATABASE_URL, or run quarry serve once to create it", cfg.SQLitePath)
+			}
+		}
+		db, err := sqlite.Open(ctx, cfg.SQLitePath, sqlite.Options{ReadConns: int(cfg.DatabaseConn)})
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("database: %w", err)
+		}
+		return db, db, func() { db.Close() }, nil
+	}
+	st, err := store.Open(ctx, cfg.DatabaseURL, cfg.DatabaseConn)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("database: %w", err)
+	}
+	index, err := pgsearch.Open(ctx, st.Pool, cfg.RequireBM25)
+	if err != nil {
+		st.Close()
+		return nil, nil, nil, err
+	}
+	if !index.BM25 {
+		log.Warn("pg_search is not installed; keyword search uses Postgres full-text ranking, which is weaker and slower at scale")
+	}
+	return st, index, st.Close, nil
+}
+
+// open opens the database and builds the engine; create says whether a
+// missing SQLite file may be created (only serve does).
+func open(ctx context.Context, create bool) (*app, error) {
 	cfg, err := config.FromEnv()
 	if err != nil {
 		return nil, err
@@ -82,14 +123,20 @@ func open(ctx context.Context) (*app, error) {
 		return nil, fmt.Errorf("QUARRY_LOG_LEVEL: %w", err)
 	}
 	log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
-	st, err := store.Open(ctx, cfg.DatabaseURL, cfg.DatabaseConn)
+	st, index, closeDB, err := openDB(ctx, cfg, log, create)
 	if err != nil {
-		return nil, fmt.Errorf("database: %w", err)
+		return nil, err
 	}
+	a := &app{cfg: cfg, log: log, store: st, close: closeDB}
+	opened := false
+	defer func() {
+		if !opened {
+			closeDB()
+		}
+	}()
 	if err := st.EnsureTenant(ctx, cfg.Tenant, cfg.Tenant); err != nil {
 		return nil, err
 	}
-	a := &app{cfg: cfg, log: log, store: st}
 	hashMin := cfg.MinSimilarity
 	if os.Getenv("QUARRY_MIN_SIMILARITY") == "" {
 		hashMin = 0.15 // unrelated texts share a few hashed words
@@ -101,13 +148,6 @@ func open(ctx context.Context) (*app, error) {
 			Concurrency: cfg.EmbeddingsConcurrency}
 	} else {
 		log.Warn("no embedding model set; using the offline hashing embedder, which finds shared words, not meaning")
-	}
-	index, err := pgsearch.Open(ctx, st.Pool, cfg.RequireBM25)
-	if err != nil {
-		return nil, err
-	}
-	if !index.BM25 {
-		log.Warn("pg_search is not installed; keyword search uses Postgres full-text ranking, which is weaker and slower at scale")
 	}
 	var rr rerank.Reranker
 	if cfg.RerankProvider != "" {
@@ -140,6 +180,7 @@ func open(ctx context.Context) (*app, error) {
 			return nil, err
 		}
 	}
+	opened = true
 	return a, nil
 }
 
@@ -148,13 +189,17 @@ func open(ctx context.Context) (*app, error) {
 // every passage is rebuilt if the passage format changed.
 func (a *app) upgrade(ctx context.Context) {
 	start := time.Now()
-	if n, err := a.store.BackfillPassageMeta(ctx); err != nil {
-		if ctx.Err() == nil {
-			a.log.Error("upgrade: filling passage dates and authors failed; it is retried on the next start", "error", err)
+	// Only Postgres has passages from before they carried dates and
+	// authors; SQLite reads them from the document.
+	if pg, ok := a.store.(*store.Store); ok {
+		if n, err := pg.BackfillPassageMeta(ctx); err != nil {
+			if ctx.Err() == nil {
+				a.log.Error("upgrade: filling passage dates and authors failed; it is retried on the next start", "error", err)
+			}
+			return
+		} else if n > 0 {
+			a.log.Info("upgrade: filled passage dates and authors", "passages", n, "took", time.Since(start))
 		}
-		return
-	} else if n > 0 {
-		a.log.Info("upgrade: filled passage dates and authors", "passages", n, "took", time.Since(start))
 	}
 	if err := a.engine.Upgrade(ctx, a.cfg.Tenant); err != nil && ctx.Err() == nil {
 		a.log.Error("upgrade: rebuilding passages failed; it is retried on the next start", "error", err)
@@ -165,11 +210,11 @@ func serve(ctx context.Context) error {
 	if err := isolatePDF(); err != nil {
 		return err
 	}
-	a, err := open(ctx)
+	a, err := open(ctx, true)
 	if err != nil {
 		return err
 	}
-	defer a.store.Close()
+	defer a.close()
 	srv := &http.Server{
 		Addr: a.cfg.Addr,
 		Handler: api.New(api.Deps{Engine: a.engine, Runner: a.runner, Secrets: a.secrets, Log: a.log, Tenant: a.cfg.Tenant,
@@ -179,11 +224,29 @@ func serve(ctx context.Context) error {
 		WriteTimeout:      6 * time.Minute,
 		IdleTimeout:       2 * time.Minute,
 	}
-	go a.upgrade(ctx)
-	go a.runner.Run(ctx)
+	// Bind before starting background work, so a taken port stops the
+	// server before any sync takes a lease.
+	l, err := net.Listen("tcp", a.cfg.Addr)
+	if err != nil {
+		return err
+	}
+	// The runner and the upgrade write to the store: they must stop, and
+	// release their leases, before the deferred close above.
+	bg, stopBG := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	defer func() {
+		stopBG()
+		wg.Wait()
+	}()
+	wg.Go(func() { a.upgrade(bg) })
+	wg.Go(func() { a.runner.Run(bg) })
 	errc := make(chan error, 1)
-	go func() { errc <- srv.ListenAndServe() }()
-	a.log.Info("quarry listening", "addr", a.cfg.Addr, "search", a.engine.Index.Name(), "embedder", a.engine.Embedder.Model(), "version", version)
+	go func() { errc <- srv.Serve(l) }()
+	attrs := []any{"addr", l.Addr().String(), "search", a.engine.Index.Name(), "embedder", a.engine.Embedder.Model(), "version", version}
+	if a.cfg.SQLitePath != "" {
+		attrs = append(attrs, "database", a.cfg.SQLitePath)
+	}
+	a.log.Info("quarry listening", attrs...)
 	select {
 	case err := <-errc:
 		return err
@@ -220,11 +283,11 @@ func token(ctx context.Context, args []string) error {
 	if (k == model.Connector) != (*source != "") {
 		return errors.New("-source is required for connector tokens and only for them")
 	}
-	a, err := open(ctx)
+	a, err := open(ctx, false)
 	if err != nil {
 		return err
 	}
-	defer a.store.Close()
+	defer a.close()
 	if k == model.Connector {
 		src, err := a.store.GetSource(ctx, a.cfg.Tenant, *source)
 		if err != nil {

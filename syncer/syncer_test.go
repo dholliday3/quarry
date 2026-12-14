@@ -219,3 +219,57 @@ func TestOneFailedLeaseRenewalDoesNotStopARun(t *testing.T) {
 		t.Fatal("the failing renewal never happened")
 	}
 }
+
+// blocked waits for its run to be cancelled, saying when it has started.
+type blocked struct{ started chan<- struct{} }
+
+func (b blocked) NextBatch(ctx context.Context, _ string) (connector.Batch, error) {
+	b.started <- struct{}{}
+	<-ctx.Done()
+	return connector.Batch{}, ctx.Err()
+}
+
+// slowEnd releases leases slowly, as a busy database would.
+type slowEnd struct{ *store.Store }
+
+func (s slowEnd) EndSync(ctx context.Context, f store.Fence, runErr error) error {
+	time.Sleep(200 * time.Millisecond)
+	return s.Store.EndSync(ctx, f, runErr)
+}
+
+func TestRunReleasesLeasesBeforeReturning(t *testing.T) {
+	e := testenv.Engine(t)
+	e.Store = slowEnd{e.Store.(*store.Store)}
+	started := make(chan struct{}, 1)
+	reg := connector.NewRegistry()
+	reg.Register("blocked", func(json.RawMessage, connector.Env) (connector.Connector, error) {
+		return blocked{started}, nil
+	})
+	sec, _ := secrets.New(e.Store, "")
+	r := &syncer.Runner{Engine: e, Registry: reg, Secrets: sec, Lease: time.Minute}
+	src := testenv.Source(t, e, "blocked", "b")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { r.Run(ctx); close(done) }()
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the sync never started")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not return after its context ended")
+	}
+	// Run has returned, so the store could close now: the lease must be free.
+	bg := context.Background()
+	s, err := e.Store.GetSource(bg, testenv.Tenant, src.ID)
+	if err != nil || s.Syncing {
+		t.Fatalf("after Run returned: syncing %v, %v", s.Syncing, err)
+	}
+	runs, err := e.Store.(store.Activity).SyncRuns(bg, testenv.Tenant, src.ID, 10)
+	if err != nil || len(runs) != 1 || runs[0].Error == "" {
+		t.Fatalf("the cancelled run should be recorded with its error: %+v %v", runs, err)
+	}
+}
