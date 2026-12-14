@@ -177,4 +177,22 @@ that system's permissions.
 | `slack` | Slack public and private channels | Channel membership; guests excluded from public channels; a channel whose privacy changes is re-read | `RetainRange` per channel window; whole channels when left | Events API webhook |
 | `google_drive` | Google Drive, My Drive and shared drives | File permissions, read as the owner when needed | Changes feed | No; scheduled |
 | `google_groups` | Google Workspace groups | Directory membership, nested groups flattened | Full membership each run | No; scheduled |
+| `github` | Issues and pull requests, with comments, in one owner's repositories | Repository visibility: public to everyone, internal to the organization's members, private to its collaborators | Full listing every `reconcile_hours`; removed repositories every run | No; scheduled |
 | `push` | Anything | Whatever the sender maps | Any | Whenever the sender sends |
+
+### GitHub
+
+```json
+{"token": "env:QUARRY_SOURCE_GITHUB_TOKEN", "owner": "acme",
+ "repos": ["api", "web"], "emails": {"octocat": "octo@acme.com"}}
+```
+
+- `owner` is an organization or a user; `repos` limits the run to those repositories (all of the owner's otherwise).
+- `include_issues`, `include_prs` and `include_comments` default to true. Comments are part of the document; Onyx's connector indexes only the body.
+- People are matched to GitHub logins by `emails` first, then by the public email on their profile. A collaborator with neither can't be matched, so they won't see private repositories in Quarry; the sync log counts them.
+- The token needs read access to issues, pull requests and metadata (classic: `repo`). GitHub lists a repository's collaborators only to someone with push access, so the token's account needs that on private repositories; without it a private repository is indexed but nobody can see it, and the run logs a warning. For internal repositories it also needs to read the organization's members.
+- Each run reads what changed since the last one. Every `reconcile_hours` (6 by default, 0 for every run) a run lists every issue so that deleted ones are removed. A repository whose visibility changes is read again in full.
+- Rate limits are waited out, up to 15 minutes; a longer wait fails the run and the next run resumes.
+- `api_url` points at GitHub Enterprise Server and needs `QUARRY_ALLOW_CUSTOM_ENDPOINTS`.
+
+Ported from the shape of Onyx's MIT-licensed GitHub connector (Copyright (c) 2023-present DanswerAI, Inc.); the permission handling is Quarry's own.
