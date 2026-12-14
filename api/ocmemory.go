@@ -104,6 +104,8 @@ func (s *server) ocMemory(w http.ResponseWriter, r *http.Request, c *caller) err
 			return ocErr(ctx, err)
 		}
 	}
+	// The token's source scope still holds, whoever the partition names.
+	principal.Sources = c.principal.Sources
 	as := &caller{token: c.token, tenant: c.tenant, kind: c.kind, principal: principal}
 
 	switch req.Operation {
@@ -136,10 +138,13 @@ func (s *server) ocRecall(ctx context.Context, w http.ResponseWriter, c *caller,
 		writeJSON(w, http.StatusOK, map[string]any{"text": "", "sources": []ocSource{}})
 		return nil
 	}
-	results, err := s.Engine.Search(ctx, c.tenant, c.principal, engine.Request{Query: query, Limit: ocRecallHits})
+	start := time.Now()
+	recall := engine.Request{Query: query, Limit: ocRecallHits}
+	results, err := s.Engine.Search(ctx, c.tenant, c.principal, recall)
 	if err != nil {
 		return ocErr(ctx, err)
 	}
+	s.logSearch(c, "memory", recall, len(results), start)
 	names := map[string]string{}
 	if srcs, err := s.Engine.Store.ListSources(ctx, c.tenant); err == nil {
 		for _, src := range srcs {
@@ -197,7 +202,7 @@ func (s *server) ocTool(ctx context.Context, w http.ResponseWriter, c *caller, r
 		if err := json.Unmarshal(args, &a); err != nil {
 			return newError(http.StatusBadRequest, "invalid_arguments", "search takes {query, limit?, mode?}")
 		}
-		out, err := s.toolSearch(ctx, c, a)
+		out, err := s.toolSearch(ctx, c, "memory", a)
 		if err != nil {
 			return toolFailed(ctx, err)
 		}

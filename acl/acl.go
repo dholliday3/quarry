@@ -49,6 +49,40 @@ func Normalize(tokens []string) []string {
 type Principal struct {
 	Email  string // empty for nobody
 	Tokens []string
+	// Sources, when set, limits what this caller may read to those source
+	// ids, whatever the documents' ACLs allow (a token's source scope).
+	Sources []string
+}
+
+// InScope reports whether the principal may read the source's documents.
+func (p Principal) InScope(sourceID string) bool {
+	if len(p.Sources) == 0 {
+		return true
+	}
+	for _, s := range p.Sources {
+		if s == sourceID {
+			return true
+		}
+	}
+	return false
+}
+
+// Scope narrows the sources a search asked for to those the principal may
+// read. With no scope the request stands; with a scope, an empty request
+// means the whole scope. ok is false when nothing asked for is in scope.
+func (p Principal) Scope(requested []string) (sources []string, ok bool) {
+	if len(p.Sources) == 0 {
+		return requested, true
+	}
+	if len(requested) == 0 {
+		return p.Sources, true
+	}
+	for _, s := range requested {
+		if p.InScope(s) {
+			sources = append(sources, s)
+		}
+	}
+	return sources, len(sources) > 0
 }
 
 // Anonymous sees only workspace-wide documents.

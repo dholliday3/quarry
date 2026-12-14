@@ -111,6 +111,8 @@ type Index struct {
 	dims int
 	// checked is when dims was last read from Typesense.
 	checked time.Time
+	// fieldsAdded: Open added the filter fields to an older collection.
+	fieldsAdded bool
 
 	// Switches the evaluation in hybrid_eval_test.go turns: whether
 	// HybridNative scores every candidate on both sides, whether keyword
@@ -181,6 +183,11 @@ func Open(ctx context.Context, cfg Config) (*Index, error) {
 
 func (ix *Index) Name() string { return "typesense (" + ix.name + ")" }
 
+// FieldsAdded reports whether Open added the date and author fields to an
+// existing collection. Its passages lack them until written again, so the
+// caller should queue every document for the mirror (store.EnqueueAll).
+func (ix *Index) FieldsAdded() bool { return ix.fieldsAdded }
+
 // Collection is the collection this index uses.
 func (ix *Index) Collection() string { return ix.name }
 
@@ -209,6 +216,9 @@ func schema(name string, dims int) *api.CollectionSchema {
 		key("source_key", "string"),
 		key("acl_keys", "string[]"),
 		key("model_key", "string"),
+	}
+	fields = append(fields, filterFields()...)
+	fields = append(fields, []api.Field{
 		// English stemming, as the Postgres backend uses; title is weighted
 		// over text at query time.
 		{Name: "title", Type: "string", Stem: ptr(true)},
@@ -218,7 +228,7 @@ func schema(name string, dims int) *api.CollectionSchema {
 		stored("source_id", "string"),
 		stored("acl", "string[]"),
 		stored("model", "string"),
-	}
+	}...)
 	if dims > 0 {
 		fields = append(fields, embedding(dims))
 	}
@@ -229,6 +239,15 @@ func schema(name string, dims int) *api.CollectionSchema {
 		// Postgres's tokenizer does, so "INC-1234" matches "1234" and
 		// "ana@example.com" matches "example".
 		TokenSeparators: &[]string{"-", "_", ".", "/", ":", "@"},
+	}
+}
+
+// filterFields are the date and author a search may filter on. They are
+// optional: a passage with no known update time or author has none.
+func filterFields() []api.Field {
+	return []api.Field{
+		{Name: "updated_at", Type: "int64", Optional: ptr(true)},
+		{Name: "author_key", Type: "string", Optional: ptr(true)},
 	}
 }
 
@@ -271,6 +290,20 @@ func (ix *Index) ensure(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("typesense: read collection %s: %w", ix.name, err)
 	}
+	if !hasField(got.Fields, "updated_at") {
+		// A collection from before date and author filters. Passages written
+		// before this have neither, so the caller refills the collection
+		// (see FieldsAdded); until then a filtered search skips them.
+		if _, err := ix.client.Collection(ix.name).Update(ctx, &api.CollectionUpdateSchema{Fields: filterFields()}); err != nil {
+			// Another server may have added them first.
+			again, rerr := ix.client.Collection(ix.name).Retrieve(ctx)
+			if rerr != nil || !hasField(again.Fields, "updated_at") {
+				return fmt.Errorf("typesense: add filter fields to %s: %w", ix.name, err)
+			}
+		} else {
+			ix.fieldsAdded = true
+		}
+	}
 	dims := fieldDims(got.Fields)
 	if ix.cfg.Dims > 0 && dims > 0 && dims != ix.cfg.Dims {
 		return fmt.Errorf("typesense: collection %s holds %d-dimension embeddings but %d were configured; reset and rebuild the index after changing embedding models: %w", ix.name, dims, ix.cfg.Dims, ErrEmbeddingSize)
@@ -280,6 +313,15 @@ func (ix *Index) ensure(ctx context.Context) error {
 	ix.checked = time.Now()
 	ix.mu.Unlock()
 	return nil
+}
+
+func hasField(fields []api.Field, name string) bool {
+	for _, f := range fields {
+		if f.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 func fieldDims(fields []api.Field) int {
@@ -377,6 +419,8 @@ type tsDoc struct {
 	SourceKey   string    `json:"source_key"`
 	ACLKeys     []string  `json:"acl_keys"`
 	ModelKey    string    `json:"model_key"`
+	UpdatedAt   int64     `json:"updated_at,omitempty"`
+	AuthorKey   string    `json:"author_key,omitempty"`
 	Title       string    `json:"title"`
 	Text        string    `json:"text"`
 	DocumentID  string    `json:"document_id"`
@@ -418,12 +462,16 @@ func (ix *Index) Replace(ctx context.Context, docIDs []string, passages []store.
 		batch := passages[start:min(start+ix.cfg.ImportBatch, len(passages))]
 		body := make([]any, len(batch))
 		for i, p := range batch {
-			body[i] = tsDoc{
+			d := tsDoc{
 				ID: strconv.FormatInt(p.ID, 10), PID: p.ID, TenantKey: Key(p.TenantID), DocumentKey: Key(p.DocumentID),
-				SourceKey: Key(p.SourceID), ACLKeys: keys(p.ACL), ModelKey: Key(p.Model),
+				SourceKey: Key(p.SourceID), ACLKeys: keys(p.ACL), ModelKey: Key(p.Model), UpdatedAt: p.UpdatedAt,
 				Title: p.Title, Text: p.Text, DocumentID: p.DocumentID, TenantID: p.TenantID,
 				SourceID: p.SourceID, ACL: p.ACL, Model: p.Model, Embedding: p.Embedding,
 			}
+			if p.Author != "" {
+				d.AuthorKey = Key(p.Author)
+			}
+			body[i] = d
 		}
 		res, err := docs.Import(wctx, body, &api.ImportDocumentsParams{Action: ptr(api.Upsert), BatchSize: ptr(len(batch))})
 		if err != nil {
@@ -582,6 +630,15 @@ func (ix *Index) filter(q search.Query, model bool) string {
 	}
 	if len(q.SourceIDs) > 0 {
 		parts = append(parts, anyOf("source_key", keys(q.SourceIDs)))
+	}
+	if len(q.Authors) > 0 {
+		parts = append(parts, anyOf("author_key", keys(q.Authors)))
+	}
+	if q.UpdatedAfter != 0 {
+		parts = append(parts, "updated_at:>="+strconv.FormatInt(q.UpdatedAfter, 10))
+	}
+	if q.UpdatedBefore != 0 {
+		parts = append(parts, "updated_at:<"+strconv.FormatInt(q.UpdatedBefore, 10))
 	}
 	if model {
 		parts = append(parts, "model_key:="+quote(Key(q.Model)))

@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dholliday3/quarry/acl"
 	"github.com/dholliday3/quarry/connector"
@@ -20,6 +21,7 @@ import (
 	"github.com/dholliday3/quarry/model"
 	"github.com/dholliday3/quarry/search"
 	"github.com/dholliday3/quarry/store"
+	"github.com/typesense/typesense-go/v3/typesense/api"
 )
 
 // newIndex opens a fresh collection on the test Typesense, dropped when the
@@ -593,5 +595,73 @@ func TestLargeBatchesAndDeepPages(t *testing.T) {
 	hits, err := ix.Search(ctx, search.Query{TenantID: "t", Text: "common", Tokens: []string{acl.Public}, Limit: 10, Mode: search.Keyword})
 	if err != nil || len(hits) != 0 {
 		t.Fatalf("after removing everything: %v %v", hits, err)
+	}
+}
+
+func TestDateAndAuthorFiltersRunInTheIndex(t *testing.T) {
+	e, ix, src := setup(t)
+	day := func(d string) int64 {
+		tm, _ := time.Parse("2006-01-02", d)
+		return tm.Unix()
+	}
+	ev := func(id, author string, at int64) connector.Event {
+		return connector.Upsert{Doc: connector.Document{ExternalID: id, Title: "Doc " + id, Text: "heron migration",
+			Author: author, UpdatedAt: at, ACL: []string{acl.Public}}}
+	}
+	apply(t, e, src.ID, ev("1", "ana", day("2026-01-10")), ev("2", "bo", day("2026-06-10")), ev("3", "ana", 0))
+	drain(t, e, ix)
+	ctx := context.Background()
+	for _, mode := range modes {
+		q := search.Query{TenantID: testenv.Tenant, Text: "heron migration", Tokens: []string{acl.Public}, Limit: 50, Mode: mode,
+			Model: e.Embedder.Model(), UpdatedAfter: day("2026-03-01")}
+		if mode != search.Keyword {
+			q.Vector, _ = e.Embedder.EmbedQuery(ctx, q.Text)
+		}
+		hits, err := ix.Search(ctx, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := docsOf(hits); !sameSet(got, []string{model.DocumentID(src.ID, "2")}) {
+			t.Errorf("%s date filter: %v", mode, got)
+		}
+		q.UpdatedAfter, q.Authors = 0, []string{"ana"}
+		hits, err = ix.Search(ctx, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := docsOf(hits); !sameSet(got, []string{model.DocumentID(src.ID, "1"), model.DocumentID(src.ID, "3")}) {
+			t.Errorf("%s author filter: %v", mode, got)
+		}
+	}
+}
+
+func TestOlderCollectionGainsFilterFields(t *testing.T) {
+	ix := newIndex(t, Config{})
+	ctx := context.Background()
+	// Make the collection look like one from before date and author filters.
+	if err := ix.Drop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	old := schema(ix.name, 0)
+	var fields []api.Field
+	for _, f := range old.Fields {
+		if f.Name != "updated_at" && f.Name != "author_key" {
+			fields = append(fields, f)
+		}
+	}
+	old.Fields = fields
+	if _, err := ix.client.Collections().Create(ctx, old); err != nil {
+		t.Fatal(err)
+	}
+	again, err := Open(ctx, ix.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !again.FieldsAdded() {
+		t.Error("the fields were not reported as added")
+	}
+	third, err := Open(ctx, ix.cfg)
+	if err != nil || third.FieldsAdded() {
+		t.Errorf("a current collection reported added fields: %v", err)
 	}
 }

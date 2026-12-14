@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -67,36 +68,54 @@ func (db *DB) ImportToken(ctx context.Context, t model.Token, secret string) (mo
 	t.ID = randomID("tok_", 8)
 	t.Principal = strings.ToLower(strings.TrimSpace(t.Principal))
 	var created int64
+	var sources string
 	err := db.write(ctx, func(tx *sql.Tx, _ *change) error {
 		return tx.QueryRowContext(ctx, `
-			INSERT INTO tokens (id, tenant_id, hash, kind, principal, source_id, label, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			INSERT INTO tokens (id, tenant_id, hash, kind, principal, source_id, label, created_at, sources)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT (hash) DO UPDATE SET hash = excluded.hash
-			RETURNING id, created_at`,
-			t.ID, t.TenantID, hashToken(secret), string(t.Kind), t.Principal, t.SourceID, t.Label, nowMS(),
-		).Scan(&t.ID, &created)
+			RETURNING id, created_at, sources`,
+			t.ID, t.TenantID, hashToken(secret), string(t.Kind), t.Principal, t.SourceID, t.Label, nowMS(), list(t.Sources),
+		).Scan(&t.ID, &created, &sources)
 	})
 	t.CreatedAt = time.UnixMilli(created).UTC()
+	if err == nil {
+		t.Sources, err = parseList(sources)
+	}
 	return t, err
+}
+
+func parseList(s string) ([]string, error) {
+	var out []string
+	if err := json.Unmarshal([]byte(s), &out); err != nil {
+		return nil, fmt.Errorf("sqlite: token sources: %w", err)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
 }
 
 // LookupToken finds an unrevoked token by its secret.
 func (db *DB) LookupToken(ctx context.Context, secret string) (model.Token, error) {
 	var t model.Token
-	var kind string
+	var kind, sources string
 	var created int64
 	err := db.r.QueryRowContext(ctx, `
-		SELECT id, tenant_id, kind, principal, source_id, label, created_at
+		SELECT id, tenant_id, kind, principal, source_id, label, created_at, sources
 		FROM tokens WHERE hash = ? AND revoked_at IS NULL`, hashToken(secret),
-	).Scan(&t.ID, &t.TenantID, &kind, &t.Principal, &t.SourceID, &t.Label, &created)
+	).Scan(&t.ID, &t.TenantID, &kind, &t.Principal, &t.SourceID, &t.Label, &created, &sources)
 	t.Kind = model.TokenKind(kind)
 	t.CreatedAt = time.UnixMilli(created).UTC()
+	if err == nil {
+		t.Sources, err = parseList(sources)
+	}
 	return t, notFound(err)
 }
 
 func (db *DB) ListTokens(ctx context.Context, tenantID string) ([]model.Token, error) {
 	rows, err := db.r.QueryContext(ctx, `
-		SELECT id, kind, principal, source_id, label, created_at FROM tokens
+		SELECT id, kind, principal, source_id, label, created_at, sources FROM tokens
 		WHERE tenant_id = ? AND revoked_at IS NULL ORDER BY created_at, id`, tenantID)
 	if err != nil {
 		return nil, err
@@ -105,9 +124,13 @@ func (db *DB) ListTokens(ctx context.Context, tenantID string) ([]model.Token, e
 	var out []model.Token
 	for rows.Next() {
 		var t model.Token
-		var kind string
+		var kind, sources string
 		var created int64
-		if err := rows.Scan(&t.ID, &kind, &t.Principal, &t.SourceID, &t.Label, &created); err != nil {
+		if err := rows.Scan(&t.ID, &kind, &t.Principal, &t.SourceID, &t.Label, &created, &sources); err != nil {
+			return nil, err
+		}
+		var err error
+		if t.Sources, err = parseList(sources); err != nil {
 			return nil, err
 		}
 		t.Kind = model.TokenKind(kind)

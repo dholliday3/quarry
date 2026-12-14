@@ -43,6 +43,9 @@ type docEntry struct {
 	id     string
 	source string
 	acl    []string
+	// updated and author are for date and author filters.
+	updated int64
+	author  string
 	// where lists the document's passages: space and slot.
 	where []slot
 }
@@ -83,6 +86,8 @@ type change struct {
 type putDoc struct {
 	id, tenant, source, model string
 	acl                       []string
+	updated                   int64
+	author                    string
 	passages                  []vecPassage
 }
 
@@ -111,7 +116,7 @@ func (v *vectors) apply(c *change) {
 	}
 	for _, p := range c.put {
 		v.drop(p.id)
-		d := &docEntry{id: p.id, source: p.source, acl: p.acl}
+		d := &docEntry{id: p.id, source: p.source, acl: p.acl, updated: p.updated, author: p.author}
 		for _, ps := range p.passages {
 			if len(ps.vec) == 0 {
 				continue
@@ -254,8 +259,10 @@ func (v *vectors) search(ctx context.Context, q search.Query, n int) ([]search.H
 			srcs[s] = true
 		}
 	}
+	filtered := q.Filtered()
 	visible := func(d *docEntry) bool {
-		return (srcs == nil || srcs[d.source]) && slices.ContainsFunc(d.acl, func(a string) bool { return tokens[a] })
+		return (srcs == nil || srcs[d.source]) && slices.ContainsFunc(d.acl, func(a string) bool { return tokens[a] }) &&
+			(!filtered || q.Admits(d.source, d.updated, d.author))
 	}
 	qn := norm(q.Vector)
 	if qn == 0 {

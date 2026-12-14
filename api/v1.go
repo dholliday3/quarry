@@ -22,10 +22,15 @@ import (
 
 // searchBody is POST /v1/search.
 type searchBody struct {
-	Query   string   `json:"query"`
-	Limit   int      `json:"limit"`
-	Mode    string   `json:"mode"`
-	Sources []string `json:"sources"`
+	Query string `json:"query"`
+	Limit int    `json:"limit"`
+	Mode  string `json:"mode"`
+	// Sources are source ids, names or kinds (such as slack).
+	Sources       []string `json:"sources"`
+	UpdatedAfter  string   `json:"updated_after"`
+	UpdatedBefore string   `json:"updated_before"`
+	Authors       []string `json:"authors"`
+	RecencyBoost  float64  `json:"recency_boost"`
 }
 
 func (b searchBody) request() (engine.Request, error) {
@@ -38,7 +43,43 @@ func (b searchBody) request() (engine.Request, error) {
 	if b.Limit < 0 {
 		return engine.Request{}, badRequest("limit must be 1 or more")
 	}
-	return engine.Request{Query: b.Query, Limit: b.Limit, Mode: mode, SourceIDs: b.Sources}, nil
+	if _, err := engine.ParseTime("updated_after", b.UpdatedAfter); err != nil {
+		return engine.Request{}, badRequest("%s", err.Error())
+	}
+	if _, err := engine.ParseTime("updated_before", b.UpdatedBefore); err != nil {
+		return engine.Request{}, badRequest("%s", err.Error())
+	}
+	if b.RecencyBoost < 0 || b.RecencyBoost > 1 {
+		return engine.Request{}, badRequest("recency_boost must be between 0 and 1")
+	}
+	return engine.Request{Query: b.Query, Limit: b.Limit, Mode: mode, SourceIDs: b.Sources,
+		UpdatedAfter: b.UpdatedAfter, UpdatedBefore: b.UpdatedBefore, Authors: b.Authors, RecencyBoost: b.RecencyBoost}, nil
+}
+
+// resolveSources turns source ids, names and kinds into ids, among the
+// sources the caller may read. A value that names none is an error, so a
+// typo (or a source outside a token's scope) does not quietly search
+// everything or nothing.
+func (s *server) resolveSources(ctx context.Context, c *caller, values []string) ([]string, error) {
+	tenantID := c.tenant
+	if len(values) == 0 {
+		return nil, nil
+	}
+	all, err := s.Engine.Store.ListSources(ctx, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	var visible []model.Source
+	for _, src := range all {
+		if c.principal.InScope(src.ID) {
+			visible = append(visible, src)
+		}
+	}
+	ids, unmatched := model.MatchSources(visible, values)
+	if unmatched != "" {
+		return nil, badRequest("no source with the id, name or kind %q", unmatched)
+	}
+	return ids, nil
 }
 
 func (s *server) search(w http.ResponseWriter, r *http.Request, c *caller) error {
@@ -50,10 +91,15 @@ func (s *server) search(w http.ResponseWriter, r *http.Request, c *caller) error
 	if err != nil {
 		return err
 	}
+	if req.SourceIDs, err = s.resolveSources(r.Context(), c, req.SourceIDs); err != nil {
+		return err
+	}
+	start := time.Now()
 	results, err := s.Engine.Search(r.Context(), c.tenant, c.principal, req)
 	if err != nil {
 		return err
 	}
+	s.logSearch(c, "api", req, len(results), start)
 	writeJSON(w, http.StatusOK, map[string]any{"results": results})
 	return nil
 }
@@ -118,9 +164,15 @@ func viewSource(src model.Source, admin bool, count int64) sourceView {
 }
 
 func (s *server) listSources(w http.ResponseWriter, r *http.Request, c *caller) error {
-	srcs, err := s.Engine.Store.ListSources(r.Context(), c.tenant)
+	all, err := s.Engine.Store.ListSources(r.Context(), c.tenant)
 	if err != nil {
 		return err
+	}
+	var srcs []model.Source
+	for _, src := range all {
+		if c.principal.InScope(src.ID) {
+			srcs = append(srcs, src)
+		}
 	}
 	admin := c.kind == model.Admin
 	var counts map[string]int64
@@ -436,7 +488,10 @@ type tokenBody struct {
 	Kind      string `json:"kind"`
 	Principal string `json:"principal"`
 	SourceID  string `json:"source_id"`
-	Label     string `json:"label"`
+	// Sources limits a service or user token to these sources (ids or
+	// exact names, stored as ids).
+	Sources []string `json:"sources"`
+	Label   string   `json:"label"`
 }
 
 type createdToken struct {
@@ -485,6 +540,19 @@ func (s *server) createToken(w http.ResponseWriter, r *http.Request, c *caller) 
 	}
 	if kind != model.Connector && sourceID != "" {
 		return badRequest("only connector tokens take a source_id")
+	}
+	if len(body.Sources) > 0 {
+		if kind != model.Service && kind != model.User {
+			return badRequest("only service and user tokens take sources")
+		}
+		all, err := s.Engine.Store.ListSources(r.Context(), c.tenant)
+		if err != nil {
+			return err
+		}
+		var unmatched string
+		if t.Sources, unmatched = model.ExactSources(all, body.Sources); unmatched != "" {
+			return badRequest("no source with the id or exact name %q", unmatched)
+		}
 	}
 	tok, secret, err := s.Engine.Store.CreateToken(r.Context(), t)
 	if err != nil {

@@ -1,7 +1,7 @@
 // Command quarry runs the Quarry server and its admin tasks.
 //
 //	quarry serve                 run the API, sync runner and index copier
-//	quarry token create -kind service [-principal email] [-label text]
+//	quarry token create -kind service [-principal email] [-sources a,b] [-label text]
 //	quarry rebuild-index         rebuild the Typesense copy from Postgres
 //	quarry version
 //
@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -115,6 +116,14 @@ func open(ctx context.Context) (*app, error) {
 		}
 		st.Outbox = true
 		a.mirror, index = m, m
+		if m.FieldsAdded() {
+			// Older passages in the collection lack the date and author
+			// fields; queue every document so the mirror rewrites them.
+			log.Info("typesense: added date and author fields; rewriting every passage in the background")
+			if err := st.EnqueueAll(ctx); err != nil {
+				return nil, err
+			}
+		}
 	default:
 		ix, err := pgsearch.Open(ctx, st.Pool, cfg.RequireBM25)
 		if err != nil {
@@ -159,6 +168,24 @@ func open(ctx context.Context) (*app, error) {
 	return a, nil
 }
 
+// upgrade finishes data upgrades in the background, while the server
+// already answers: passages get their documents' dates and authors, then
+// every passage is rebuilt if the passage format changed.
+func (a *app) upgrade(ctx context.Context) {
+	start := time.Now()
+	if n, err := a.store.BackfillPassageMeta(ctx); err != nil {
+		if ctx.Err() == nil {
+			a.log.Error("upgrade: filling passage dates and authors failed; it is retried on the next start", "error", err)
+		}
+		return
+	} else if n > 0 {
+		a.log.Info("upgrade: filled passage dates and authors", "passages", n, "took", time.Since(start))
+	}
+	if err := a.engine.Upgrade(ctx, a.cfg.Tenant); err != nil && ctx.Err() == nil {
+		a.log.Error("upgrade: rebuilding passages failed; it is retried on the next start", "error", err)
+	}
+}
+
 func serve(ctx context.Context) error {
 	if err := isolatePDF(); err != nil {
 		return err
@@ -169,13 +196,15 @@ func serve(ctx context.Context) error {
 	}
 	defer a.store.Close()
 	srv := &http.Server{
-		Addr:              a.cfg.Addr,
-		Handler:           api.New(api.Deps{Engine: a.engine, Runner: a.runner, Secrets: a.secrets, Log: a.log, Tenant: a.cfg.Tenant}),
+		Addr: a.cfg.Addr,
+		Handler: api.New(api.Deps{Engine: a.engine, Runner: a.runner, Secrets: a.secrets, Log: a.log, Tenant: a.cfg.Tenant,
+			SearchLogDays: a.cfg.SearchLogDays}),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       2 * time.Minute,
 		WriteTimeout:      6 * time.Minute,
 		IdleTimeout:       2 * time.Minute,
 	}
+	go a.upgrade(ctx)
 	go a.runner.Run(ctx)
 	if a.mirror != nil {
 		go a.engine.RunMirror(ctx, a.mirror)
@@ -198,12 +227,13 @@ func serve(ctx context.Context) error {
 
 func token(ctx context.Context, args []string) error {
 	if len(args) == 0 || args[0] != "create" {
-		return errors.New("usage: quarry token create -kind admin|service|user|connector [-principal email] [-source id] [-label text]")
+		return errors.New("usage: quarry token create -kind admin|service|user|connector [-principal email] [-source id] [-sources ids or names] [-label text]")
 	}
 	fs := flag.NewFlagSet("token create", flag.ContinueOnError)
 	kind := fs.String("kind", "", "admin, service, user or connector")
 	principal := fs.String("principal", "", "the person, for user tokens")
 	source := fs.String("source", "", "the push source, for connector tokens")
+	sources := fs.String("sources", "", "comma-separated source ids or exact names a service or user token is limited to")
 	label := fs.String("label", "", "a note on what the token is for")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
@@ -232,7 +262,21 @@ func token(ctx context.Context, args []string) error {
 			return errors.New("connector tokens are only for push sources")
 		}
 	}
-	_, secret, err := a.store.CreateToken(ctx, model.Token{TenantID: a.cfg.Tenant, Kind: k, Principal: *principal, SourceID: *source, Label: *label})
+	var scope []string
+	if strings.TrimSpace(*sources) != "" {
+		if k != model.Service && k != model.User {
+			return errors.New("-sources is only for service and user tokens")
+		}
+		all, err := a.store.ListSources(ctx, a.cfg.Tenant)
+		if err != nil {
+			return err
+		}
+		var unmatched string
+		if scope, unmatched = model.ExactSources(all, strings.Split(*sources, ",")); unmatched != "" {
+			return fmt.Errorf("no source with the id or exact name %q", unmatched)
+		}
+	}
+	_, secret, err := a.store.CreateToken(ctx, model.Token{TenantID: a.cfg.Tenant, Kind: k, Principal: *principal, SourceID: *source, Sources: scope, Label: *label})
 	if err != nil {
 		return err
 	}

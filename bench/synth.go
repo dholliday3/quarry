@@ -208,7 +208,8 @@ func codename(i int) string {
 
 func pick[T any](r *rand.Rand, xs []T) T { return xs[r.IntN(len(xs))] }
 
-// passagesFor mirrors chunk.Words: how many passages n words become.
+// passagesFor mirrors chunk.Words: how many passages n words of body
+// become. The title is not chunked; it rides along with each passage.
 func passagesFor(n int) int {
 	if n <= 0 {
 		return 0
@@ -444,11 +445,9 @@ func fillerKind(r *rand.Rand) int {
 	}
 }
 
-func titleWords(t string) int { return len(strings.Fields(t)) }
-
 func (s *Synth) add(d docSpec) int {
 	s.specs = append(s.specs, d)
-	s.planned += passagesFor(titleWords(d.title) + int(d.words))
+	s.planned += max(1, passagesFor(int(d.words)))
 	return len(s.specs) - 1
 }
 

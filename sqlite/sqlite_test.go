@@ -254,3 +254,56 @@ func TestCommonWordsArePrunedNotLost(t *testing.T) {
 		t.Fatal("a query of only common words found nothing")
 	}
 }
+
+func TestSchemaOneGainsTokenSources(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "q.db")
+	db, err := sqlite.Open(ctx, path, sqlite.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTenant(ctx, "t1", "T"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ImportToken(ctx, model.Token{TenantID: "t1", Kind: model.Service}, "qry_old"); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	// Make the file look like schema 1, from before token scopes.
+	raw, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`ALTER TABLE tokens DROP COLUMN sources; PRAGMA user_version = 1`); err != nil {
+		t.Fatal(err)
+	}
+	raw.Close()
+	// An open that added the column but stopped before recording version 2
+	// is finished by the next one.
+	defer func() {
+		raw, _ := sql.Open("sqlite", "file:"+path)
+		raw.Exec(`PRAGMA user_version = 1`)
+		raw.Close()
+		db, err := sqlite.Open(ctx, path, sqlite.Options{})
+		if err != nil {
+			t.Fatalf("reopening at version 1 with the column present: %v", err)
+		}
+		db.Close()
+	}()
+	db, err = sqlite.Open(ctx, path, sqlite.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	old, err := db.LookupToken(ctx, "qry_old")
+	if err != nil || len(old.Sources) != 0 {
+		t.Fatalf("old token: %v %v", old, err)
+	}
+	if _, err := db.ImportToken(ctx, model.Token{TenantID: "t1", Kind: model.Service, Sources: []string{"src_a"}}, "qry_new"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.LookupToken(ctx, "qry_new")
+	if err != nil || !slices.Equal(got.Sources, []string{"src_a"}) {
+		t.Fatalf("new token: %v %v", got, err)
+	}
+}

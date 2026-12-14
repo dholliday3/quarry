@@ -2,8 +2,10 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -506,4 +508,214 @@ func TestServerErrorsCarryNoInternalText(t *testing.T) {
 	if !strings.Contains(logs.String(), "panic") {
 		t.Error("the panic should be logged")
 	}
+}
+
+func TestSearchFiltersBySourceNameAndRefusesBadValues(t *testing.T) {
+	en := newEnv(t)
+	search := func(body map[string]any) response {
+		return en.do("POST", "/v1/search", en.service, map[string]string{PrincipalHeader: "cfo@acme.com"}, body)
+	}
+	var out struct{ Results []engine.Result }
+	en.must(search(map[string]any{"query": "payroll", "sources": []string{"wiki"}}), 200, &out)
+	if len(out.Results) != 2 {
+		t.Errorf("by name: %v", out.Results)
+	}
+	en.must(search(map[string]any{"query": "payroll", "sources": []string{"push"}}), 200, &out)
+	if len(out.Results) != 2 {
+		t.Errorf("by kind: %v", out.Results)
+	}
+	for _, bad := range []map[string]any{
+		{"query": "payroll", "sources": []string{"nope"}},
+		{"query": "payroll", "updated_after": "yesterday"},
+		{"query": "payroll", "updated_before": "12/01/2026"},
+		{"query": "payroll", "recency_boost": 2},
+		{"query": "payroll", "updated_before": "1970-01-01"},
+	} {
+		if r := search(bad); r.status != 400 {
+			t.Errorf("%v: %d %s", bad, r.status, r.body)
+		}
+	}
+	en.must(search(map[string]any{"query": "payroll", "updated_after": "2026-01-01"}), 200, &out)
+}
+
+func TestTokensLimitedToSources(t *testing.T) {
+	en := newEnv(t)
+	var hr struct{ ID string }
+	en.must(en.do("POST", "/v1/sources", en.admin, nil, map[string]any{"kind": "push", "name": "hr"}), 201, &hr)
+	en.must(en.do("POST", "/v1/sources/"+hr.ID+"/documents", en.admin, nil, map[string]any{"upsert": []map[string]any{
+		{"external_id": "leave", "title": "Payroll leave policy", "text": "How payroll handles parental leave.", "acl": []string{"public"}},
+	}}), 200, nil)
+	// Admin tokens and connector tokens take no scope; names resolve to ids.
+	if r := en.do("POST", "/v1/tokens", en.admin, nil, map[string]any{"kind": "admin", "sources": []string{"hr"}}); r.status != 400 {
+		t.Errorf("admin with sources: %d", r.status)
+	}
+	// A scope names sources exactly: an unknown name, a kind or a name in
+	// another case is refused rather than taking in more than was named.
+	for _, v := range []string{"nope", "push", "HR"} {
+		if r := en.do("POST", "/v1/tokens", en.admin, nil, map[string]any{"kind": "service", "sources": []string{v}}); r.status != 400 {
+			t.Errorf("scope %q: %d", v, r.status)
+		}
+	}
+	var tok struct {
+		Token   string
+		Sources []string
+	}
+	en.must(en.do("POST", "/v1/tokens", en.admin, nil, map[string]any{"kind": "service", "sources": []string{"hr"}}), 201, &tok)
+	if len(tok.Sources) != 1 || tok.Sources[0] != hr.ID {
+		t.Fatalf("scope stored as %v", tok.Sources)
+	}
+	scoped := tok.Token
+
+	if got := en.titles(en.service, "", "payroll"); len(got) != 2 {
+		t.Errorf("unscoped token sees both sources: %v", got)
+	}
+	if got := en.titles(scoped, "", "payroll"); len(got) != 1 || got[0] != "Payroll leave policy" {
+		t.Errorf("scoped token: %v", got)
+	}
+	// Naming a source outside the scope finds no such source.
+	if r := en.do("POST", "/v1/search", scoped, nil, map[string]any{"query": "payroll", "sources": []string{"wiki"}}); r.status != 400 {
+		t.Errorf("out-of-scope source: %d %s", r.status, r.body)
+	}
+	if r := en.do("POST", "/v1/search", scoped, nil, map[string]any{"query": "payroll", "sources": []string{en.wiki}}); r.status != 400 {
+		t.Errorf("out-of-scope source id: %d %s", r.status, r.body)
+	}
+	// Fetch and listing stay inside the scope too.
+	if r := en.do("GET", "/v1/documents/"+en.public, scoped, nil, nil); r.status != 404 {
+		t.Errorf("fetch outside scope: %d", r.status)
+	}
+	en.must(en.do("GET", "/v1/documents/"+model.DocumentID(hr.ID, "leave"), scoped, nil, nil), 200, nil)
+	var list struct{ Sources []struct{ ID string } }
+	en.must(en.do("GET", "/v1/sources", scoped, nil, nil), 200, &list)
+	if len(list.Sources) != 1 || list.Sources[0].ID != hr.ID {
+		t.Errorf("listing: %v", list.Sources)
+	}
+	// MCP and the token listing.
+	res := en.call(scoped, "", "search", map[string]any{"query": "payroll"})
+	if s, _ := json.Marshal(res); strings.Contains(string(s), "Onboarding") || !strings.Contains(string(s), "Payroll leave policy") {
+		t.Errorf("MCP search: %s", s)
+	}
+	res = en.call(scoped, "", "fetch", map[string]any{"id": en.public})
+	if res["isError"] != true {
+		t.Errorf("MCP fetch outside scope: %v", res)
+	}
+	// Memory recall and its tools hold to the scope too, whoever the
+	// partition names.
+	status, body := en.memory(scoped, recall("ocmem_v1_scoped", "payroll"))
+	if text := body["text"].(string); status != 200 || strings.Contains(text, "Onboarding") || !strings.Contains(text, "Payroll leave policy") {
+		t.Errorf("recall: %d %v", status, body)
+	}
+	tool := func(name string, args map[string]any) (int, map[string]any) {
+		return en.memory(scoped, map[string]any{"version": 1, "operation": "tool", "partition": "ocmem_v1_scoped", "tool": name, "arguments": args})
+	}
+	if status, body := tool("search", map[string]any{"query": "payroll"}); status != 200 || strings.Contains(fmt.Sprint(body), "Onboarding") {
+		t.Errorf("memory search: %d %v", status, body)
+	}
+	if status, _ := tool("search", map[string]any{"query": "payroll", "sources": []string{en.wiki}}); status == 200 {
+		t.Errorf("memory search of an out-of-scope source: %d", status)
+	}
+	if status, body := tool("fetch", map[string]any{"id": en.public}); status == 200 {
+		t.Errorf("memory fetch outside scope: %d %v", status, body)
+	}
+	var tokens struct{ Tokens []model.Token }
+	en.must(en.do("GET", "/v1/tokens", en.admin, nil, nil), 200, &tokens)
+	found := false
+	for _, tk := range tokens.Tokens {
+		found = found || (len(tk.Sources) == 1 && tk.Sources[0] == hr.ID)
+	}
+	if !found {
+		t.Errorf("token listing lacks the scope: %v", tokens.Tokens)
+	}
+}
+
+func TestStatusAndSearchLog(t *testing.T) {
+	en := newEnv(t)
+	// A second server over the same store, with the search log on.
+	sec, err := secrets.New(en.e.Store, testKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(New(Deps{Engine: en.e, Runner: en.runner, Secrets: sec, Log: slogTo(io.Discard), Tenant: testenv.Tenant, SearchLogDays: 1}))
+	t.Cleanup(srv.Close)
+	logged := *en
+	logged.url = srv.URL
+
+	var src struct{ ID string }
+	logged.must(logged.do("POST", "/v1/sources", en.admin, nil, map[string]any{"kind": "fake", "name": "scope"}), 201, &src)
+	if _, err := en.runner.SyncOnce(context.Background(), mustSource(t, en, src.ID)); err != nil {
+		t.Fatal(err)
+	}
+	var runs struct{ Runs []store.SyncRun }
+	logged.must(logged.do("GET", "/v1/sources/"+src.ID+"/runs", en.admin, nil, nil), 200, &runs)
+	if len(runs.Runs) != 1 || runs.Runs[0].Upserted != 1 || runs.Runs[0].Error != "" {
+		t.Fatalf("runs: %+v", runs.Runs)
+	}
+	if r := logged.do("GET", "/v1/sources/"+src.ID+"/runs", en.service, nil, nil); r.status != 403 {
+		t.Errorf("runs as a service token: %d", r.status)
+	}
+
+	logged.must(logged.do("POST", "/v1/search", en.service, map[string]string{PrincipalHeader: "cfo@acme.com"},
+		map[string]any{"query": "telescope", "authors": []string{"nobody"}}), 200, nil)
+	logged.call(en.service, "", "search", map[string]any{"query": "payroll"})
+	var log struct {
+		Searches []store.SearchEntry
+		Logging  bool
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		logged.must(logged.do("GET", "/v1/search-log", en.admin, nil, nil), 200, &log)
+		if len(log.Searches) == 2 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !log.Logging || len(log.Searches) != 2 {
+		t.Fatalf("search log: %+v", log)
+	}
+	byVia := map[string]store.SearchEntry{}
+	for _, e := range log.Searches {
+		byVia[e.Via] = e
+	}
+	if a := byVia["api"]; a.Query != "telescope" || a.Principal != "cfo@acme.com" || a.Results != 0 || !strings.Contains(a.Filters, "nobody") {
+		t.Errorf("api entry: %+v", a)
+	}
+	if m := byVia["mcp"]; m.Query != "payroll" || m.Results == 0 {
+		t.Errorf("mcp entry: %+v", m)
+	}
+
+	var status struct {
+		Sources []struct {
+			ID, State string
+			Documents int64
+			LastRun   *store.SyncRun `json:"last_run"`
+		}
+		Index       map[string]any
+		Searches24h map[string]int `json:"searches_24h"`
+	}
+	logged.must(logged.do("GET", "/v1/status", en.admin, nil, nil), 200, &status)
+	found := false
+	for _, s := range status.Sources {
+		if s.ID == src.ID {
+			found = true
+			if s.State != "ok" || s.Documents != 1 || s.LastRun == nil {
+				t.Errorf("source status: %+v", s)
+			}
+		}
+	}
+	if !found || status.Index["name"] == nil || status.Searches24h["total"] != 2 || status.Searches24h["no_results"] != 1 {
+		t.Errorf("status: %+v", status)
+	}
+	// The default server keeps no log.
+	en.must(en.do("GET", "/v1/search-log", en.admin, nil, nil), 200, &log)
+	if log.Logging {
+		t.Error("logging without SearchLogDays")
+	}
+}
+
+func mustSource(t *testing.T, en *env, id string) model.Source {
+	t.Helper()
+	src, err := en.e.Store.GetSource(context.Background(), testenv.Tenant, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return src
 }

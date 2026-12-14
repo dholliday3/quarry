@@ -10,11 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dholliday3/quarry/acl"
 	"github.com/dholliday3/quarry/chunk"
@@ -181,6 +183,58 @@ func (e *Engine) Apply(ctx context.Context, f store.Fence, tenantID, sourceID st
 	return st, flush()
 }
 
+// passageFormat names how passages and their vectors are built. Changing
+// it changes every content hash, so the next sync re-embeds everything.
+var passageFormat = "passages-v2"
+
+// maxContextBytes caps the title and source label repeated in each vector.
+const maxContextBytes = 300
+
+// sourceLabels name where a document came from, for its vectors. Push
+// sources and unknown kinds get none.
+var sourceLabels = map[string]string{
+	"files":        "File",
+	"google_drive": "Google Drive",
+	"slack":        "Slack",
+}
+
+// passagesFor splits a document into passages, and returns with them the
+// text each passage's vector is made from. Every vector carries the
+// document's title and source, so a passage deep in a long document still
+// matches a query about that document; the stored text repeats the title
+// only in the first passage, where keyword search and snippets expect it.
+func passagesFor(src model.Source, title, body string) (texts, inputs []string) {
+	title = strings.Join(strings.Fields(title), " ")
+	context := truncateUTF8(title, maxContextBytes)
+	if label := sourceLabels[src.Kind]; label != "" {
+		context = strings.TrimSpace(context + " - " + label)
+	}
+	chunks := chunk.Words(body, chunk.WordsPerChunk, chunk.OverlapWords, chunk.MaxBytes-2*maxContextBytes)
+	if len(chunks) == 0 {
+		return []string{truncateUTF8(title, 2*maxContextBytes)}, []string{context}
+	}
+	texts = make([]string, len(chunks))
+	inputs = make([]string, len(chunks))
+	for i, c := range chunks {
+		texts[i] = c
+		if i == 0 && title != "" {
+			texts[i] = truncateUTF8(title, 2*maxContextBytes) + " " + c
+		}
+		inputs[i] = strings.TrimSpace(context + " " + c)
+	}
+	return texts, inputs
+}
+
+func truncateUTF8(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
 // prepared is a document ready to write.
 type prepared struct {
 	doc    model.Document
@@ -190,7 +244,7 @@ type prepared struct {
 
 func (e *Engine) contentHash(d connector.Document, text string) string {
 	h := sha256.New()
-	for _, part := range []string{e.Embedder.Model(), d.Title, text, d.URL, d.Author, strconv.FormatInt(d.UpdatedAt, 10)} {
+	for _, part := range []string{passageFormat, e.Embedder.Model(), d.Title, text, d.URL, d.Author, strconv.FormatInt(d.UpdatedAt, 10)} {
 		h.Write([]byte(part))
 		h.Write([]byte{0x1f})
 	}
@@ -260,8 +314,9 @@ func (e *Engine) upsert(ctx context.Context, f store.Fence, src model.Source, do
 			p.state = "acl"
 		default:
 			p.state = "new"
-			p.chunks = chunk.Text(p.doc.Title + "\n\n" + p.doc.Body)
-			texts = append(texts, p.chunks...)
+			var inputs []string
+			p.chunks, inputs = passagesFor(src, p.doc.Title, p.doc.Body)
+			texts = append(texts, inputs...)
 		}
 	}
 	var vectors [][]float32
@@ -367,6 +422,40 @@ type Request struct {
 	Limit     int         `json:"limit,omitempty"`
 	Mode      search.Mode `json:"mode,omitempty"`
 	SourceIDs []string    `json:"sources,omitempty"`
+	// UpdatedAfter and UpdatedBefore keep documents last updated in that
+	// range: RFC 3339 times or dates (2026-12-01, read as UTC midnight).
+	// Documents whose source gives no update time fail a date filter.
+	UpdatedAfter  string `json:"updated_after,omitempty"`
+	UpdatedBefore string `json:"updated_before,omitempty"`
+	// Authors keeps documents by one of these authors, as the source names
+	// them (exact match).
+	Authors []string `json:"authors,omitempty"`
+	// RecencyBoost ranks newer documents higher: 0 (the default) leaves
+	// ranking to relevance alone; 1 lets a document updated today rank as if
+	// its match were twice as good. Documents with no update time are
+	// treated as one half-life old.
+	RecencyBoost float64 `json:"recency_boost,omitempty"`
+}
+
+// recencyHalfLife is the age at which a document gets half the boost.
+const recencyHalfLife = 180 * 24 * time.Hour
+
+// ParseTime reads an RFC 3339 time or a date into Unix seconds.
+func ParseTime(field, v string) (int64, error) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0, nil
+	}
+	for _, layout := range []string{time.RFC3339Nano, "2006-01-02"} {
+		if t, err := time.Parse(layout, v); err == nil {
+			if t.Unix() <= 0 {
+				// 0 means "no bound", and no source dates anything before 1970.
+				return 0, fmt.Errorf("%s must be after 1970-01-01", field)
+			}
+			return t.Unix(), nil
+		}
+	}
+	return 0, fmt.Errorf("%s must be an RFC 3339 time or a date like 2026-12-01", field)
 }
 
 // Passage is a matching piece of a result's text.
@@ -405,7 +494,26 @@ func (e *Engine) Search(ctx context.Context, tenantID string, p acl.Principal, r
 	if r.Mode != search.Hybrid && r.Mode != search.Keyword && r.Mode != search.Vector {
 		return nil, fmt.Errorf("mode must be hybrid, keyword or vector")
 	}
-	q := search.Query{TenantID: tenantID, Text: r.Query, Tokens: p.Tokens, SourceIDs: r.SourceIDs, Mode: r.Mode, Model: e.Embedder.Model()}
+	sources, inScope := p.Scope(r.SourceIDs)
+	if !inScope {
+		return []Result{}, nil
+	}
+	q := search.Query{TenantID: tenantID, Text: r.Query, Tokens: p.Tokens, SourceIDs: sources, Mode: r.Mode, Model: e.Embedder.Model()}
+	var err error
+	if q.UpdatedAfter, err = ParseTime("updated_after", r.UpdatedAfter); err != nil {
+		return nil, err
+	}
+	if q.UpdatedBefore, err = ParseTime("updated_before", r.UpdatedBefore); err != nil {
+		return nil, err
+	}
+	for _, a := range r.Authors {
+		if a = strings.TrimSpace(a); a != "" {
+			q.Authors = append(q.Authors, a)
+		}
+	}
+	if r.RecencyBoost < 0 || r.RecencyBoost > 1 {
+		return nil, fmt.Errorf("recency_boost must be between 0 and 1")
+	}
 	if m, ok := e.Embedder.(embed.MinSimilarity); ok {
 		q.MinSimilarity = m.MinSimilarity()
 	}
@@ -453,7 +561,7 @@ func (e *Engine) Search(ctx context.Context, tenantID string, p acl.Principal, r
 					hits[i].Score = 1 / float64(search.RRFK+i+1)
 				}
 			}
-			return e.results(ctx, tenantID, p, r, hits)
+			return e.results(ctx, q, p, r, hits)
 		}
 		// One long document filled the list; look further for the others.
 		q.Limit = min(q.Limit*4, maxCandidates)
@@ -477,7 +585,8 @@ func bestPerDocument(hits []search.Hit) ([]search.Hit, int) {
 	return kept, len(seen)
 }
 
-func (e *Engine) results(ctx context.Context, tenantID string, p acl.Principal, r Request, hits []search.Hit) ([]Result, error) {
+func (e *Engine) results(ctx context.Context, q search.Query, p acl.Principal, r Request, hits []search.Hit) ([]Result, error) {
+	tenantID := q.TenantID
 	ids := make([]int64, len(hits))
 	docIDs := make([]string, 0, len(hits))
 	for i, h := range hits {
@@ -498,7 +607,9 @@ func (e *Engine) results(ctx context.Context, tenantID string, p acl.Principal, 
 	for _, h := range hits {
 		pa, ok := passages[h.PassageID]
 		d, dok := docs[h.DocumentID]
-		if ok && dok && pa.DocumentID == h.DocumentID && p.CanSee(d.ACL) {
+		// The filters are checked here too: an index copy may hold an older
+		// date or author.
+		if ok && dok && pa.DocumentID == h.DocumentID && p.CanSee(d.ACL) && q.Admits(d.SourceID, d.UpdatedAt, d.Author) {
 			kept = append(kept, h)
 		}
 	}
@@ -520,6 +631,7 @@ func (e *Engine) results(ctx context.Context, tenantID string, p acl.Principal, 
 			e.Log.Debug("reranked", "passages", len(hits), "took", time.Since(start))
 		}
 	}
+	boostRecent(hits, docs, r.RecencyBoost, time.Now())
 	var out []Result
 	byDoc := map[string]int{}
 	for _, h := range hits {
@@ -542,6 +654,36 @@ func (e *Engine) results(ctx context.Context, tenantID string, p acl.Principal, 
 	return out, nil
 }
 
+// boostRecent reorders hits so newer documents rank higher. Scores from
+// different modes and rerankers are not on one scale, so the boost applies
+// to rank: each hit's score becomes 1/(60+rank), times
+// 1 + boost * 0.5^(age/half-life). A document with no update time counts as
+// one half-life old. When no hit has a date, order and scores stay as they
+// are.
+func boostRecent(hits []search.Hit, docs map[string]model.Document, boost float64, now time.Time) {
+	if boost <= 0 {
+		return
+	}
+	dated := false
+	for _, h := range hits {
+		if docs[h.DocumentID].UpdatedAt > 0 {
+			dated = true
+			break
+		}
+	}
+	if !dated {
+		return
+	}
+	for i := range hits {
+		age := recencyHalfLife
+		if at := docs[hits[i].DocumentID].UpdatedAt; at > 0 {
+			age = max(now.Sub(time.Unix(at, 0)), 0)
+		}
+		hits[i].Score = (1 + boost*math.Pow(0.5, float64(age)/float64(recencyHalfLife))) / float64(search.RRFK+i+1)
+	}
+	sort.SliceStable(hits, func(i, j int) bool { return hits[i].Score > hits[j].Score })
+}
+
 // Fetch returns a document's full text, if p may see it. For an
 // index-only source the text is read live from the source, and the source's
 // current permissions must allow p too.
@@ -551,7 +693,7 @@ func (e *Engine) Fetch(ctx context.Context, tenantID string, p acl.Principal, id
 		return model.Document{}, err
 	}
 	d, ok := docs[id]
-	if !ok || !p.CanSee(d.ACL) {
+	if !ok || !p.CanSee(d.ACL) || !p.InScope(d.SourceID) {
 		return model.Document{}, store.ErrNotFound
 	}
 	src, err := e.Store.GetSource(ctx, tenantID, d.SourceID)

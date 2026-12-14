@@ -39,11 +39,15 @@ QUARRY_SEARCH=typesense docker compose --profile typesense up --build
    Writes from a run that lost its lease are refused. See
    [docs/connectors.md](docs/connectors.md).
 2. **Index.** Documents are chunked into passages, embedded, and written to
-   Postgres with their ACL in one transaction. Unchanged documents are
-   skipped; a permissions-only change is applied without re-embedding.
+   Postgres with their ACL in one transaction. Every passage's vector
+   carries its document's title and source, so a passage deep in a long
+   document still matches a question about that document. Unchanged
+   documents are skipped; a permissions-only change is applied without
+   re-embedding.
 3. **Search.** A person is expanded to the tokens they hold (`public`,
    `user:`, `domain:`, and the groups sources report). Keyword (BM25) and
-   vector searches run with that filter inside the index and are fused.
+   vector searches run with that filter, and any source, date or author
+   filter, inside the index and are fused.
    Every hit is then checked against Postgres, so a lagging Typesense copy
    can never show something a person has lost access to.
 
@@ -76,12 +80,21 @@ Every request carries `Authorization: Bearer <token>`. Token kinds:
 | `user` | Search and fetch as its own person only. |
 | `connector` | Push events to one push source, and members of `group:<that source's name>:…`, nothing else. |
 
+A service or user token can be limited to some sources, named by id or
+exact name (`"sources"` when creating it, or `quarry token create -sources
+hr-wiki,eng-drive`). It then searches, fetches, recalls and lists only
+those, whatever else the person could see, so one agent can get the HR wiki
+and another only engineering.
+
 | Route | |
 | --- | --- |
-| `POST /v1/search` | `{query, limit, mode: hybrid\|keyword\|vector, sources}` |
+| `POST /v1/search` | `{query, limit, mode: hybrid\|keyword\|vector, sources, updated_after, updated_before, authors, recency_boost}`. Sources by id, name or kind (`slack`); dates as RFC 3339 or `2026-12-01`; `recency_boost` 0 (default) to 1 ranks newer documents higher. |
 | `GET /v1/documents/{id}` | Full text, if the person may see it. |
 | `GET, POST /v1/sources`, `DELETE /v1/sources/{id}`, `POST /v1/sources/{id}/sync` | Sources. |
 | `POST /v1/sources/{id}/documents` | Push events to a push source. |
+| `GET /v1/status` | Each source's state (ok, syncing, failing, stale, never), lag, documents, last error and last run; the index backlog; the last day's searches. |
+| `GET /v1/sources/{id}/runs` | A source's last 50 sync runs. |
+| `GET /v1/search-log?since=&limit=` | Recent searches: who, what, filters, results, time taken. |
 | `GET, POST /v1/tokens`, `DELETE /v1/tokens/{id}` | Tokens. |
 | `GET /v1/secrets`, `PUT, DELETE /v1/secrets/{name}` | Encrypted secrets for source configs (`secret:NAME`). |
 | `PUT /v1/principals/{email}`, `PUT /v1/partitions/{partition}` | Names; memory partition to person bindings. |
@@ -105,8 +118,18 @@ Every request carries `Authorization: Bearer <token>`. Token kinds:
 | `QUARRY_SEARCH_REQUIRE_BM25` | `false` | Refuse to start without pg_search. |
 | `QUARRY_RERANK_PROVIDER`, `_KEY`, `_MODEL`, `_URL` | | `cohere`, `voyage` or `jina`. |
 | `QUARRY_SYNC_INTERVAL_SECS`, `QUARRY_SYNC_WORKERS` | 900, 2 | Scheduled sync. |
+| `QUARRY_SEARCH_LOG_DAYS` | 0 | Keep a log of searches (query up to 1,000 bytes, who, filters, results, time) this many days. 0 keeps none and deletes any kept before. |
 | `QUARRY_ALLOW_CUSTOM_ENDPOINTS` | `false` | Let source configs point API base urls elsewhere (tests, proxies). |
 | `QUARRY_DATABASE_POOL_SIZE`, `QUARRY_LOG_LEVEL`, `QUARRY_TENANT`, `QUARRY_HASH_DIMS` | | |
+
+Upgrading to this version: stop older servers first, since they write
+passages without dates and authors. On first start the server rebuilds the
+BM25 index (searches wait while it builds on a large index), then in the
+background fills passage dates and authors and rebuilds every passage in
+the new format: full-text sources from the text Postgres holds, index-only
+sources by crawling them again. With Typesense, every document is queued
+for the mirror once. An index-only push source keeps its older passages
+until its documents are pushed again.
 
 Commands: `quarry serve`, `quarry token create -kind ...`, `quarry
 rebuild-index`, `quarry version`.

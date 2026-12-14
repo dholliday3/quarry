@@ -107,7 +107,7 @@ func (db *DB) PutDocuments(ctx context.Context, f store.Fence, docs []store.Docu
 			if _, err := tx.ExecContext(ctx, `DELETE FROM passages WHERE document_id = ?`, d.ID); err != nil {
 				return err
 			}
-			put := putDoc{id: d.ID, tenant: d.TenantID, source: d.SourceID, model: embedModel, acl: d.ACL}
+			put := putDoc{id: d.ID, tenant: d.TenantID, source: d.SourceID, model: embedModel, acl: d.ACL, updated: d.UpdatedAt, author: d.Author}
 			for i, p := range w.Passages {
 				var id int64
 				if err := ins.QueryRowContext(ctx, d.TenantID, d.ID, d.SourceID, i, p.Text, embedModel, len(p.Embedding), encodeVector(p.Embedding)).Scan(&id); err != nil {
@@ -246,7 +246,7 @@ func (db *DB) PassageTexts(ctx context.Context, ids []int64) (map[int64]model.Pa
 // PassagesOf loads the full passages of documents. The small tier needs no
 // mirror; this is for moving a workspace into the Postgres tier.
 func (db *DB) PassagesOf(ctx context.Context, docIDs []string) ([]store.IndexPassage, error) {
-	rows, err := db.r.QueryContext(ctx, `SELECT p.id, p.tenant_id, p.document_id, p.source_id, d.title, p.text, d.acl, p.model, p.embedding
+	rows, err := db.r.QueryContext(ctx, `SELECT p.id, p.tenant_id, p.document_id, p.source_id, d.title, p.text, d.acl, p.model, p.embedding, d.updated_at, d.author
 		FROM passages p JOIN documents d ON d.id = p.document_id
 		WHERE p.document_id IN (SELECT value FROM json_each(?)) ORDER BY p.document_id, p.ordinal`, list(docIDs))
 	if err != nil {
@@ -258,7 +258,7 @@ func (db *DB) PassagesOf(ctx context.Context, docIDs []string) ([]store.IndexPas
 		var p store.IndexPassage
 		var acl string
 		var emb []byte
-		if err := rows.Scan(&p.ID, &p.TenantID, &p.DocumentID, &p.SourceID, &p.Title, &p.Text, &acl, &p.Model, &emb); err != nil {
+		if err := rows.Scan(&p.ID, &p.TenantID, &p.DocumentID, &p.SourceID, &p.Title, &p.Text, &acl, &p.Model, &emb, &p.UpdatedAt, &p.Author); err != nil {
 			return nil, err
 		}
 		if p.ACL, err = parseACL(acl); err != nil {
@@ -298,22 +298,23 @@ func (db *DB) loadVectors(ctx context.Context) error {
 	v := db.vec
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	docs, err := db.r.QueryContext(ctx, `SELECT id, source_id, acl FROM documents`)
+	docs, err := db.r.QueryContext(ctx, `SELECT id, source_id, acl, updated_at, author FROM documents`)
 	if err != nil {
 		return err
 	}
 	defer docs.Close()
 	byID := map[string]*docEntry{}
 	for docs.Next() {
-		var id, source, acl string
-		if err := docs.Scan(&id, &source, &acl); err != nil {
+		var id, source, acl, author string
+		var updated int64
+		if err := docs.Scan(&id, &source, &acl, &updated, &author); err != nil {
 			return err
 		}
 		a, err := parseACL(acl)
 		if err != nil {
 			return err
 		}
-		byID[id] = &docEntry{id: id, source: source, acl: a}
+		byID[id] = &docEntry{id: id, source: source, acl: a, updated: updated, author: author}
 	}
 	if err := docs.Err(); err != nil {
 		return err

@@ -1,0 +1,31 @@
+package sqlite
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+
+	"github.com/dholliday3/quarry/store"
+)
+
+var _ store.Meta = (*DB)(nil)
+
+func (db *DB) Meta(ctx context.Context, key string) (string, error) {
+	var v string
+	err := db.r.QueryRowContext(ctx, `SELECT value FROM quarry_meta WHERE key = ?`, key).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return v, err
+}
+
+func (db *DB) SetMeta(ctx context.Context, key, value string) error {
+	_, err := db.plain(ctx, `INSERT INTO quarry_meta (key, value) VALUES (?, ?)
+		ON CONFLICT (key) DO UPDATE SET value = excluded.value`, key, value)
+	return err
+}
+
+func (db *DB) ResetCursor(ctx context.Context, tenantID, sourceID string) error {
+	return affected(db.plain(ctx, `UPDATE sources SET cursor = '', sync_requested_at = COALESCE(sync_requested_at, ?)
+		WHERE tenant_id = ? AND id = ?`, nowMS(), tenantID, sourceID))
+}

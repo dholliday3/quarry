@@ -35,8 +35,8 @@ func TestGeneratePassagePlanMatchesChunker(t *testing.T) {
 	total := 0
 	for i := range s.specs {
 		d := s.Doc(i)
-		got := len(chunk.Text(d.Title + "\n\n" + d.Text))
-		if want := passagesFor(titleWords(d.Title) + int(s.specs[i].words)); got != want {
+		got := max(1, len(chunk.Words(d.Text, chunk.WordsPerChunk, chunk.OverlapWords, chunk.MaxBytes)))
+		if want := max(1, passagesFor(int(s.specs[i].words))); got != want {
 			t.Fatalf("doc %d: chunker cut %d passages, plan said %d", i, got, want)
 		}
 		total += got

@@ -7,6 +7,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -44,6 +46,9 @@ type Token struct {
 	Kind      TokenKind `json:"kind"`
 	Principal string    `json:"principal,omitempty"` // user tokens: the person
 	SourceID  string    `json:"source_id,omitempty"` // connector tokens: the source
+	// Sources limits a service or user token to these source ids: it
+	// searches, fetches and lists only them. Empty means every source.
+	Sources   []string  `json:"sources,omitempty"`
 	Label     string    `json:"label,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
 }
@@ -101,4 +106,52 @@ type Passage struct {
 func DocumentID(sourceID, externalID string) string {
 	sum := sha256.Sum256([]byte(sourceID + "\x1f" + externalID))
 	return "doc_" + hex.EncodeToString(sum[:])[:24]
+}
+
+// Allows reports whether the token may read a source's documents.
+func (t Token) Allows(sourceID string) bool {
+	if len(t.Sources) == 0 {
+		return true
+	}
+	for _, id := range t.Sources {
+		if id == sourceID {
+			return true
+		}
+	}
+	return false
+}
+
+// MatchSources turns source ids, names and kinds (such as slack) into the
+// ids of the sources among all they name. A value that names none is
+// returned as unmatched.
+func MatchSources(all []Source, values []string) (ids []string, unmatched string) {
+	return match(all, values, func(src Source, v string) bool {
+		return src.ID == v || strings.EqualFold(src.Name, v) || strings.EqualFold(src.Kind, v)
+	})
+}
+
+// ExactSources is MatchSources for grants, such as a token's scope: a value
+// must be a source's id or its exact name, so a scope never takes in more
+// sources than were named.
+func ExactSources(all []Source, values []string) (ids []string, unmatched string) {
+	return match(all, values, func(src Source, v string) bool { return src.ID == v || src.Name == v })
+}
+
+func match(all []Source, values []string, is func(Source, string) bool) (ids []string, unmatched string) {
+	for _, v := range values {
+		v = strings.TrimSpace(v)
+		found := false
+		for _, src := range all {
+			if is(src, v) {
+				found = true
+				if !slices.Contains(ids, src.ID) {
+					ids = append(ids, src.ID)
+				}
+			}
+		}
+		if !found {
+			return nil, v
+		}
+	}
+	return ids, ""
 }

@@ -103,6 +103,7 @@ func (r *Runner) SyncOnce(ctx context.Context, src model.Source) (Report, error)
 	if err := r.Engine.Store.EndSync(context.WithoutCancel(ctx), fence, runErr); err != nil && runErr == nil {
 		runErr = err
 	}
+	r.recordRun(context.WithoutCancel(ctx), src, start, rep, runErr)
 	log := r.Engine.Log.With("source", src.Name, "kind", src.Kind, "batches", rep.Batches, "took", rep.Took)
 	if runErr != nil {
 		log.Warn("sync failed", "error", runErr)
@@ -110,6 +111,24 @@ func (r *Runner) SyncOnce(ctx context.Context, src model.Source) (Report, error)
 		log.Info("sync done", "upserted", rep.Stats.Upserted, "unchanged", rep.Stats.Unchanged, "deleted", rep.Stats.Deleted)
 	}
 	return rep, runErr
+}
+
+// recordRun adds the run to the source's history, when the backend keeps
+// one. A run that lost its lease to another is not recorded: the other run
+// reports for the source.
+func (r *Runner) recordRun(ctx context.Context, src model.Source, start time.Time, rep Report, runErr error) {
+	a, ok := r.Engine.Store.(store.Activity)
+	if !ok || errors.Is(runErr, store.ErrFenced) {
+		return
+	}
+	run := store.SyncRun{SourceID: src.ID, Started: start, Finished: start.Add(rep.Took), Batches: rep.Batches,
+		Upserted: rep.Stats.Upserted, Unchanged: rep.Stats.Unchanged, Deleted: rep.Stats.Deleted, Failed: rep.Stats.Failed}
+	if runErr != nil {
+		run.Error = runErr.Error()
+	}
+	if err := a.RecordSyncRun(ctx, src.TenantID, run); err != nil {
+		r.Engine.Log.Warn("could not record a sync run", "source", src.Name, "error", err)
+	}
 }
 
 func (r *Runner) run(ctx context.Context, src model.Source, fence store.Fence, cursor string) (Report, error) {

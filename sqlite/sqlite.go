@@ -103,6 +103,19 @@ func Open(ctx context.Context, path string, opt Options) (*DB, error) {
 	if version > schemaVersion {
 		return fail(fmt.Errorf("sqlite: %s was written by a newer Quarry (schema %d, this build knows %d)", path, version, schemaVersion))
 	}
+	if version == 1 {
+		// 2: tokens may be limited to some sources. The column may already
+		// be there if an earlier open stopped before recording version 2.
+		var has bool
+		if err := db.w.QueryRowContext(ctx, `SELECT count(*) > 0 FROM pragma_table_info('tokens') WHERE name = 'sources'`).Scan(&has); err != nil {
+			return fail(err)
+		}
+		if !has {
+			if _, err := db.w.ExecContext(ctx, `ALTER TABLE tokens ADD COLUMN sources TEXT NOT NULL DEFAULT '[]'`); err != nil {
+				return fail(fmt.Errorf("sqlite: migrate to schema 2: %w", err))
+			}
+		}
+	}
 	if _, err := db.w.ExecContext(ctx, schema+fmt.Sprintf("PRAGMA user_version = %d;", schemaVersion)); err != nil {
 		return fail(fmt.Errorf("sqlite: migrate: %w", err))
 	}
@@ -219,7 +232,7 @@ func affected(res sql.Result, err error) error {
 }
 
 // schemaVersion is stored in PRAGMA user_version, for future migrations.
-const schemaVersion = 1
+const schemaVersion = 2
 
 const schema = `
 CREATE TABLE IF NOT EXISTS tenants (
@@ -236,7 +249,8 @@ CREATE TABLE IF NOT EXISTS tokens (
 	source_id  TEXT NOT NULL DEFAULT '',
 	label      TEXT NOT NULL DEFAULT '',
 	created_at INTEGER NOT NULL,
-	revoked_at INTEGER
+	revoked_at INTEGER,
+	sources    TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE TABLE IF NOT EXISTS sources (
@@ -307,6 +321,41 @@ CREATE VIRTUAL TABLE IF NOT EXISTS passages_fts USING fts5(
 CREATE TRIGGER IF NOT EXISTS passages_fts_delete AFTER DELETE ON passages BEGIN
 	DELETE FROM passages_fts WHERE rowid = old.id;
 END;
+
+CREATE TABLE IF NOT EXISTS quarry_meta (
+	key   TEXT PRIMARY KEY,
+	value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sync_runs (
+	id          INTEGER PRIMARY KEY,
+	tenant_id   TEXT NOT NULL REFERENCES tenants ON DELETE CASCADE,
+	source_id   TEXT NOT NULL REFERENCES sources ON DELETE CASCADE,
+	started_at  INTEGER NOT NULL,
+	finished_at INTEGER NOT NULL,
+	error       TEXT NOT NULL DEFAULT '',
+	batches     INTEGER NOT NULL DEFAULT 0,
+	upserted    INTEGER NOT NULL DEFAULT 0,
+	unchanged   INTEGER NOT NULL DEFAULT 0,
+	deleted     INTEGER NOT NULL DEFAULT 0,
+	failed      INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS sync_runs_source ON sync_runs (source_id, finished_at DESC);
+
+CREATE TABLE IF NOT EXISTS search_log (
+	id        INTEGER PRIMARY KEY,
+	tenant_id TEXT NOT NULL REFERENCES tenants ON DELETE CASCADE,
+	at        INTEGER NOT NULL,
+	token_id  TEXT NOT NULL DEFAULT '',
+	principal TEXT NOT NULL DEFAULT '',
+	via       TEXT NOT NULL DEFAULT '',
+	query     TEXT NOT NULL,
+	mode      TEXT NOT NULL DEFAULT '',
+	filters   TEXT NOT NULL DEFAULT '',
+	results   INTEGER NOT NULL DEFAULT 0,
+	took_ms   INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS search_log_at ON search_log (tenant_id, at DESC);
 
 CREATE TABLE IF NOT EXISTS group_members (
 	tenant_id TEXT NOT NULL REFERENCES tenants ON DELETE CASCADE,

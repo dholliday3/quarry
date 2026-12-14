@@ -44,6 +44,8 @@ func Run(t *testing.T, f Factory) {
 		{"DeletingASourceLeavesNoTrace", deletingASource},
 		{"ReplacingADocumentReplacesItsPassages", replacingADocument},
 		{"SourceFilter", sourceFilter},
+		{"DateAndAuthorFilters", dateAndAuthorFilters},
+		{"RecencyBoost", recencyBoost},
 		{"TenantsAndModelsDoNotMix", tenantsAndModels},
 		{"QueryTextIsNotSyntax", queryTextIsNotSyntax},
 		{"FetchHidesWhatYouCannotSee", fetchHides},
@@ -51,6 +53,7 @@ func Run(t *testing.T, f Factory) {
 		{"WriteAfterEndSyncIsFenced", writeAfterEndSync},
 		{"SetACLStaysInTenant", setACLStaysInTenant},
 		{"Records", records},
+		{"SyncHistoryAndSearchLog", activity},
 		{"ContentModeIsKept", contentModeIsKept},
 		{"FailedSourcesBackOff", failedSourcesBackOff},
 		{"ConcurrentSearchAndWrites", concurrentSearchAndWrites},
@@ -289,6 +292,173 @@ func sourceFilter(t *testing.T, e *engine.Engine) {
 	}
 }
 
+func dated(id, title, text, author string, updated int64) connector.Event {
+	return connector.Upsert{Doc: connector.Document{ExternalID: id, Title: title, Text: text, Author: author, UpdatedAt: updated, ACL: []string{acl.Public}}}
+}
+
+func dateAndAuthorFilters(t *testing.T, e *engine.Engine) {
+	src := source(t, e, "dated")
+	day := func(d string) int64 {
+		tm, err := time.Parse("2006-01-02", d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tm.Unix()
+	}
+	// Many closer matches the filters below rule out.
+	var filler []connector.Event
+	for i := range 400 {
+		filler = append(filler, dated(fmt.Sprint("f", i), "Heron migration notes", fmt.Sprintf("heron migration log %d entry w%d", i, i*7919%1000), "cy", day("2025-01-01")))
+	}
+	apply(t, e, src.ID, filler...)
+	apply(t, e, src.ID,
+		dated("1", "Old", "heron migration", "ana", day("2026-01-10")),
+		dated("2", "Mid", "heron migration", "bo", day("2026-06-10")),
+		dated("3", "New", "heron migration", "ana", day("2026-12-01")),
+		dated("4", "Undated", "heron migration", "ana", 0),
+	)
+	cases := []struct {
+		name string
+		r    engine.Request
+		want []string
+	}{
+		{"after", engine.Request{UpdatedAfter: "2026-06-01"}, []string{"Mid", "New"}},
+		{"range", engine.Request{UpdatedAfter: "2026-02-01", UpdatedBefore: "2026-12-01"}, []string{"Mid"}},
+		{"author", engine.Request{Authors: []string{"ana"}}, []string{"New", "Old", "Undated"}},
+		{"before", engine.Request{UpdatedAfter: "2025-06-01", UpdatedBefore: "2026-06-10T00:00:00Z"}, []string{"Old"}},
+		{"author and date", engine.Request{Authors: []string{"ana"}, UpdatedAfter: "2026-03-01"}, []string{"New"}},
+	}
+	for _, mode := range modes {
+		for _, c := range cases {
+			r := c.r
+			r.Query, r.Mode = "heron migration", mode
+			if got := titles(t, e, "", r); !slices.Equal(got, c.want) {
+				t.Errorf("%s %s: got %v, want %v", mode, c.name, got, c.want)
+			}
+		}
+		// The index itself filters, so a narrow filter still finds its match
+		// among many better-ranked ones it rules out.
+		ctx := context.Background()
+		q := search.Query{TenantID: Tenant, Text: "heron migration", Model: e.Embedder.Model(), Tokens: tokensOf(t, e, ""),
+			Limit: 3, Mode: mode, Authors: []string{"bo"}}
+		if mode != search.Keyword {
+			v, err := e.Embedder.EmbedQuery(ctx, q.Text)
+			if err != nil {
+				t.Fatal(err)
+			}
+			q.Vector = v
+		}
+		hits, err := e.Index.Search(ctx, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(hits) == 0 {
+			t.Errorf("%s: an author filter found nothing in the index", mode)
+		}
+		for _, h := range hits {
+			if h.DocumentID != model.DocumentID(src.ID, "2") {
+				t.Errorf("%s: index returned %s for an author filter", mode, h.DocumentID)
+			}
+		}
+		q.Authors, q.UpdatedAfter = nil, day("2026-06-01")
+		if hits, err = e.Index.Search(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+		if len(hits) == 0 {
+			t.Errorf("%s: a date filter found nothing in the index", mode)
+		}
+	}
+	if _, err := e.Search(context.Background(), Tenant, acl.Anonymous(), engine.Request{Query: "heron", UpdatedAfter: "last week"}); err == nil {
+		t.Error("a bad date should be refused")
+	}
+}
+
+func recencyBoost(t *testing.T, e *engine.Engine) {
+	src := source(t, e, "fresh")
+	now := time.Now().Unix()
+	apply(t, e, src.ID,
+		dated("old", "Old plan", "kestrel launch plan", "", now-3*365*24*3600),
+		dated("new", "New plan", "kestrel launch plan", "", now-24*3600),
+	)
+	ctx := context.Background()
+	for _, mode := range modes {
+		rs, err := e.Search(ctx, Tenant, acl.Anonymous(), engine.Request{Query: "kestrel launch plan", Mode: mode, RecencyBoost: 0.3})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rs) != 2 || rs[0].Title != "New plan" {
+			t.Errorf("%s: equal matches should put the newer first, got %v", mode, rs)
+		}
+		// Off by default: the stored order (by id for ties) is kept.
+		plain, err := e.Search(ctx, Tenant, acl.Anonymous(), engine.Request{Query: "kestrel launch plan", Mode: mode})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(plain) != 2 || plain[0].Score == rs[0].Score {
+			t.Errorf("%s: no boost asked, but scores look boosted: %v", mode, plain)
+		}
+	}
+}
+
+func activity(t *testing.T, e *engine.Engine) {
+	a, ok := e.Store.(store.Activity)
+	if !ok {
+		t.Fatal("the backend keeps no sync history or search log")
+	}
+	ctx := context.Background()
+	src := source(t, e, "hist")
+	base := time.Now().Add(-time.Hour).Truncate(time.Millisecond)
+	for i := range store.KeepSyncRuns + 5 {
+		r := store.SyncRun{SourceID: src.ID, Started: base.Add(time.Duration(i) * time.Minute), Upserted: i}
+		r.Finished = r.Started.Add(time.Second)
+		if i == store.KeepSyncRuns+4 {
+			r.Error = "boom"
+		}
+		if err := a.RecordSyncRun(ctx, Tenant, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runs, err := a.SyncRuns(ctx, Tenant, src.ID, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != store.KeepSyncRuns || runs[0].Error != "boom" || runs[0].Upserted != store.KeepSyncRuns+4 {
+		t.Fatalf("history: %d runs, newest %+v", len(runs), runs[0])
+	}
+	if !runs[0].Finished.Equal(base.Add(time.Duration(store.KeepSyncRuns+4)*time.Minute + time.Second)) {
+		t.Errorf("finished at %v", runs[0].Finished)
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	err = a.LogSearches(ctx, Tenant, []store.SearchEntry{
+		{At: old, TokenID: "tok_1", Via: "api", Query: "old", Mode: "hybrid"},
+		{At: time.Now(), TokenID: "tok_1", Principal: "ana@example.com", Via: "mcp", Query: "new", Mode: "keyword",
+			Filters: `{"authors":["ana"]}`, Results: 3, TookMS: 12},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := a.SearchLog(ctx, Tenant, time.Now().Add(-24*time.Hour), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Query != "new" || got[0].Principal != "ana@example.com" || got[0].Results != 3 || got[0].Filters == "" {
+		t.Fatalf("log: %+v", got)
+	}
+	if total, empty, slow, err := a.SearchStats(ctx, Tenant, time.Now().Add(-72*time.Hour), 10); err != nil || total != 2 || empty != 1 || slow != 1 {
+		t.Fatalf("stats: %d %d %d %v", total, empty, slow, err)
+	}
+	if n, err := a.PruneSearchLog(ctx, time.Now().Add(-24*time.Hour)); err != nil || n != 1 {
+		t.Fatalf("pruned %d, %v", n, err)
+	}
+	// Deleting a source takes its history with it.
+	if err := e.Store.DeleteSource(ctx, Tenant, src.ID); err != nil {
+		t.Fatal(err)
+	}
+	if runs, _ := a.SyncRuns(ctx, Tenant, src.ID, 10); len(runs) != 0 {
+		t.Errorf("history outlived its source: %d", len(runs))
+	}
+}
+
 func tenantsAndModels(t *testing.T, e *engine.Engine) {
 	ctx := context.Background()
 	if err := e.Store.EnsureTenant(ctx, "other", "Other"); err != nil {
@@ -411,6 +581,19 @@ func records(t *testing.T, e *engine.Engine) {
 		t.Fatalf("reimport %+v %v", again, err)
 	}
 	if list, _ := s.ListTokens(ctx, Tenant); len(list) != 1 {
+		t.Fatalf("tokens %v", list)
+	}
+	if len(got.Sources) != 0 {
+		t.Fatalf("an unscoped token came back scoped: %v", got.Sources)
+	}
+	_, scopedSecret, err := s.CreateToken(ctx, model.Token{TenantID: Tenant, Kind: model.Service, Sources: []string{"src_a", "src_b"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.LookupToken(ctx, scopedSecret); err != nil || !slices.Equal(got.Sources, []string{"src_a", "src_b"}) {
+		t.Fatalf("scoped token: %+v %v", got, err)
+	}
+	if list, _ := s.ListTokens(ctx, Tenant); len(list) != 2 {
 		t.Fatalf("tokens %v", list)
 	}
 	if err := s.RevokeToken(ctx, Tenant, tok.ID); err != nil {
