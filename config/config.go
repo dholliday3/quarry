@@ -3,7 +3,9 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -12,8 +14,12 @@ import (
 type Config struct {
 	DatabaseURL  string
 	DatabaseConn int32
-	Addr         string
-	Tenant       string
+	// SQLitePath is the database file when DatabaseURL is a sqlite: or
+	// file: URL (the small tier, see docs/sqlite-tier.md); empty for
+	// Postgres.
+	SQLitePath string
+	Addr       string
+	Tenant     string
 	// AdminToken, when set, is imported as an admin token on start.
 	AdminToken string
 	MasterKey  string
@@ -54,7 +60,7 @@ type Config struct {
 // FromEnv reads QUARRY_* variables. Every setting is listed in the README.
 func FromEnv() (Config, error) {
 	c := Config{
-		DatabaseURL:             os.Getenv("QUARRY_DATABASE_URL"),
+		DatabaseURL:             strings.TrimSpace(os.Getenv("QUARRY_DATABASE_URL")),
 		Addr:                    env("QUARRY_ADDR", "127.0.0.1:7700"),
 		Tenant:                  env("QUARRY_TENANT", "default"),
 		AdminToken:              os.Getenv("QUARRY_ADMIN_TOKEN"),
@@ -87,6 +93,19 @@ func FromEnv() (Config, error) {
 		return c, err
 	}
 	c.DatabaseConn = int32(conns)
+	if c.SQLitePath, err = SQLitePath(c.DatabaseURL); err != nil {
+		return c, err
+	}
+	if c.SQLitePath != "" {
+		// An absolute path, so the server and the CLI open the same file
+		// from any directory, and the logs say which.
+		if c.SQLitePath, err = filepath.Abs(c.SQLitePath); err != nil {
+			return c, fmt.Errorf("QUARRY_DATABASE_URL: %w", err)
+		}
+		if strings.TrimSpace(os.Getenv("QUARRY_DATABASE_POOL_SIZE")) == "" {
+			c.DatabaseConn = 0 // the SQLite default: a few read connections
+		}
+	}
 	secs, err := intEnv("QUARRY_SYNC_INTERVAL_SECS", 900)
 	if err != nil {
 		return c, err
@@ -126,7 +145,7 @@ func (c Config) validate() error {
 	// Typesense was removed; an install still asking for it should hear so
 	// rather than quietly search in Postgres.
 	if s := os.Getenv("QUARRY_SEARCH"); s != "" && s != "postgres" {
-		return fmt.Errorf("QUARRY_SEARCH=%s is no longer supported: Quarry searches in Postgres only; unset QUARRY_SEARCH and the QUARRY_TYPESENSE_* settings", s)
+		return fmt.Errorf("QUARRY_SEARCH=%s is no longer supported: Quarry searches in its database (Postgres or SQLite); unset QUARRY_SEARCH and the QUARRY_TYPESENSE_* settings", s)
 	}
 	if (c.EmbeddingsURL == "") != (c.EmbeddingsModel == "") {
 		return fmt.Errorf("set both QUARRY_EMBEDDINGS_URL and QUARRY_EMBEDDINGS_MODEL, or neither for the offline hashing embedder")
@@ -141,6 +160,46 @@ func (c Config) validate() error {
 		return fmt.Errorf("QUARRY_ADMIN_TOKEN must be at least 24 characters")
 	}
 	return nil
+}
+
+// SQLitePath returns the file a sqlite: or file: database URL names, and
+// "" for any other URL (Postgres). sqlite:///srv/quarry.db is the absolute
+// path /srv/quarry.db; sqlite:quarry.db and sqlite:data/quarry.db are
+// relative to the working directory; sqlite:///C:/data/quarry.db is
+// C:/data/quarry.db on Windows. file: URLs are read the same way, and the
+// scheme in any case.
+func SQLitePath(dbURL string) (string, error) {
+	scheme, rest, ok := strings.Cut(dbURL, ":")
+	scheme = strings.ToLower(scheme)
+	if !ok || (scheme != "sqlite" && scheme != "file") {
+		return "", nil
+	}
+	bad := fmt.Errorf("QUARRY_DATABASE_URL %q: give a SQLite file as %s:///absolute/path.db or %s:relative/path.db", dbURL, scheme, scheme)
+	if strings.ContainsAny(rest, "?#") {
+		return "", bad // SQLite options such as mode=memory are not supported
+	}
+	if strings.HasPrefix(rest, "//") {
+		host, path, _ := strings.Cut(rest[2:], "/")
+		if host != "" && host != "localhost" {
+			return "", bad
+		}
+		rest = "/" + path
+	}
+	path, err := url.PathUnescape(rest)
+	if err != nil || path == "" || path == "/" || path == ":memory:" {
+		return "", bad
+	}
+	if isDrive(path) {
+		path = path[1:] // /C:/data/q.db is C:/data/q.db
+	}
+	return path, nil
+}
+
+// isDrive says whether path is a Windows drive path after a URL's slash:
+// /C:/ or /C:\.
+func isDrive(path string) bool {
+	return len(path) >= 4 && path[0] == '/' && path[2] == ':' && (path[3] == '/' || path[3] == '\\') &&
+		('a' <= path[1]|0x20 && path[1]|0x20 <= 'z')
 }
 
 func env(name, def string) string {

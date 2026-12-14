@@ -93,10 +93,18 @@ func (db *DB) SearchStats(ctx context.Context, tenantID string, since time.Time,
 	return
 }
 
+// PruneSearchLog deletes searches before the time, a chunk per transaction.
 func (db *DB) PruneSearchLog(ctx context.Context, before time.Time) (int64, error) {
-	res, err := db.plain(ctx, `DELETE FROM search_log WHERE at < ?`, before.UnixMilli())
-	if err != nil {
-		return 0, err
-	}
-	return res.RowsAffected()
+	var total int64
+	err := db.inChunks(ctx, func(tx *sql.Tx, _ *change) (int, error) {
+		res, err := tx.ExecContext(ctx, `DELETE FROM search_log WHERE id IN (
+			SELECT id FROM search_log WHERE at < ? LIMIT ?)`, before.UnixMilli(), deleteChunk)
+		if err != nil {
+			return 0, err
+		}
+		n, err := res.RowsAffected()
+		total += n
+		return int(n), err
+	})
+	return total, err
 }

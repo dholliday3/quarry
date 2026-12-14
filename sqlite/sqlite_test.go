@@ -3,11 +3,13 @@ package sqlite_test
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
 	"sort"
 	"testing"
+	"time"
 
 	"github.com/dholliday3/quarry/acl"
 	"github.com/dholliday3/quarry/chunk"
@@ -305,5 +307,84 @@ func TestSchemaOneGainsTokenSources(t *testing.T) {
 	got, err := db.LookupToken(ctx, "qry_new")
 	if err != nil || !slices.Equal(got.Sources, []string{"src_a"}) {
 		t.Fatalf("new token: %v %v", got, err)
+	}
+}
+
+func TestLargeDeletesGoInChunks(t *testing.T) {
+	sqlite.SetDeleteChunk(t, 3)
+	db := open(t)
+	ctx := context.Background()
+	src, keep := source(t, db, "s"), source(t, db, "keep")
+	for i := range 7 {
+		put(t, db, store.Fence{}, src.ID, fmt.Sprint(i), fmt.Sprint("Note ", i), "a long note about the merger plan, said twice: a long note about the merger plan", acl.Public)
+	}
+	put(t, db, store.Fence{}, keep.ID, "k", "Kept", "the merger plan stays", acl.Public)
+	if err := db.DeleteSource(ctx, tenant, src.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CheckIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []search.Mode{search.Keyword, search.Vector} {
+		if got := find(t, db, mode, "merger plan", principal("")); !slices.Equal(got, []string{"Kept"}) {
+			t.Errorf("mode %v after deleting a source: %v", mode, got)
+		}
+	}
+	if err := db.DeleteSource(ctx, tenant, src.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("deleting it again: %v", err)
+	}
+
+	now := time.Now()
+	var entries []store.SearchEntry
+	for i := range 10 {
+		entries = append(entries, store.SearchEntry{At: now.Add(-time.Duration(48+i) * time.Hour), Query: "old"})
+	}
+	entries = append(entries, store.SearchEntry{At: now, Query: "new"}, store.SearchEntry{At: now, Query: "new"})
+	if err := db.LogSearches(ctx, tenant, entries); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := db.PruneSearchLog(ctx, now.Add(-24*time.Hour)); err != nil || n != 10 {
+		t.Fatalf("pruned %d, %v; want 10", n, err)
+	}
+	if left, err := db.SearchLog(ctx, tenant, time.Time{}, 100); err != nil || len(left) != 2 {
+		t.Fatalf("left %d, %v; want 2", len(left), err)
+	}
+}
+
+func TestWritesGiveUpWithTheirContext(t *testing.T) {
+	db := open(t)
+	release := db.HoldWriter()
+	defer release()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := db.EnsureTenant(ctx, "t2", "T"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a write waiting for the writer: %v, want the context's deadline", err)
+	}
+}
+
+func TestReopenFreesSyncLeases(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "q.db")
+	db, err := sqlite.Open(ctx, path, sqlite.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.EnsureTenant(ctx, tenant, "T")
+	src := source(t, db, "s")
+	old, _, err := db.BeginSync(ctx, src.ID, "gone", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Close() // as if the process stopped mid-run
+	db = openAt(t, path)
+	f, _, err := db.BeginSync(ctx, src.ID, "new", time.Hour)
+	if err != nil {
+		t.Fatalf("a lease from a stopped process should be free on open: %v", err)
+	}
+	if f.Run == old.Run {
+		t.Fatal("the new run must have a new fence")
+	}
+	if err := db.SaveCursor(ctx, old, "x"); !errors.Is(err, store.ErrFenced) {
+		t.Fatalf("the old run's fence: %v", err)
 	}
 }

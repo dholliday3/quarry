@@ -8,7 +8,8 @@ person asking may see. Agents reach it over HTTP, MCP, or OpenComputer's
 memory API.
 
 It is one Go binary and Postgres, which both stores the records and serves
-the search index.
+the search index, or, for a person or a small team, one Go binary and one
+SQLite file (see [Running on SQLite](#running-on-sqlite)).
 
 ## Try it
 
@@ -56,6 +57,26 @@ matches shared words only.
 `bench/` measures them; see [bench/README.md](bench/README.md) for the gates
 and latest numbers.
 
+## Running on SQLite
+
+```
+QUARRY_DATABASE_URL=sqlite:///var/lib/quarry/quarry.db quarry serve
+```
+
+`sqlite:///absolute/path.db` or `sqlite:relative/path.db` (`file:` works
+the same) runs the whole server on one SQLite file, created on first start:
+records, keyword search (FTS5 BM25) and vector search, with no database
+server. Every feature works as on Postgres: all sources and connectors,
+sync leases and history, push, tokens, secrets, the search log, MCP and
+memory. It suits a person or a small team, up to a few hundred thousand
+passages; `quarry-advise` says which tier fits a workspace, and
+[docs/sqlite-tier.md](docs/sqlite-tier.md) has the design and numbers.
+
+One process serves the file: a second server, or `quarry token create`
+while the server runs, stops with "open in another process". Create tokens
+over the API (`POST /v1/tokens`) while it runs, or stop it first. There is
+no migration between the two tiers yet.
+
 ## Content modes
 
 Each source keeps full text (`full`, the default) or only what search needs
@@ -100,7 +121,7 @@ and another only engineering.
 
 | Variable | Default | |
 | --- | --- | --- |
-| `QUARRY_DATABASE_URL` | (required) | Postgres with pgvector. |
+| `QUARRY_DATABASE_URL` | (required) | Postgres with pgvector, or a SQLite file: `sqlite:///absolute/path.db` or `sqlite:relative/path.db`. |
 | `QUARRY_ADDR` | `127.0.0.1:7700` | Listen address. |
 | `QUARRY_ADMIN_TOKEN` | | Imported as an admin token on start (24+ characters). |
 | `QUARRY_MASTER_KEY` | | 64 hex characters; enables stored secrets. |
@@ -111,12 +132,13 @@ and another only engineering.
 | `QUARRY_FUSION`, `QUARRY_HYBRID_ALPHA` | `score`, 0.5 | How hybrid search merges keyword and vector results: `score` scales each list's scores to 0..1 and adds them, the vector list weighted by alpha (Onyx's method); `rrf` uses rank positions only. Responses carry ranks either way, never raw scores. |
 | `QUARRY_QUERY_CACHE_SIZE`, `QUARRY_QUERY_CACHE_TTL_SECS` | 2000, 3600 | Query embeddings kept in memory, so a repeated search skips the model. A size of 0 turns the cache off; a TTL of 0 keeps entries until they're pushed out. |
 | `QUARRY_MIN_SIMILARITY` | 0 (0.15 for the hash embedder) | Drop weaker vector matches. |
-| `QUARRY_SEARCH_REQUIRE_BM25` | `false` | Refuse to start without pg_search. |
+| `QUARRY_SEARCH_REQUIRE_BM25` | `false` | Refuse to start without pg_search (Postgres; SQLite always ranks with BM25). |
 | `QUARRY_RERANK_PROVIDER`, `_KEY`, `_MODEL`, `_URL` | | `cohere`, `voyage` or `jina`. |
 | `QUARRY_SYNC_INTERVAL_SECS`, `QUARRY_SYNC_WORKERS` | 900, 2 | Scheduled sync. |
 | `QUARRY_SEARCH_LOG_DAYS` | 0 | Keep a log of searches (query up to 1,000 bytes, who, filters, results, time) this many days. 0 keeps none and deletes any kept before. |
 | `QUARRY_ALLOW_CUSTOM_ENDPOINTS` | `false` | Let source configs point API base urls elsewhere (tests, proxies). |
-| `QUARRY_DATABASE_POOL_SIZE`, `QUARRY_LOG_LEVEL`, `QUARRY_TENANT`, `QUARRY_HASH_DIMS` | | |
+| `QUARRY_DATABASE_POOL_SIZE` | 10 | Postgres connections; on SQLite, connections serving searches (default: the CPU count, at most 4; writes always use one). |
+| `QUARRY_LOG_LEVEL`, `QUARRY_TENANT`, `QUARRY_HASH_DIMS` | | |
 
 Upgrading to this version: stop older servers first, since they write
 passages without dates and authors. On first start the server rebuilds the
@@ -142,6 +164,7 @@ Database tests skip without `QUARRY_TEST_DATABASE_URL` (and fail in CI).
 | `model`, `acl` | Records and permission tokens. |
 | `store` | Postgres records, sync leases; `store.Backend` is the interface other storage implements. |
 | `search`, `search/postgres` | The search index interface and the Postgres index. |
+| `sqlite` | The SQLite tier: records and search index in one file. |
 | `engine` | Applying events, search, fetch, content modes. |
 | `connector`, `connector/conformance`, `connectors/*` | The connector contract, its conformance check, and the built-in connectors. |
 | `syncer`, `secrets` | The sync runner; encrypted secrets and config references. |

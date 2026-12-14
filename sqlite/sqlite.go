@@ -26,7 +26,6 @@ import (
 	"os"
 	"runtime"
 	"strings"
-	"sync"
 	"time"
 
 	_ "modernc.org/sqlite" // pure-Go SQLite with FTS5; no CGO
@@ -46,13 +45,21 @@ type DB struct {
 	vec  *vectors
 	df   dfCache
 
-	// wmu orders writes with their updates to the in-memory vectors.
-	wmu sync.Mutex
+	// wlock (one slot) orders writes with their updates to the in-memory
+	// vectors; a channel, so a write waiting for it gives up with its
+	// context.
+	wlock chan struct{}
 }
+
+// DefaultReadConns caps the read connections when Options.ReadConns is 0:
+// each holds its own page cache, and a vector search already spreads over
+// the cores.
+const DefaultReadConns = 4
 
 // Options tunes Open. The zero value is fine.
 type Options struct {
-	// ReadConns is how many connections serve searches; default GOMAXPROCS.
+	// ReadConns is how many connections serve searches; default GOMAXPROCS,
+	// at most 4.
 	ReadConns int
 	// Workers is how many goroutines share a vector search; default
 	// GOMAXPROCS.
@@ -80,11 +87,18 @@ func Open(ctx context.Context, path string, opt Options) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	db := &DB{path: path, lock: lock}
+	db := &DB{path: path, lock: lock, wlock: make(chan struct{}, 1)}
 	fail := func(err error) (*DB, error) {
 		db.Close()
 		return nil, err
 	}
+	// Create the file readable by its owner only, before SQLite does with
+	// its default mode; the -wal and -shm files take the file's mode.
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return fail(fmt.Errorf("sqlite: %w", err))
+	}
+	f.Close()
 	// A large page cache and memory-mapped reads keep the file's hot pages
 	// in memory; without them every lookup reads the disk.
 	pragmas := "_pragma=busy_timeout(10000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)" +
@@ -119,12 +133,19 @@ func Open(ctx context.Context, path string, opt Options) (*DB, error) {
 	if _, err := db.w.ExecContext(ctx, schema+fmt.Sprintf("PRAGMA user_version = %d;", schemaVersion)); err != nil {
 		return fail(fmt.Errorf("sqlite: migrate: %w", err))
 	}
+	// The file lock means no other process runs syncs on this file, so a
+	// lease still held is from a process that stopped mid-run: free it
+	// rather than wait for it to lapse. lease_run stays, so fences of the
+	// old run never match again.
+	if _, err := db.w.ExecContext(ctx, `UPDATE sources SET lease_until = NULL, lease_holder = '' WHERE lease_until IS NOT NULL`); err != nil {
+		return fail(fmt.Errorf("sqlite: free sync leases: %w", err))
+	}
 	if db.r, err = sql.Open("sqlite", u+"?_pragma=query_only(1)&"+pragmas); err != nil {
 		return fail(err)
 	}
 	n := opt.ReadConns
 	if n <= 0 {
-		n = runtime.GOMAXPROCS(0)
+		n = min(runtime.GOMAXPROCS(0), DefaultReadConns)
 	}
 	db.r.SetMaxOpenConns(n)
 	db.r.SetMaxIdleConns(n)
@@ -160,8 +181,12 @@ func (db *DB) Close() error {
 // write runs fn in an immediate transaction, then, only if it committed,
 // applies its changes to the in-memory vectors.
 func (db *DB) write(ctx context.Context, fn func(tx *sql.Tx, ch *change) error) error {
-	db.wmu.Lock()
-	defer db.wmu.Unlock()
+	select {
+	case db.wlock <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-db.wlock }()
 	tx, err := db.w.BeginTx(ctx, nil)
 	if err != nil {
 		return err
