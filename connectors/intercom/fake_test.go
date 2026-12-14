@@ -43,6 +43,9 @@ type fakeConv struct {
 	AdminID, TeamID  int
 	State            string
 	Parts            []fakePart
+	// Gone is listed by search but not found when read, as a conversation
+	// deleted between the two.
+	Gone bool
 }
 
 type fakeArticle struct {
@@ -144,7 +147,7 @@ func (f *fakeIntercom) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		for _, c := range wd.Convs {
-			if c.ID == parts[1] {
+			if c.ID == parts[1] && !c.Gone {
 				send(w, 200, convJSON(wd, c, true))
 				return
 			}

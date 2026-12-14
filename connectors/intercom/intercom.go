@@ -548,6 +548,9 @@ func (c *Connector) changed(ctx context.Context, st *cursorState) ([]connector.E
 		}
 		conv, err := c.conversation(ctx, sc.ID)
 		if errors.Is(err, connector.ErrGone) {
+			// Listed, then deleted or out of the token's reach before it
+			// was read: remove it now rather than at the next reconcile.
+			events = append(events, connector.Delete{ExternalID: ConversationID(sc.CreatedAt, sc.ID)})
 			continue
 		}
 		if err != nil {
@@ -673,13 +676,11 @@ func (c *Connector) conversationACL(r *roster, conv conversation) []string {
 	if a := string(conv.AdminAssignee); a != "" {
 		out = append(out, AdminGroup(r.app, a))
 	}
-	if string(conv.TeamAssignee) == "" && string(conv.AdminAssignee) == "" {
-		out = append(out, WorkspaceGroup(r.app))
-	}
 	if len(out) == 0 {
-		// Assigned to a teammate Quarry can't match: nobody, rather than
-		// everybody.
-		out = []string{TeamGroup(r.app, "unmatched")}
+		// Unassigned. A conversation assigned to a teammate Quarry cannot
+		// match is in that teammate's group, which has no members: nobody
+		// reads it, rather than everybody.
+		out = append(out, WorkspaceGroup(r.app))
 	}
 	return out
 }
