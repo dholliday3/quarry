@@ -58,25 +58,45 @@ func (db *DB) CreateToken(ctx context.Context, t model.Token) (model.Token, stri
 		return t, "", err
 	}
 	secret := store.TokenPrefix + base64.RawURLEncoding.EncodeToString(b)
-	t, err := db.ImportToken(ctx, t, secret)
+	t, err := db.insertToken(ctx, t, secret, false)
 	return t, secret, err
 }
 
 // ImportToken stores a token whose secret the caller chose. Importing the
-// same secret again returns the existing token.
+// same secret again returns the existing token; a labelled import revokes
+// the tenant's other tokens of its kind and label, as in package store.
 func (db *DB) ImportToken(ctx context.Context, t model.Token, secret string) (model.Token, error) {
+	return db.insertToken(ctx, t, secret, true)
+}
+
+func (db *DB) insertToken(ctx context.Context, t model.Token, secret string, replace bool) (model.Token, error) {
 	t.ID = randomID("tok_", 8)
 	t.Principal = strings.ToLower(strings.TrimSpace(t.Principal))
 	var created int64
 	var sources string
 	err := db.write(ctx, func(tx *sql.Tx, _ *change) error {
-		return tx.QueryRowContext(ctx, `
+		var tenant, kind string
+		var revoked bool
+		if err := tx.QueryRowContext(ctx, `
 			INSERT INTO tokens (id, tenant_id, hash, kind, principal, source_id, label, created_at, sources)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT (hash) DO UPDATE SET hash = excluded.hash
-			RETURNING id, created_at, sources`,
+			RETURNING id, tenant_id, kind, revoked_at IS NOT NULL, created_at, sources`,
 			t.ID, t.TenantID, hashToken(secret), string(t.Kind), t.Principal, t.SourceID, t.Label, nowMS(), list(t.Sources),
-		).Scan(&t.ID, &created, &sources)
+		).Scan(&t.ID, &tenant, &kind, &revoked, &created, &sources); err != nil {
+			return err
+		}
+		if err := store.CheckReimport(t, tenant, kind, revoked); err != nil {
+			return err
+		}
+		if !replace || t.Label == "" {
+			return nil
+		}
+		_, err := tx.ExecContext(ctx, `
+			UPDATE tokens SET revoked_at = ?
+			WHERE tenant_id = ? AND kind = ? AND label = ? AND id <> ? AND revoked_at IS NULL`,
+			nowMS(), t.TenantID, string(t.Kind), t.Label, t.ID)
+		return err
 	})
 	t.CreatedAt = time.UnixMilli(created).UTC()
 	if err == nil {
