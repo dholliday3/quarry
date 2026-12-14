@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/dholliday3/quarry/api"
+	"github.com/dholliday3/quarry/assist"
 	"github.com/dholliday3/quarry/config"
 	"github.com/dholliday3/quarry/connector"
 	"github.com/dholliday3/quarry/connectors/all"
@@ -170,6 +171,14 @@ func open(ctx context.Context, create bool) (*app, error) {
 		return nil, fmt.Errorf("QUARRY_FUSION: %w", err)
 	}
 	a.engine = &engine.Engine{Store: st, Index: index, Embedder: emb, Reranker: rr, Log: log, Fusion: fusion, HybridAlpha: cfg.HybridAlpha}
+	if cfg.AssistURL != "" {
+		a.engine.Assist = &assist.Client{BaseURL: cfg.AssistURL, Model: cfg.AssistModel, APIKey: cfg.AssistKey}
+		a.engine.LimitAssist(cfg.AssistConcurrency)
+		if cfg.AssistKey != "" && strings.HasPrefix(cfg.AssistURL, "http://") {
+			log.Warn("QUARRY_ASSIST_KEY is sent over plain http", "url", cfg.AssistURL)
+		}
+		log.Info("LLM-assisted search available on request", "model", cfg.AssistModel)
+	}
 	if a.secrets, err = secrets.New(st, cfg.MasterKey); err != nil {
 		return nil, err
 	}

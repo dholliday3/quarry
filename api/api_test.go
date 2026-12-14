@@ -719,3 +719,11 @@ func mustSource(t *testing.T, en *env, id string) model.Source {
 	}
 	return src
 }
+
+func TestAssistNeedsAModel(t *testing.T) {
+	en := newEnv(t)
+	r := en.do("POST", "/v1/search", en.service, nil, map[string]any{"query": "travel", "assist": true})
+	if r.status != http.StatusBadRequest || !strings.Contains(string(r.body), "QUARRY_ASSIST_URL") {
+		t.Errorf("assist with no model: %d %s", r.status, r.body)
+	}
+}

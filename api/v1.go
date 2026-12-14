@@ -31,6 +31,9 @@ type searchBody struct {
 	UpdatedBefore string   `json:"updated_before"`
 	Authors       []string `json:"authors"`
 	RecencyBoost  float64  `json:"recency_boost"`
+	// Assist asks a language model to rewrite the question and pick the
+	// results (off unless asked for; slower and billed per token).
+	Assist bool `json:"assist"`
 }
 
 func (b searchBody) request() (engine.Request, error) {
@@ -95,6 +98,21 @@ func (s *server) search(w http.ResponseWriter, r *http.Request, c *caller) error
 		return err
 	}
 	start := time.Now()
+	if body.Assist {
+		results, info, err := s.Engine.AssistedSearch(r.Context(), c.tenant, c.principal, req)
+		if errors.Is(err, engine.ErrAssistOff) {
+			return badRequest("assist: %s (set QUARRY_ASSIST_URL and QUARRY_ASSIST_MODEL)", err.Error())
+		}
+		if errors.Is(err, engine.ErrAssistBusy) {
+			return newError(http.StatusTooManyRequests, "assist_busy", err.Error())
+		}
+		if err != nil {
+			return err
+		}
+		s.logSearch(c, "api", req, len(results), start)
+		writeJSON(w, http.StatusOK, map[string]any{"results": results, "assist": info})
+		return nil
+	}
 	results, err := s.Engine.Search(r.Context(), c.tenant, c.principal, req)
 	if err != nil {
 		return err

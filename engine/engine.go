@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/dholliday3/quarry/acl"
+	"github.com/dholliday3/quarry/assist"
 	"github.com/dholliday3/quarry/chunk"
 	"github.com/dholliday3/quarry/connector"
 	"github.com/dholliday3/quarry/embed"
@@ -35,7 +36,12 @@ type Engine struct {
 	Embedder embed.Embedder
 	// Reranker, when set, reorders the best passages of each search.
 	Reranker rerank.Reranker
-	Log      *slog.Logger
+	// Assist, when set, lets a search ask for a language model's help
+	// (AssistedSearch).
+	Assist *assist.Client
+	// assistSlots, set by LimitAssist, caps assisted searches at once.
+	assistSlots chan struct{}
+	Log         *slog.Logger
 	// Fusion and HybridAlpha say how hybrid searches merge their keyword
 	// and vector lists (search.Query); zero values mean score fusion,
 	// equally weighted.

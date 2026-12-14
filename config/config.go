@@ -42,14 +42,19 @@ type Config struct {
 	RequireBM25 bool
 	// Fusion and HybridAlpha: how hybrid search merges keyword and vector
 	// results (search.Fusion), and the vector weight in score fusion.
-	Fusion         string
-	HybridAlpha    float64
-	RerankProvider string
-	RerankKey      string
-	RerankModel    string
-	RerankURL      string
-	SyncInterval   time.Duration
-	SyncWorkers    int
+	Fusion      string
+	HybridAlpha float64
+	// AssistURL, AssistModel and AssistKey set the chat model (any
+	// OpenAI-compatible endpoint) for LLM-assisted search.
+	AssistURL, AssistModel, AssistKey string
+	// AssistConcurrency caps assisted searches running at once.
+	AssistConcurrency int
+	RerankProvider    string
+	RerankKey         string
+	RerankModel       string
+	RerankURL         string
+	SyncInterval      time.Duration
+	SyncWorkers       int
 	// SearchLogDays keeps each search this many days; 0 (the default)
 	// keeps no log and deletes any kept before.
 	SearchLogDays     int
@@ -72,6 +77,9 @@ func FromEnv() (Config, error) {
 		EmbeddingsQueryPrefix:   os.Getenv("QUARRY_EMBEDDINGS_QUERY_PREFIX"),
 		EmbeddingsPassagePrefix: os.Getenv("QUARRY_EMBEDDINGS_PASSAGE_PREFIX"),
 		RerankProvider:          os.Getenv("QUARRY_RERANK_PROVIDER"),
+		AssistURL:               strings.TrimSpace(os.Getenv("QUARRY_ASSIST_URL")),
+		AssistModel:             strings.TrimSpace(os.Getenv("QUARRY_ASSIST_MODEL")),
+		AssistKey:               os.Getenv("QUARRY_ASSIST_KEY"),
 		RerankKey:               os.Getenv("QUARRY_RERANK_KEY"),
 		RerankModel:             os.Getenv("QUARRY_RERANK_MODEL"),
 		RerankURL:               os.Getenv("QUARRY_RERANK_URL"),
@@ -82,7 +90,7 @@ func FromEnv() (Config, error) {
 		name string
 		dst  *int
 		def  int
-	}{{"QUARRY_HASH_DIMS", &c.HashDims, 256}, {"QUARRY_EMBEDDINGS_CONCURRENCY", &c.EmbeddingsConcurrency, 4}, {"QUARRY_QUERY_CACHE_SIZE", &c.QueryCacheSize, 2000}, {"QUARRY_SYNC_WORKERS", &c.SyncWorkers, 2}, {"QUARRY_SEARCH_LOG_DAYS", &c.SearchLogDays, 0}}
+	}{{"QUARRY_HASH_DIMS", &c.HashDims, 256}, {"QUARRY_EMBEDDINGS_CONCURRENCY", &c.EmbeddingsConcurrency, 4}, {"QUARRY_QUERY_CACHE_SIZE", &c.QueryCacheSize, 2000}, {"QUARRY_ASSIST_CONCURRENCY", &c.AssistConcurrency, 4}, {"QUARRY_SYNC_WORKERS", &c.SyncWorkers, 2}, {"QUARRY_SEARCH_LOG_DAYS", &c.SearchLogDays, 0}}
 	for _, i := range ints {
 		if *i.dst, err = intEnv(i.name, i.def); err != nil {
 			return c, err
@@ -136,6 +144,18 @@ func FromEnv() (Config, error) {
 }
 
 func (c Config) validate() error {
+	if (c.AssistURL == "") != (c.AssistModel == "") || (c.AssistKey != "" && c.AssistURL == "") {
+		return fmt.Errorf("set both QUARRY_ASSIST_URL and QUARRY_ASSIST_MODEL (and QUARRY_ASSIST_KEY if it needs one), or none")
+	}
+	if c.AssistURL != "" {
+		u, err := url.Parse(c.AssistURL)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+			return fmt.Errorf("QUARRY_ASSIST_URL must be an http(s) URL, such as https://api.openai.com/v1")
+		}
+		if c.AssistConcurrency < 1 {
+			return fmt.Errorf("QUARRY_ASSIST_CONCURRENCY must be 1 or more")
+		}
+	}
 	if c.EmbeddingsConcurrency < 1 {
 		return fmt.Errorf("QUARRY_EMBEDDINGS_CONCURRENCY must be 1 or more")
 	}
