@@ -445,7 +445,6 @@ func fillerKind(r *rand.Rand) int {
 	}
 }
 
-
 func (s *Synth) add(d docSpec) int {
 	s.specs = append(s.specs, d)
 	s.planned += max(1, passagesFor(int(d.words)))
