@@ -596,17 +596,19 @@ func (e *Engine) searchWhileEmbedding(ctx context.Context, halves search.Halves,
 		err error
 	}
 	ch := make(chan embedded, 1)
+	ectx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	go func() {
-		v, err := e.Embedder.EmbedQuery(ctx, q.Text)
+		v, err := e.Embedder.EmbedQuery(ectx, q.Text)
 		ch <- embedded{v, err}
 	}()
 	kw, kwErr := halves.Keyword(ctx, *q)
+	if kwErr != nil {
+		return nil, kwErr // the deferred cancel stops the embedding
+	}
 	got := <-ch
 	if err := e.useVector(ctx, q, got.v, got.err); err != nil {
 		return nil, err
-	}
-	if kwErr != nil {
-		return nil, kwErr
 	}
 	if q.Mode == search.Keyword {
 		if len(kw) > q.Limit {

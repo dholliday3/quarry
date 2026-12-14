@@ -24,6 +24,9 @@ func (s slowQuery) EmbedQuery(ctx context.Context, text string) ([]float32, erro
 	return s.Embedder.EmbedQuery(ctx, text)
 }
 
+// Unwrap is the embedder behind the delay.
+func (s slowQuery) Unwrap() embed.Embedder { return s.Embedder }
+
 func (s slowQuery) MinSimilarity() float64 {
 	if m, ok := s.Embedder.(embed.MinSimilarity); ok {
 		return m.MinSimilarity()

@@ -3,6 +3,7 @@ package embed
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -65,8 +66,9 @@ func TestPassageBatchesRunConcurrently(t *testing.T) {
 		t.Errorf("requests in flight at once: %d", m)
 	}
 	fail.Store(true)
-	if _, err := o.EmbedPassages(context.Background(), texts); err == nil {
-		t.Error("a failing batch should fail the call")
+	_, err = o.EmbedPassages(context.Background(), texts)
+	if err == nil || !strings.Contains(err.Error(), "bad input") || errors.Is(err, context.Canceled) {
+		t.Errorf("a failing batch should fail the call with its own error: %v", err)
 	}
 }
 

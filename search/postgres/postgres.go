@@ -6,6 +6,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -178,13 +179,24 @@ func (ix *Index) Search(ctx context.Context, q search.Query) ([]search.Hit, erro
 	if wantKW && wantVec {
 		// The halves are independent queries; run them side by side on two
 		// connections, so a hybrid search takes as long as its slower half.
+		// A failing half cancels the other.
+		hctx, cancel := context.WithCancel(ctx)
+		defer cancel()
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			vec, vecErr = ix.Vector(ctx, q)
+			if vec, vecErr = ix.Vector(hctx, q); vecErr != nil {
+				cancel()
+			}
 		}()
-		kw, kwErr = ix.Keyword(ctx, q)
+		if kw, kwErr = ix.Keyword(hctx, q); kwErr != nil {
+			cancel()
+		}
 		<-done
+		// Report the failure that started it, not the cancellation it caused.
+		if kwErr != nil && vecErr != nil && ctx.Err() == nil && errors.Is(kwErr, context.Canceled) {
+			kwErr = nil
+		}
 	} else if wantKW {
 		kw, kwErr = ix.Keyword(ctx, q)
 	} else if wantVec {

@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 )
@@ -136,8 +137,8 @@ type OpenAI struct {
 	// all. Good values depend on the model.
 	MinSim float64
 	HTTP   *http.Client
-	// Concurrency is how many requests EmbedPassages keeps in flight;
-	// 0 means DefaultConcurrency.
+	// Concurrency is how many requests one EmbedPassages call keeps in
+	// flight; 0 means DefaultConcurrency.
 	Concurrency int
 }
 
@@ -173,6 +174,14 @@ func (o *OpenAI) EmbedPassages(ctx context.Context, texts []string) ([][]float32
 	defer cancel()
 	next := make(chan span)
 	errs := make(chan error, workers)
+	// The first failure is the one reported; the others are its
+	// cancellation reaching requests in flight.
+	var once sync.Once
+	var first error
+	fail := func(err error) {
+		once.Do(func() { first = err })
+		cancel()
+	}
 	for range workers {
 		go func() {
 			for sp := range next {
@@ -186,7 +195,7 @@ func (o *OpenAI) EmbedPassages(ctx context.Context, texts []string) ([][]float32
 				}
 				v, err := o.embedSplitting(ctx, batch)
 				if err != nil {
-					cancel()
+					fail(err)
 					errs <- err
 					for range next {
 					}
@@ -206,11 +215,8 @@ send:
 		}
 	}
 	close(next)
-	var first error
 	for range workers {
-		if err := <-errs; err != nil && first == nil {
-			first = err
-		}
+		<-errs
 	}
 	if first == nil && ctx.Err() != nil {
 		first = ctx.Err()

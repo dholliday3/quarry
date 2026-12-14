@@ -97,6 +97,9 @@ func FromEnv() (Config, error) {
 }
 
 func (c Config) validate() error {
+	if c.EmbeddingsConcurrency < 1 {
+		return fmt.Errorf("QUARRY_EMBEDDINGS_CONCURRENCY must be 1 or more")
+	}
 	if c.DatabaseURL == "" {
 		return fmt.Errorf("QUARRY_DATABASE_URL is required")
 	}
