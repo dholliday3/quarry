@@ -282,6 +282,15 @@ func sameStrings(a, b []string) bool {
 }
 
 func (e *Engine) upsert(ctx context.Context, f store.Fence, src model.Source, docs []connector.Document) (upserted, unchanged, failed int, err error) {
+	return e.upsertExpecting(ctx, f, src, docs, nil)
+}
+
+// upsertExpecting writes docs. With expect (the state each document was
+// read in), it rewrites stored documents rather than applying a source's
+// events: change detection compares with expect instead of reading the
+// store again, and each write happens only if the document is still stored
+// that way (store.DocumentWrite.Expect).
+func (e *Engine) upsertExpecting(ctx context.Context, f store.Fence, src model.Source, docs []connector.Document, expect map[string]store.DocState) (upserted, unchanged, failed int, err error) {
 	tenantID, sourceID := src.TenantID, src.ID
 	preps := make([]prepared, 0, len(docs))
 	ids := make([]string, 0, len(docs))
@@ -300,7 +309,13 @@ func (e *Engine) upsert(ctx context.Context, f store.Fence, src model.Source, do
 		} else {
 			text = parse.Normalize(text)
 		}
-		d.Title, d.URL, d.Author = noNUL(d.Title), noNUL(d.URL), noNUL(d.Author)
+		// Postgres refuses NUL and invalid UTF-8 in text; one such field
+		// would otherwise fail the document's write.
+		d.Title, d.URL, d.Author = cleanText(d.Title), cleanText(d.URL), cleanText(d.Author)
+		tokens := make([]string, len(d.ACL))
+		for i, t := range d.ACL {
+			tokens[i] = cleanText(t)
+		}
 		title := strings.TrimSpace(d.Title)
 		if title == "" {
 			title = d.ExternalID
@@ -308,22 +323,25 @@ func (e *Engine) upsert(ctx context.Context, f store.Fence, src model.Source, do
 		doc := model.Document{
 			ID: model.DocumentID(sourceID, d.ExternalID), TenantID: tenantID, SourceID: sourceID,
 			ExternalID: d.ExternalID, Title: title, URL: d.URL, Author: d.Author, UpdatedAt: d.UpdatedAt,
-			ACL: acl.Normalize(d.ACL), Body: text,
+			ACL: acl.Normalize(tokens), Body: text,
 		}
 		doc.ContentHash = e.contentHash(d, text)
 		preps = append(preps, prepared{doc: doc})
 		ids = append(ids, doc.ID)
 	}
-	states, err := e.Store.DocStates(ctx, ids)
-	if err != nil {
-		return 0, 0, 0, err
+	states := expect
+	if states == nil {
+		if states, err = e.Store.DocStates(ctx, ids); err != nil {
+			return 0, 0, 0, err
+		}
 	}
 	var texts []string
 	for i := range preps {
 		p := &preps[i]
 		old, ok := states[p.doc.ID]
 		switch {
-		case ok && old.ContentHash == p.doc.ContentHash && sameStrings(old.ACL, p.doc.ACL):
+		case ok && old.ContentHash == p.doc.ContentHash && (expect != nil || sameStrings(old.ACL, p.doc.ACL)):
+			// A rewrite carries the ACL it read; it never changes one.
 			p.state = "same"
 		case ok && old.ContentHash == p.doc.ContentHash:
 			p.state = "acl"
@@ -336,10 +354,10 @@ func (e *Engine) upsert(ctx context.Context, f store.Fence, src model.Source, do
 	}
 	var vectors [][]float32
 	if len(texts) > 0 {
-		if vectors, err = e.Embedder.EmbedPassages(ctx, texts); err != nil {
-			return 0, 0, 0, fmt.Errorf("embed: %w", err)
+		if vectors, err = e.embedPassages(ctx, texts); err != nil {
+			return 0, 0, 0, err
 		}
-		if d, ok := e.Index.(dimsEnsurer); ok && len(vectors) > 0 {
+		if d, ok := e.Index.(dimsEnsurer); ok {
 			if err := d.EnsureDims(ctx, len(vectors[0])); err != nil {
 				return 0, 0, 0, err
 			}
@@ -347,15 +365,13 @@ func (e *Engine) upsert(ctx context.Context, f store.Fence, src model.Source, do
 	}
 	next := 0
 	var writes []store.DocumentWrite
+	acls := map[string][]string{}
 	for _, p := range preps {
 		switch p.state {
 		case "same":
 			unchanged++
 		case "acl":
-			if err := e.Store.SetACL(ctx, f, tenantID, p.doc.ID, p.doc.ACL); err != nil {
-				return upserted, unchanged, failed, err
-			}
-			upserted++
+			acls[p.doc.ID] = p.doc.ACL
 		case "new":
 			if src.ContentMode == model.IndexOnly {
 				// Passages keep the text search needs; the whole document is
@@ -367,41 +383,111 @@ func (e *Engine) upsert(ctx context.Context, f store.Fence, src model.Source, do
 				passages[i] = model.Passage{Text: c, Embedding: vectors[next]}
 				next++
 			}
-			writes = append(writes, store.DocumentWrite{Doc: p.doc, Passages: passages})
+			w := store.DocumentWrite{Doc: p.doc, Passages: passages}
+			if expect != nil {
+				st := expect[p.doc.ID]
+				w.Expect = &st
+			}
+			writes = append(writes, w)
 		}
+	}
+	changed, err := e.setACLs(ctx, f, tenantID, acls)
+	upserted += changed
+	if err != nil {
+		return upserted, unchanged, failed, err
 	}
 	written, failed, err := e.write(ctx, f, src, writes)
 	return upserted + written, unchanged, failed, err
 }
 
+// embedPassages embeds texts and checks that the embedder kept its side of
+// the bargain: one vector per text, all of one size. A misbehaving
+// endpoint would otherwise pair passages with the wrong vectors, or panic.
+func (e *Engine) embedPassages(ctx context.Context, texts []string) ([][]float32, error) {
+	vectors, err := e.Embedder.EmbedPassages(ctx, texts)
+	if err != nil {
+		return nil, fmt.Errorf("embed: %w", err)
+	}
+	if len(vectors) != len(texts) {
+		return nil, fmt.Errorf("embed: %d vectors for %d passages", len(vectors), len(texts))
+	}
+	for _, v := range vectors {
+		if len(v) == 0 || len(v) != len(vectors[0]) {
+			return nil, fmt.Errorf("embed: vectors of %d and %d dimensions in one batch", len(vectors[0]), len(v))
+		}
+	}
+	return vectors, nil
+}
+
+// setACLs changes the ACLs of documents whose text is unchanged, in one
+// transaction when the backend can. A document deleted since its state was
+// read is skipped: the delete is newer than the change.
+func (e *Engine) setACLs(ctx context.Context, f store.Fence, tenantID string, acls map[string][]string) (int, error) {
+	if len(acls) == 0 {
+		return 0, nil
+	}
+	if bw, ok := e.Store.(store.BatchWriter); ok {
+		return bw.SetACLs(ctx, f, tenantID, acls)
+	}
+	n := 0
+	for id, a := range acls {
+		err := e.Store.SetACL(ctx, f, tenantID, id, a)
+		switch {
+		case err == nil:
+			n++
+		case !errors.Is(err, store.ErrNotFound):
+			return n, err
+		}
+	}
+	return n, nil
+}
+
 // write stores documents, in one transaction when the backend can. If that
-// fails, each document is written alone, and a document that still fails is
-// removed and counted, so one bad item cannot stall a source's sync (and its
-// deletions and permission changes) forever.
+// fails because of what a document holds, each document is written alone,
+// and a document that still fails is removed and counted, so one bad item
+// cannot stall a source's sync (and its deletions and permission changes)
+// forever. Any other failure, such as a deadlock or a timeout, is returned
+// so the run is retried with nothing removed.
+//
+// A conditional write (a rewrite, see DocumentWrite.Expect) that fails
+// keeps the stored copy: it was written by the source, and only the
+// source's own events remove it.
 func (e *Engine) write(ctx context.Context, f store.Fence, src model.Source, writes []store.DocumentWrite) (int, int, error) {
 	if len(writes) == 0 {
 		return 0, 0, nil
 	}
-	if bw, ok := e.Store.(store.BatchWriter); ok {
+	bw, batches := e.Store.(store.BatchWriter)
+	if batches {
 		err := bw.PutDocuments(ctx, f, writes, e.Embedder.Model())
 		if err == nil {
 			return len(writes), 0, nil
 		}
-		if fatal(ctx, err) {
+		if !perDocument(ctx, err) {
 			return 0, 0, err
 		}
 	}
 	written, failed := 0, 0
 	for _, w := range writes {
-		err := e.Store.PutDocument(ctx, f, w.Doc, w.Passages, e.Embedder.Model())
+		var err error
+		if batches {
+			err = bw.PutDocuments(ctx, f, []store.DocumentWrite{w}, e.Embedder.Model())
+		} else if w.Expect == nil {
+			err = e.Store.PutDocument(ctx, f, w.Doc, w.Passages, e.Embedder.Model())
+		} else {
+			return written, failed, errors.New("this backend cannot write conditionally")
+		}
 		if err == nil {
 			written++
 			continue
 		}
-		if fatal(ctx, err) {
+		if !perDocument(ctx, err) {
 			return written, failed, err
 		}
 		failed++
+		if w.Expect != nil {
+			e.Log.Warn("could not rewrite a document; keeping its stored copy", "source", src.ID, "external_id", w.Doc.ExternalID, "error", err)
+			continue
+		}
 		e.Log.Warn("could not store a document; removing any older copy", "source", src.ID, "external_id", w.Doc.ExternalID, "error", err)
 		if _, err := e.Store.DeleteDocuments(ctx, f, src.TenantID, src.ID, []string{w.Doc.ExternalID}); err != nil {
 			return written, failed, err
@@ -410,9 +496,15 @@ func (e *Engine) write(ctx context.Context, f store.Fence, src model.Source, wri
 	return written, failed, nil
 }
 
-// fatal errors stop a sync rather than skipping a document.
-func fatal(ctx context.Context, err error) bool {
-	return ctx.Err() != nil || errors.Is(err, store.ErrFenced) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+// perDocument reports whether a failed write is the document's own fault,
+// to be skipped, rather than a failure of the run, to be retried.
+func perDocument(ctx context.Context, err error) bool {
+	return ctx.Err() == nil && store.IsDataError(err)
+}
+
+// cleanText makes s storable: valid UTF-8 with no NUL.
+func cleanText(s string) string {
+	return strings.ReplaceAll(strings.ToValidUTF8(s, "\uFFFD"), "\x00", "")
 }
 
 func noNUL(s string) string { return strings.ReplaceAll(s, "\x00", "") }
@@ -503,6 +595,7 @@ func (e *Engine) Search(ctx context.Context, tenantID string, p acl.Principal, r
 		r.Limit = 10
 	}
 	r.Limit = min(r.Limit, MaxLimit)
+	ctx = embed.WithTenant(ctx, tenantID)
 	if r.Mode == "" {
 		r.Mode = search.Hybrid
 	}

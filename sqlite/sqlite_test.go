@@ -388,3 +388,14 @@ func TestReopenFreesSyncLeases(t *testing.T) {
 		t.Fatalf("the old run's fence: %v", err)
 	}
 }
+
+// A write that breaks a constraint is the document's fault, which the
+// engine skips; store.IsDataError must say so for SQLite as for Postgres.
+func TestConstraintFailuresAreDataErrors(t *testing.T) {
+	db := open(t)
+	d := model.Document{ID: "doc_x", TenantID: tenant, SourceID: "no-such-source", ExternalID: "x", Title: "X", ACL: []string{acl.Public}}
+	err := db.PutDocument(context.Background(), store.Fence{}, d, nil, emb.Model())
+	if err == nil || !store.IsDataError(err) {
+		t.Fatalf("got %v, want a data error", err)
+	}
+}

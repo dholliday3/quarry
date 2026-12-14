@@ -17,6 +17,7 @@ import (
 
 	"github.com/dholliday3/quarry/acl"
 	"github.com/dholliday3/quarry/connector"
+	"github.com/dholliday3/quarry/embed"
 	"github.com/dholliday3/quarry/engine"
 	"github.com/dholliday3/quarry/model"
 	"github.com/dholliday3/quarry/search"
@@ -58,6 +59,7 @@ func Run(t *testing.T, f Factory) {
 		{"ContentModeIsKept", contentModeIsKept},
 		{"FailedSourcesBackOff", failedSourcesBackOff},
 		{"ConcurrentSearchAndWrites", concurrentSearchAndWrites},
+		{"UpgradeYieldsToConcurrentChanges", upgradeYields},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) { tc.fn(t, f(t)) })
@@ -766,5 +768,60 @@ func setACLStaysInTenant(t *testing.T, e *engine.Engine) {
 	}
 	if got := indexTitles(t, e, search.Keyword, "merger", []string{acl.Public}); len(got) != 0 {
 		t.Fatalf("another tenant's SetACL opened the document: %v", got)
+	}
+}
+
+// hookedEmbedder is another model, as after a change of embedding model,
+// and runs hook once, the first time it embeds passages: between the
+// moment a rewrite reads documents and the moment it writes them.
+type hookedEmbedder struct {
+	embed.Embedder
+	model string
+	hook  func()
+}
+
+func (h *hookedEmbedder) Model() string { return h.model }
+
+func (h *hookedEmbedder) EmbedPassages(ctx context.Context, texts []string) ([][]float32, error) {
+	if hook := h.hook; hook != nil {
+		h.hook = nil
+		hook()
+	}
+	return h.Embedder.EmbedPassages(ctx, texts)
+}
+
+// upgradeYields changes the embedding model, so the upgrade rebuilds every
+// passage, and while it embeds, a sync narrows one document's ACL and
+// deletes another. The sync's changes must survive the rebuild.
+func upgradeYields(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src := source(t, e, "wiki")
+	apply(t, e, src.ID, doc("a", "Alpha", "zebra alpha", acl.Public), doc("b", "Beta", "zebra beta", acl.Public),
+		doc("c", "Gamma", "zebra gamma", acl.Public))
+	if err := e.Upgrade(ctx, Tenant); err != nil {
+		t.Fatal(err)
+	}
+	e.Embedder = &hookedEmbedder{Embedder: e.Embedder, model: e.Embedder.Model() + "-next", hook: func() {
+		apply(t, e, src.ID, doc("a", "Alpha", "zebra alpha", "user:ana@example.com"), connector.Delete{ExternalID: "b"})
+	}}
+	if err := e.Upgrade(ctx, Tenant); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range modes {
+		if got := titles(t, e, "bob@example.com", engine.Request{Query: "zebra", Mode: mode}); !slices.Equal(got, []string{"Gamma"}) {
+			t.Errorf("%s: bob sees %v after the upgrade, want only Gamma", mode, got)
+		}
+		if got := indexTitles(t, e, mode, "zebra", tokensOf(t, e, "bob@example.com")); slices.Contains(got, "Alpha") || slices.Contains(got, "Beta") {
+			t.Errorf("%s: the index shows bob %v after the upgrade", mode, got)
+		}
+		// Vector search compares vectors of the new model only, so finding
+		// Gamma and Alpha shows they were rebuilt with it.
+		if got := titles(t, e, "ana@example.com", engine.Request{Query: "zebra", Mode: mode}); !slices.Equal(got, []string{"Alpha", "Gamma"}) {
+			t.Errorf("%s: ana sees %v after the upgrade, want Alpha and Gamma", mode, got)
+		}
+	}
+	// The rebuilt documents are current: syncing them again changes nothing.
+	if st := apply(t, e, src.ID, doc("a", "Alpha", "zebra alpha", "user:ana@example.com"), doc("c", "Gamma", "zebra gamma", acl.Public)); st.Unchanged != 2 {
+		t.Errorf("after the upgrade: %+v", st)
 	}
 }

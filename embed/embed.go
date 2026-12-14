@@ -12,7 +12,6 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -300,11 +299,18 @@ func (o *OpenAI) embed(ctx context.Context, texts []string, retries int) ([][]fl
 		if len(parsed.Data) != len(texts) {
 			return nil, fmt.Errorf("embeddings endpoint returned %d vectors for %d inputs", len(parsed.Data), len(texts))
 		}
-		sort.Slice(parsed.Data, func(i, j int) bool { return parsed.Data[i].Index < parsed.Data[j].Index })
+		// Each vector goes where its index says; an endpoint that repeats
+		// or skips one would otherwise pair text with another's vector.
 		out := make([][]float32, len(texts))
-		for i, d := range parsed.Data {
+		for _, d := range parsed.Data {
+			if d.Index < 0 || d.Index >= len(out) || out[d.Index] != nil {
+				return nil, fmt.Errorf("embeddings endpoint returned index %d for %d inputs, or twice", d.Index, len(texts))
+			}
+			if len(d.Embedding) == 0 {
+				return nil, fmt.Errorf("embeddings endpoint returned an empty vector for input %d", d.Index)
+			}
 			Normalize(d.Embedding)
-			out[i] = d.Embedding
+			out[d.Index] = d.Embedding
 		}
 		return out, nil
 	}

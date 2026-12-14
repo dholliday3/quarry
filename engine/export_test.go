@@ -16,3 +16,6 @@ func SetAssistTimeouts(rewrite, pick time.Duration) func() {
 	rewriteTimeout, pickTimeout = rewrite, pick
 	return func() { rewriteTimeout, pickTimeout = r, p }
 }
+
+// PassageFormat is the current passage format.
+func PassageFormat() string { return passageFormat }

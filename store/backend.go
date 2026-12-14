@@ -60,6 +60,9 @@ type Backend interface {
 // one transaction; the engine uses it when present.
 type BatchWriter interface {
 	PutDocuments(ctx context.Context, f Fence, docs []DocumentWrite, embedModel string) error
+	// SetACLs changes the ACLs of documents (by id) and returns how many
+	// it changed. Documents that no longer exist are skipped.
+	SetACLs(ctx context.Context, f Fence, tenantID string, acls map[string][]string) (int, error)
 }
 
 var (

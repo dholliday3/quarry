@@ -216,6 +216,21 @@ func checkFence(ctx context.Context, tx *sql.Tx, f store.Fence) error {
 	return err
 }
 
+// dataError marks a constraint failure as store.ErrInvalidData: the
+// document itself cannot be stored, as opposed to the database being busy
+// or gone, so the engine skips it rather than retrying the whole run.
+func dataError(err error) error {
+	var c interface{ Code() int }
+	if errors.As(err, &c) && c.Code()&0xff == sqliteConstraint {
+		return fmt.Errorf("%w: %w", store.ErrInvalidData, err)
+	}
+	return err
+}
+
+// sqliteConstraint is SQLITE_CONSTRAINT, the primary code of every
+// constraint failure.
+const sqliteConstraint = 19
+
 func notFound(err error) error {
 	if errors.Is(err, sql.ErrNoRows) {
 		return store.ErrNotFound
