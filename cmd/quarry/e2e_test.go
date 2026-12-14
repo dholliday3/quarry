@@ -3,7 +3,6 @@ package main_test
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -20,29 +19,14 @@ import (
 // TestEndToEnd runs the real binary the way an agent platform uses it:
 // an admin adds a folder and a push source, a service token searches as
 // different people over REST, MCP and OpenComputer's memory API, and the
-// data survives a restart. With QUARRY_TEST_TYPESENSE_URL set it runs a
-// second time with Typesense as the search index.
+// data survives a restart.
 func TestEndToEnd(t *testing.T) {
 	dbURL := testdb.URL(t)
 	bin := filepath.Join(t.TempDir(), "quarry")
 	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)
 	}
-	t.Run("postgres", func(t *testing.T) { endToEnd(t, bin, dbURL, nil) })
-	if u := os.Getenv("QUARRY_TEST_TYPESENSE_URL"); u != "" {
-		coll := fmt.Sprintf("e2e_%d", time.Now().UnixNano())
-		t.Run("typesense", func(t *testing.T) {
-			endToEnd(t, bin, testdb.URL(t), []string{"QUARRY_SEARCH=typesense", "QUARRY_TYPESENSE_URL=" + u,
-				"QUARRY_TYPESENSE_KEY=" + os.Getenv("QUARRY_TEST_TYPESENSE_KEY"), "QUARRY_TYPESENSE_COLLECTION=" + coll})
-		})
-		t.Cleanup(func() {
-			req, _ := http.NewRequest(http.MethodDelete, u+"/collections/"+coll, nil)
-			req.Header.Set("X-TYPESENSE-API-KEY", os.Getenv("QUARRY_TEST_TYPESENSE_KEY"))
-			if resp, err := http.DefaultClient.Do(req); err == nil {
-				resp.Body.Close()
-			}
-		})
-	}
+	endToEnd(t, bin, dbURL)
 }
 
 const admin = "qry_e2e_admin_token_0123456789abcdef"
@@ -53,7 +37,7 @@ type server struct {
 	cmd  *exec.Cmd
 }
 
-func start(t *testing.T, bin, dbURL, root string, extra []string) *server {
+func start(t *testing.T, bin, dbURL, root string) *server {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -64,7 +48,6 @@ func start(t *testing.T, bin, dbURL, root string, extra []string) *server {
 	cmd.Env = append(os.Environ(), "QUARRY_DATABASE_URL="+dbURL, "QUARRY_ADDR="+addr, "QUARRY_ADMIN_TOKEN="+admin,
 		"QUARRY_FILES_ROOT="+root, "QUARRY_SYNC_INTERVAL_SECS=3600", "QUARRY_HASH_DIMS=64",
 		"QUARRY_MASTER_KEY=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
-	cmd.Env = append(cmd.Env, extra...)
 	var logs bytes.Buffer
 	cmd.Stderr = &logs
 	if err := cmd.Start(); err != nil {
@@ -132,11 +115,11 @@ func titlesOf(res map[string]any) string {
 	return strings.Join(t, ",")
 }
 
-func endToEnd(t *testing.T, bin, dbURL string, extra []string) {
+func endToEnd(t *testing.T, bin, dbURL string) {
 	root := t.TempDir()
 	os.MkdirAll(filepath.Join(root, "handbook"), 0o755)
 	os.WriteFile(filepath.Join(root, "handbook", "expenses.md"), []byte("# Expenses\n\nSubmit receipts for travel within thirty days."), 0o644)
-	s := start(t, bin, dbURL, root, extra)
+	s := start(t, bin, dbURL, root)
 
 	folder := s.call("POST", "/v1/sources", admin, "", map[string]any{"kind": "files", "name": "handbook",
 		"config": map[string]any{"path": filepath.Join(root, "handbook")}}, 201)
@@ -183,6 +166,6 @@ func endToEnd(t *testing.T, bin, dbURL string, extra []string) {
 
 	// Restart: everything is still there.
 	s.stop()
-	s = start(t, bin, dbURL, root, extra)
+	s = start(t, bin, dbURL, root)
 	waitFor("gina@acme.com", "Travel budget,Expenses")
 }

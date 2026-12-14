@@ -78,11 +78,6 @@ func (s *Store) ListSources(ctx context.Context, tenantID string) ([]model.Sourc
 // DeleteSource removes a source and everything it brought in.
 func (s *Store) DeleteSource(ctx context.Context, tenantID, id string) error {
 	return s.Tx(ctx, func(tx pgx.Tx) error {
-		if s.Outbox {
-			if _, err := tx.Exec(ctx, `INSERT INTO outbox (tenant_id, document_id) SELECT tenant_id, id FROM documents WHERE source_id = $1 AND tenant_id = $2`, id, tenantID); err != nil {
-				return err
-			}
-		}
 		tag, err := tx.Exec(ctx, `DELETE FROM sources WHERE tenant_id = $1 AND id = $2`, tenantID, id)
 		if err == nil && tag.RowsAffected() == 0 {
 			return ErrNotFound

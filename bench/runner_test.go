@@ -2,7 +2,6 @@ package bench
 
 import (
 	"context"
-	"os"
 	"testing"
 
 	"github.com/dholliday3/quarry/embed"
@@ -10,23 +9,13 @@ import (
 )
 
 // smallRun benchmarks a small synthetic corpus end to end. It needs
-// QUARRY_TEST_DATABASE_URL (and QUARRY_TEST_TYPESENSE_URL and _KEY for the
-// Typesense backend).
+// QUARRY_TEST_DATABASE_URL.
 func smallRun(t *testing.T, backend string) *Results {
 	t.Helper()
 	cfg := Config{
 		Backend: backend, PGURL: testdb.URL(t), Isolate: "none",
 		Embedder: embed.Hash{Dims: 64}, Concurrency: 2, Warmup: 2, IndexWorkers: 2, IndexBatch: 50,
 		PermQueries: 15, ContentCompare: 40, Vacuum: true,
-	}
-	if backend == "typesense" {
-		cfg.TypesenseURL, cfg.TypesenseKey = os.Getenv("QUARRY_TEST_TYPESENSE_URL"), os.Getenv("QUARRY_TEST_TYPESENSE_KEY")
-		if cfg.TypesenseURL == "" || cfg.TypesenseKey == "" {
-			if os.Getenv("CI") != "" {
-				t.Fatal("QUARRY_TEST_TYPESENSE_URL and QUARRY_TEST_TYPESENSE_KEY must be set in CI")
-			}
-			t.Skip("set QUARRY_TEST_TYPESENSE_URL and QUARRY_TEST_TYPESENSE_KEY to run Typesense tests")
-		}
 	}
 	s := Generate(SynthConfig{Seed: 2, Passages: 1500, MaxQueries: 40})
 	st := s.Stats()
@@ -72,13 +61,6 @@ func TestRunPostgres(t *testing.T) {
 	res := smallRun(t, "postgres")
 	if res.Resources.Postgres == nil || res.Resources.Postgres.Total == 0 {
 		t.Fatalf("no Postgres sizes: %+v", res.Resources)
-	}
-}
-
-func TestRunTypesense(t *testing.T) {
-	res := smallRun(t, "typesense")
-	if res.Resources.Typesense == nil || res.Index.MirrorSeconds == 0 {
-		t.Fatalf("no Typesense measurements: %+v %+v", res.Resources, res.Index)
 	}
 }
 

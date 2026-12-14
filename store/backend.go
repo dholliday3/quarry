@@ -20,7 +20,6 @@ type Backend interface {
 	Retain(ctx context.Context, f Fence, tenantID, sourceID string, keep []string, from, to string) (int64, error)
 	Documents(ctx context.Context, tenantID string, ids []string, withBody bool) (map[string]model.Document, error)
 	PassageTexts(ctx context.Context, ids []int64) (map[int64]model.Passage, error)
-	PassagesOf(ctx context.Context, docIDs []string) ([]IndexPassage, error)
 	ExternalIDs(ctx context.Context, sourceID string) ([]string, error)
 
 	// Groups, people, partitions, secrets.
@@ -57,15 +56,6 @@ type Backend interface {
 	RecordPush(ctx context.Context, sourceID string) error
 }
 
-// Outbox is implemented by backends that can feed a search index kept
-// outside them (Typesense). Postgres does; the SQLite tier searches in
-// place and need not.
-type Outbox interface {
-	DrainOutbox(ctx context.Context, limit int, apply func(ctx context.Context, docIDs []string) error) (int, error)
-	OutboxLen(ctx context.Context) (int64, error)
-	EnqueueAll(ctx context.Context) error
-}
-
 // BatchWriter is implemented by backends that write several documents in
 // one transaction; the engine uses it when present.
 type BatchWriter interface {
@@ -75,5 +65,4 @@ type BatchWriter interface {
 var (
 	_ Backend     = (*Store)(nil)
 	_ BatchWriter = (*Store)(nil)
-	_ Outbox      = (*Store)(nil)
 )

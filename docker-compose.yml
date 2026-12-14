@@ -3,10 +3,6 @@
 #
 #   docker compose up --build
 #
-# With Typesense as the search index instead:
-#
-#   QUARRY_SEARCH=typesense docker compose --profile typesense up --build
-#
 # The seed container prints a service token and who finds what. Quarry then
 # answers on http://localhost:7700 (HTTP API, /mcp and /oc/memory). Set
 # QUARRY_EMBEDDINGS_URL, _KEY and _MODEL to use real embeddings;
@@ -42,20 +38,10 @@ services:
       QUARRY_MIN_SIMILARITY: ${QUARRY_MIN_SIMILARITY:-}
       QUARRY_SYNC_INTERVAL_SECS: "300"
       QUARRY_FILES_ROOT: /seed/docs
-      QUARRY_SEARCH: ${QUARRY_SEARCH:-postgres}
-      QUARRY_TYPESENSE_URL: http://typesense:8108
-      QUARRY_TYPESENSE_KEY: ${QUARRY_TYPESENSE_KEY:-quarry_local_typesense_key}
     volumes:
       - ./examples/seed/docs:/seed/docs:ro
     ports:
       - "127.0.0.1:7700:7700"
-
-  typesense:
-    profiles: [typesense]
-    image: typesense/typesense:30.1
-    command: ["--data-dir", "/data", "--api-key", "${QUARRY_TYPESENSE_KEY:-quarry_local_typesense_key}"]
-    volumes:
-      - tsdata:/data
 
   seed:
     image: python:3.12-alpine
@@ -71,4 +57,3 @@ services:
 
 volumes:
   pgdata:
-  tsdata:

@@ -7,8 +7,8 @@ remembers who may read each one, and answers searches with only what the
 person asking may see. Agents reach it over HTTP, MCP, or OpenComputer's
 memory API.
 
-It is one Go binary and Postgres. Typesense is an optional second search
-index; Postgres stays the source of truth either way.
+It is one Go binary and Postgres, which both stores the records and serves
+the search index.
 
 ## Try it
 
@@ -23,12 +23,6 @@ Quarry answers on http://localhost:7700. Set `QUARRY_EMBEDDINGS_URL`,
 `QUARRY_EMBEDDINGS_MODEL` and `QUARRY_EMBEDDINGS_KEY` to use a real
 embedding model; without them it uses an offline hashing embedder that
 matches shared words only.
-
-With Typesense as the search index:
-
-```
-QUARRY_SEARCH=typesense docker compose --profile typesense up --build
-```
 
 ## How it works
 
@@ -48,16 +42,16 @@ QUARRY_SEARCH=typesense docker compose --profile typesense up --build
    `user:`, `domain:`, and the groups sources report). Keyword (BM25) and
    vector searches run with that filter, and any source, date or author
    filter, inside the index and are fused.
-   Every hit is then checked against Postgres, so a lagging Typesense copy
-   can never show something a person has lost access to.
+   Every hit is then checked against its stored document, so a search that
+   races a delete or a permission change never shows something a person
+   has lost access to.
 
 ## Search backends
 
-| `QUARRY_SEARCH` | Keyword | Vector | Notes |
+| Postgres | Keyword | Vector | Notes |
 | --- | --- | --- | --- |
-| `postgres` with pg_search (ParadeDB) | BM25 (Tantivy), permission filters pushed into the index | pgvector HNSW | Default in compose. |
-| `postgres` without pg_search | Postgres full-text ranking | pgvector HNSW | Works on any Postgres with pgvector, but weaker and slower at scale; `QUARRY_SEARCH_REQUIRE_BM25=true` refuses it. |
-| `typesense` | Typesense | Typesense HNSW, native hybrid | A copy fed from Postgres through an outbox; `quarry rebuild-index` rebuilds it. |
+| With pg_search (ParadeDB) | BM25 (Tantivy), permission filters pushed into the index | pgvector HNSW | Default in compose. |
+| Without pg_search | Postgres full-text ranking | pgvector HNSW | Works on any Postgres with pgvector, but weaker and slower at scale; `QUARRY_SEARCH_REQUIRE_BM25=true` refuses it. |
 
 `bench/` measures them; see [bench/README.md](bench/README.md) for the gates
 and latest numbers.
@@ -92,7 +86,7 @@ and another only engineering.
 | `GET /v1/documents/{id}` | Full text, if the person may see it. |
 | `GET, POST /v1/sources`, `DELETE /v1/sources/{id}`, `POST /v1/sources/{id}/sync` | Sources. |
 | `POST /v1/sources/{id}/documents` | Push events to a push source. |
-| `GET /v1/status` | Each source's state (ok, syncing, failing, stale, never), lag, documents, last error and last run; the index backlog; the last day's searches. |
+| `GET /v1/status` | Each source's state (ok, syncing, failing, stale, never), lag, documents, last error and last run; the search index; the last day's searches. |
 | `GET /v1/sources/{id}/runs` | A source's last 50 sync runs. |
 | `GET /v1/search-log?since=&limit=` | Recent searches: who, what, filters, results, time taken. |
 | `GET, POST /v1/tokens`, `DELETE /v1/tokens/{id}` | Tokens. |
@@ -114,7 +108,6 @@ and another only engineering.
 | `QUARRY_EMBEDDINGS_URL`, `_MODEL`, `_KEY` | | Any OpenAI-compatible embeddings endpoint (OpenAI, Text Embeddings Inference, Ollama, vLLM). |
 | `QUARRY_EMBEDDINGS_QUERY_PREFIX`, `_PASSAGE_PREFIX` | | For models that expect them. |
 | `QUARRY_MIN_SIMILARITY` | 0 (0.15 for the hash embedder) | Drop weaker vector matches. |
-| `QUARRY_SEARCH` | `postgres` | Or `typesense` with `QUARRY_TYPESENSE_URL`, `_KEY`, `_COLLECTION`. |
 | `QUARRY_SEARCH_REQUIRE_BM25` | `false` | Refuse to start without pg_search. |
 | `QUARRY_RERANK_PROVIDER`, `_KEY`, `_MODEL`, `_URL` | | `cohere`, `voyage` or `jina`. |
 | `QUARRY_SYNC_INTERVAL_SECS`, `QUARRY_SYNC_WORKERS` | 900, 2 | Scheduled sync. |
@@ -127,18 +120,15 @@ passages without dates and authors. On first start the server rebuilds the
 BM25 index (searches wait while it builds on a large index), then in the
 background fills passage dates and authors and rebuilds every passage in
 the new format: full-text sources from the text Postgres holds, index-only
-sources by crawling them again. With Typesense, every document is queued
-for the mirror once. An index-only push source keeps its older passages
+sources by crawling them again. An index-only push source keeps its older passages
 until its documents are pushed again.
 
-Commands: `quarry serve`, `quarry token create -kind ...`, `quarry
-rebuild-index`, `quarry version`.
+Commands: `quarry serve`, `quarry token create -kind ...`, `quarry version`.
 
 ## Development
 
 ```
 export QUARRY_TEST_DATABASE_URL=postgres://...      # Postgres with pgvector, ideally ParadeDB
-export QUARRY_TEST_TYPESENSE_URL=http://localhost:8108 QUARRY_TEST_TYPESENSE_KEY=...
 go test ./...
 ```
 
@@ -147,8 +137,8 @@ Database tests skip without `QUARRY_TEST_DATABASE_URL` (and fail in CI).
 | Package | |
 | --- | --- |
 | `model`, `acl` | Records and permission tokens. |
-| `store` | Postgres records, sync leases, outbox; `store.Backend` is the interface other storage implements. |
-| `search`, `search/postgres`, `search/typesense` | The search index interface and its backends. |
+| `store` | Postgres records, sync leases; `store.Backend` is the interface other storage implements. |
+| `search`, `search/postgres` | The search index interface and the Postgres index. |
 | `engine` | Applying events, search, fetch, content modes. |
 | `connector`, `connector/conformance`, `connectors/*` | The connector contract, its conformance check, and the built-in connectors. |
 | `syncer`, `secrets` | The sync runner; encrypted secrets and config references. |

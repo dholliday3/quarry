@@ -50,7 +50,7 @@ alone and with 20,000 distractor documents built from its own words.
   release" at rank 522 for "how do I revert a bad deploy", "Security incident
   reporting" at 516 for the phishing question, and "Remote work equipment"
   at 2,413. Tantivy's BM25 finds these. A BM25 index in or beside Postgres
-  (ParadeDB `pg_search`, VectorChord-BM25, Typesense, or Tantivy itself)
+  (ParadeDB `pg_search`, VectorChord-BM25, or Tantivy itself)
   would close this.
 - **Indexing on Postgres is about 5 times slower** (120 against 594
   documents a second): each document takes several round trips (store

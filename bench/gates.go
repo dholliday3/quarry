@@ -33,7 +33,7 @@ type When struct {
 	MinPassages int `json:"min_passages,omitempty"`
 	// Embedder is "hash" or "model".
 	Embedder string `json:"embedder,omitempty"`
-	// Backend is "postgres" or "typesense".
+	// Backend is "postgres" or "sqlite".
 	Backend string `json:"backend,omitempty"`
 }
 

@@ -7,7 +7,7 @@
 //! - `postgres`: full-text search and pgvector in the same Postgres database
 //!   as the store, so Quarry processes keep no state of their own.
 //!
-//! Another engine (Typesense, OpenSearch, Vespa) fits behind the same trait.
+//! Another engine (OpenSearch, Vespa) fits behind the same trait.
 
 pub mod local;
 pub mod postgres;
