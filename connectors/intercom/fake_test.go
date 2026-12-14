@@ -51,6 +51,9 @@ type fakeArticle struct {
 	State       string
 	Author      int
 	Updated     int64
+	// Unlisted leaves the article out of listings, as a listing that
+	// shifted while it was paged would.
+	Unlisted bool
 }
 
 type world struct {
@@ -154,10 +157,16 @@ func (f *fakeIntercom) serve(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "page and per_page", http.StatusBadRequest)
 			return
 		}
-		total := (len(wd.Articles) + per - 1) / per
+		var listed []fakeArticle
+		for _, a := range wd.Articles {
+			if !a.Unlisted {
+				listed = append(listed, a)
+			}
+		}
+		total := (len(listed) + per - 1) / per
 		var out []any
-		for i := (page - 1) * per; i < min(page*per, len(wd.Articles)); i++ {
-			out = append(out, articleJSON(wd.Articles[i]))
+		for i := (page - 1) * per; i < min(page*per, len(listed)); i++ {
+			out = append(out, articleJSON(listed[i]))
 		}
 		send(w, 200, map[string]any{"type": "list", "data": out, "pages": map[string]any{"page": page, "per_page": per, "total_pages": total}})
 	case r.Method == http.MethodGet && len(parts) == 2 && parts[0] == "articles":

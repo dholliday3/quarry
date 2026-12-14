@@ -226,7 +226,8 @@ func TestAssignedAccess(t *testing.T) {
 	if got := members(sink, team); !slices.Equal(got, []string{"bob@acme.com"}) {
 		t.Errorf("team members: %v", got)
 	}
-	if d := doc(sink, "3"); !slices.Equal(d.ACL, []string{acl.User("alice@acme.com")}) {
+	if d := doc(sink, "3"); !slices.Equal(d.ACL, []string{AdminGroup("app1", "1")}) ||
+		!sink.Principal("alice@acme.com").CanSee(d.ACL) || sink.Principal("bob@acme.com").CanSee(d.ACL) {
 		t.Errorf("admin-assigned ACL: %v", d.ACL)
 	}
 	if d := doc(sink, "4"); !slices.Equal(d.ACL, []string{WorkspaceGroup("app1")}) {
@@ -295,13 +296,106 @@ func TestEmptyListingRemovesNothing(t *testing.T) {
 	c := f.connector(t, map[string]any{"reconcile_hours": 0})
 	sink := conformance.NewSink()
 	_, cur := runAll(t, c, sink, "")
-	m.edit(func(w *world) { w.Convs = nil })
-	var err error
-	for b := (connector.Batch{More: true, Cursor: cur}); b.More && err == nil; {
-		b, err = c.NextBatch(context.Background(), b.Cursor)
+	m.edit(func(w *world) {
+		w.Convs = nil
+		w.Articles[0].Title = "Refunds, revised"
+		w.Articles[0].Updated = time.Now().Unix()
+	})
+	runAll(t, c, sink, cur)
+	if len(sink.Docs["ic"]) != 7 || sink.Docs["ic"]["article:7"].Title != "Refunds, revised" {
+		t.Errorf("an empty conversation listing should remove nothing and let the run go on: %v", ids(sink))
 	}
-	if err == nil {
-		t.Error("a listing with no conversations should fail the run")
+}
+
+func TestBulkSecondIsLeftAlone(t *testing.T) {
+	defer func(n int) { maxCarry = n }(maxCarry)
+	maxCarry = 3
+	base := time.Now().Unix() - 3600
+	m := newWorld(base)
+	m.edit(func(w *world) {
+		for i := 6; i <= 11; i++ {
+			w.Convs = append(w.Convs, fakeConv{ID: strconv.Itoa(i), Created: base, Updated: base, Subject: "Bulk", Body: "imported", Customer: "Zoe"})
+		}
+		for i := range w.Convs {
+			if i < 5 {
+				w.Convs[i].Created = base
+			}
+		}
+		w.Convs = append(w.Convs, fakeConv{ID: "12", Created: base + 9, Updated: base + 9, Subject: "Later", Body: "later", Customer: "Zoe"})
+	})
+	f := newFake(t, m.get)
+	c := f.connector(t, map[string]any{"reconcile_hours": 0, "articles": false})
+	sink := conformance.NewSink()
+	_, cur := runAll(t, c, sink, "")
+	m.edit(func(w *world) { w.Convs = w.Convs[:len(w.Convs)-1] }) // 12 deleted
+	runAll(t, c, sink, cur)
+	if len(sink.Docs["ic"]) != 11 || doc(sink, "12") != nil {
+		t.Errorf("after reconciling: %v", ids(sink))
+	}
+}
+
+func TestAccessModeChange(t *testing.T) {
+	base := time.Now().Unix() - 3600
+	m := newWorld(base)
+	f := newFake(t, m.get)
+	sink := conformance.NewSink()
+	_, cur := runAll(t, f.connector(t, nil), sink, "")
+	c := f.connector(t, map[string]any{"conversation_access": "assigned"})
+	b, err := c.NextBatch(context.Background(), cur)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sink.Apply("ic", b.Events); err != nil {
+		t.Fatal(err)
+	}
+	if d := doc(sink, "2"); d != nil && sink.Principal("alice@acme.com").CanSee(d.ACL) {
+		t.Fatal("after switching to assigned, the billing conversation is still open to everyone")
+	}
+	runAll(t, c, sink, b.Cursor)
+	if d := doc(sink, "2"); d == nil || !slices.Equal(d.ACL, []string{TeamGroup("app1", "10")}) {
+		t.Errorf("after the run: %+v", d)
+	}
+}
+
+func TestDepartedTeammateLosesAccess(t *testing.T) {
+	base := time.Now().Unix() - 3600
+	m := newWorld(base)
+	f := newFake(t, m.get)
+	c := f.connector(t, map[string]any{"conversation_access": "assigned"})
+	sink := conformance.NewSink()
+	_, cur := runAll(t, c, sink, "")
+	m.edit(func(w *world) { w.Admins = w.Admins[1:] }) // Alice leaves
+	runAll(t, f.connector(t, map[string]any{"conversation_access": "assigned"}), sink, cur)
+	if d := doc(sink, "3"); sink.Principal("alice@acme.com").CanSee(d.ACL) {
+		t.Error("a departed teammate still reads the conversation assigned to them")
+	}
+}
+
+func TestUnlistedArticleIsReadBeforeRemoval(t *testing.T) {
+	base := time.Now().Unix() - 3600
+	m := newWorld(base)
+	f := newFake(t, m.get)
+	c := f.connector(t, nil)
+	sink := conformance.NewSink()
+	_, cur := runAll(t, c, sink, "")
+	m.edit(func(w *world) {
+		w.Articles[0].Unlisted = true
+		w.Articles = w.Articles[:1] // the draft is deleted
+	})
+	runAll(t, c, sink, cur)
+	if sink.Docs["ic"]["article:7"] == nil || sink.Docs["ic"]["article:8"] != nil {
+		t.Errorf("articles: %v", ids(sink))
+	}
+}
+
+func TestTurningATypeOffRemovesIt(t *testing.T) {
+	base := time.Now().Unix() - 3600
+	f := newFake(t, newWorld(base).get)
+	sink := conformance.NewSink()
+	_, cur := runAll(t, f.connector(t, nil), sink, "")
+	runAll(t, f.connector(t, map[string]any{"articles": false}), sink, cur)
+	if len(sink.Docs["ic"]) != 5 || sink.Docs["ic"]["article:7"] != nil {
+		t.Errorf("documents: %v", ids(sink))
 	}
 }
 
@@ -342,6 +436,8 @@ func TestConfigIsChecked(t *testing.T) {
 		`{"token": "t", "conversation_access": "everyone"}`,
 		`{"token": "t", "reconcile_hours": -1}`,
 		`{"token": "t", "api_url": "https://evil.example/"}`,
+		`{"token": "t", "conversation_acess": "assigned"}`,
+		`{"token": "t", "reconcile_hours": 9999999}`,
 	} {
 		if _, err := New(json.RawMessage(cfg), connector.Env{}); err == nil {
 			t.Errorf("accepted %s", cfg)

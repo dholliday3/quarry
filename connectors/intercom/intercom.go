@@ -115,15 +115,20 @@ const (
 	overlap = 2 * time.Minute
 	// maxRunAge restarts a run that has gone on this long.
 	maxRunAge = 48 * time.Hour
-	// maxCarry caps the ids kept from one creation second across pages of a
-	// reconciling run; past it, that second is not reconciled this run.
-	maxCarry = 5000
 )
+
+// maxCarry caps the ids kept from one creation second across pages of a
+// reconciling run; past it, that second is not reconciled this run. A
+// variable for tests.
+var maxCarry = 5000
 
 // New is the intercom Factory.
 func New(config json.RawMessage, env connector.Env) (connector.Connector, error) {
 	var cfg Config
-	if err := json.Unmarshal(config, &cfg); err != nil {
+	// A misspelt setting must not quietly fall back to a wider default.
+	dec := json.NewDecoder(bytes.NewReader(config))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cfg); err != nil {
 		return nil, fmt.Errorf("intercom source config: %w", err)
 	}
 	if strings.TrimSpace(cfg.Token) == "" {
@@ -156,8 +161,8 @@ func New(config json.RawMessage, env connector.Env) (connector.Connector, error)
 		return nil, fmt.Errorf("intercom source config: conversation_access is workspace or assigned, not %q", cfg.ConversationAccess)
 	}
 	if cfg.ReconcileHours != nil {
-		if *cfg.ReconcileHours < 0 {
-			return nil, errors.New("intercom source config: reconcile_hours must be 0 or more")
+		if *cfg.ReconcileHours < 0 || *cfg.ReconcileHours > 24*365 {
+			return nil, errors.New("intercom source config: reconcile_hours must be from 0 to 8760")
 		}
 		c.reconcile = time.Duration(*cfg.ReconcileHours) * time.Hour
 	}
@@ -205,6 +210,12 @@ func TeamGroup(app, team string) string {
 	return acl.Group("intercom", "team:"+strings.ToLower(app)+"/"+team)
 }
 
+// AdminGroup is the token of one teammate, so a teammate who leaves loses
+// the conversations assigned to them at the next run.
+func AdminGroup(app, admin string) string {
+	return acl.Group("intercom", "admin:"+strings.ToLower(app)+"/"+admin)
+}
+
 const convPrefix, convEnd = "conversation:", "conversation;"
 const articlePrefix, articleEnd = "article:", "article;"
 
@@ -238,6 +249,13 @@ type cursorState struct {
 	// Teams are the team groups last reported, so a deleted team's group
 	// is emptied.
 	Teams []string `json:"teams,omitempty"`
+	// Admins are the teammate groups last reported.
+	Admins []string `json:"admins,omitempty"`
+	// Mode is the conversation_access the indexed conversations carry.
+	Mode string `json:"mode,omitempty"`
+	// Articles are the article ids indexed, so one missing from a listing
+	// is read before it is removed.
+	Articles []string `json:"articles,omitempty"`
 
 	// The run in progress.
 	Started int64 `json:"started,omitempty"`
@@ -249,9 +267,10 @@ type cursorState struct {
 	Newest int64  `json:"newest,omitempty"`
 	// Reconciling: the lower bound of the next range removed, and the ids
 	// of the second at the last page's end, which the next page continues.
-	From     string   `json:"from,omitempty"`
-	Carry    []string `json:"carry,omitempty"`
-	CarrySec int64    `json:"carry_sec,omitempty"`
+	From  string   `json:"from,omitempty"`
+	Carry []string `json:"carry,omitempty"`
+	// SkipSec is a second left out of this reconcile (too many to carry).
+	SkipSec int64 `json:"skip_sec,omitempty"`
 	// Articles: the page and the ids seen so far.
 	Page int      `json:"page,omitempty"`
 	Keep []string `json:"keep,omitempty"`
@@ -340,6 +359,57 @@ func (c *Connector) start(ctx context.Context, st *cursorState) ([]connector.Eve
 			st.Teams = append(st.Teams, id)
 		}
 	}
+	adminIDs := make([]string, 0, len(r.admins))
+	for id := range r.admins {
+		adminIDs = append(adminIDs, id)
+	}
+	sort.Strings(adminIDs)
+	listed := map[string]bool{}
+	if c.assigned {
+		for _, id := range adminIDs {
+			listed[id] = true
+			members := []string{}
+			if e := r.admins[id].email; e != "" {
+				members = append(members, e)
+			}
+			events = append(events, connector.Group{Group: AdminGroup(r.app, id), Members: members})
+		}
+	}
+	for _, id := range st.Admins {
+		if !listed[id] {
+			events = append(events, connector.Group{Group: AdminGroup(r.app, id)})
+		}
+	}
+	st.Admins = st.Admins[:0]
+	for _, id := range adminIDs {
+		if listed[id] {
+			st.Admins = append(st.Admins, id)
+		}
+	}
+	mode := "workspace"
+	if c.assigned {
+		mode = "assigned"
+	}
+	if st.Mode != mode {
+		if st.Mode != "" {
+			// Indexed conversations carry the old mode's ACL; read them all
+			// again. Going to "assigned" narrows who may read them, so they
+			// are hidden until then.
+			c.log.Info("intercom: conversation_access changed; reading every conversation again", "from", st.Mode, "to", mode)
+			if mode == "assigned" {
+				events = append(events, connector.RetainRange{From: convPrefix, To: convEnd})
+			}
+		}
+		st.Since, st.Recent, st.Mode = 0, nil, mode
+	}
+	if !c.conversations {
+		events = append(events, connector.RetainRange{From: convPrefix, To: convEnd})
+		st.Since, st.Recent, st.Indexed = 0, nil, false
+	}
+	if !c.articles {
+		events = append(events, connector.RetainRange{From: articlePrefix, To: articleEnd})
+		st.ArticlesSince, st.Articles = 0, nil
+	}
 	emails := make([]string, 0, len(people))
 	for e := range people {
 		emails = append(emails, e)
@@ -353,7 +423,7 @@ func (c *Connector) start(ctx context.Context, st *cursorState) ([]connector.Eve
 	st.Started = c.now().Unix()
 	st.Full = st.LastFull == 0 || c.now().Sub(time.Unix(st.LastFull, 0)) >= c.reconcile
 	st.Next, st.Newest, st.Window = "", 0, 0
-	st.From, st.Carry, st.CarrySec, st.Page, st.Keep = convPrefix, nil, 0, 1, nil
+	st.From, st.Carry, st.SkipSec, st.Page, st.Keep = convPrefix, nil, 0, 1, nil
 	st.Fresh = st.Since == 0
 	if st.Since > 0 {
 		st.Window = st.Since - int64(overlap/time.Second)
@@ -381,21 +451,21 @@ func (c *Connector) advance(st *cursorState, from string) {
 			if !c.conversations || !st.Full || st.Fresh {
 				continue
 			}
-			st.Next, st.From, st.Carry, st.CarrySec = "", convPrefix, nil, 0
+			st.Next, st.From, st.Carry, st.SkipSec = "", convPrefix, nil, 0
 		case "articles":
 			if !c.articles {
 				continue
 			}
 			st.Page, st.Keep = 1, nil
 		}
-		st.Phase = order[i]
+		st.Phase, st.Newest = order[i], 0
 		return
 	}
 	if st.Full {
 		st.LastFull = c.now().Unix()
 	}
 	st.Phase, st.Started, st.Full, st.Fresh, st.Next, st.Window, st.Newest = "", 0, false, false, "", 0, 0
-	st.From, st.Carry, st.CarrySec, st.Page, st.Keep = "", nil, 0, 0, nil
+	st.From, st.Carry, st.SkipSec, st.Page, st.Keep = "", nil, 0, 0, nil
 }
 
 // The API's shapes, as far as the connector reads them.
@@ -525,6 +595,13 @@ func (c *Connector) changed(ctx context.Context, st *cursorState) ([]connector.E
 		return events, nil
 	}
 	last := res.Conversations[len(res.Conversations)-1].UpdatedAt
+	// Nothing below the window is asked for again this run, and the next
+	// run reaches back only from Since, which is past the window.
+	for id, t := range st.Recent {
+		if t < st.Window-int64(overlap/time.Second)-1 {
+			delete(st.Recent, id)
+		}
+	}
 	if last > st.Window {
 		st.Window, st.Next = last, ""
 	} else {
@@ -541,20 +618,32 @@ func (c *Connector) reconcileStep(ctx context.Context, st *cursorState) ([]conne
 		return nil, err
 	}
 	if st.From == convPrefix && st.Next == "" && len(res.Conversations) == 0 && st.Indexed {
-		// More likely a token that lost access than a workspace emptied.
-		return nil, errors.New("intercom: no conversations are listed any more; check the token's access (remove the source to delete its documents)")
+		// More likely a token that lost access than a workspace emptied:
+		// remove nothing, and go on with the rest of the run.
+		c.log.Warn("intercom: no conversations are listed; removing none this run (check the token's access)")
+		c.advance(st, "reconcile")
+		return nil, nil
 	}
 	ids := append([]string(nil), st.Carry...)
 	for _, sc := range res.Conversations {
+		if st.SkipSec != 0 && sc.CreatedAt == st.SkipSec {
+			continue
+		}
 		ids = append(ids, ConversationID(sc.CreatedAt, sc.ID))
 	}
 	if res.Pages.Next == nil || len(res.Conversations) == 0 {
+		events := retainRange(st.From, convEnd, ids)
 		c.advance(st, "reconcile")
-		return []connector.Event{connector.RetainRange{From: st.From, To: convEnd, Keep: ids}}, nil
+		return events, nil
 	}
+	st.Next = res.Pages.Next.StartingAfter
+	b := res.Conversations[len(res.Conversations)-1].CreatedAt
+	if st.SkipSec != 0 && b == st.SkipSec {
+		return nil, nil // still inside a second left out of this run
+	}
+	st.SkipSec = 0
 	// This page ends inside its last second, which the next page may
 	// continue: remove up to that second, and carry its ids.
-	b := res.Conversations[len(res.Conversations)-1].CreatedAt
 	cut := secondPrefix(b)
 	var keep, carry []string
 	for _, id := range ids {
@@ -564,18 +653,16 @@ func (c *Connector) reconcileStep(ctx context.Context, st *cursorState) ([]conne
 			carry = append(carry, id)
 		}
 	}
-	st.Next = res.Pages.Next.StartingAfter
+	events := retainRange(st.From, cut, keep)
 	if len(carry) > maxCarry {
-		// One second holds too many to carry (a bulk import). Skip that
-		// second's removals this run: keep it whole by closing the range
-		// below it and starting the next one after it.
-		events := retainRange(st.From, cut, keep)
-		st.From, st.Carry, st.CarrySec = secondPrefix(b+1), nil, 0
+		// One second holds too many to carry (a bulk import). Leave that
+		// second out of this run: the next range starts after it, and its
+		// pages are passed over.
 		c.log.Warn("intercom: too many conversations created in one second to reconcile this run", "second", b)
+		st.From, st.Carry, st.SkipSec = secondPrefix(b+1), nil, b
 		return events, nil
 	}
-	events := retainRange(st.From, cut, keep)
-	st.From, st.Carry, st.CarrySec = cut, carry, b
+	st.From, st.Carry = cut, carry
 	return events, nil
 }
 
@@ -604,9 +691,7 @@ func (c *Connector) conversationACL(r *roster, conv conversation) []string {
 		out = append(out, TeamGroup(r.app, t))
 	}
 	if a := string(conv.AdminAssignee); a != "" {
-		if e := r.admins[a].email; e != "" {
-			out = append(out, acl.User(e))
-		}
+		out = append(out, AdminGroup(r.app, a))
 	}
 	if string(conv.TeamAssignee) == "" && string(conv.AdminAssignee) == "" {
 		out = append(out, WorkspaceGroup(r.app))
@@ -750,15 +835,60 @@ func (c *Connector) articleStep(ctx context.Context, st *cursorState) ([]connect
 		st.Page++
 		return events, nil
 	}
-	if len(st.Keep) == 0 && st.ArticlesSince > 0 {
-		return nil, errors.New("intercom: no articles are listed any more; check the token's access (remove the source to delete its documents)")
+	// The listing is by update time and paged by number, so an article
+	// edited or another deleted meanwhile can shift one past the pages read.
+	// Before removing an article indexed before, read it directly.
+	more, err := c.confirmArticles(ctx, r, st)
+	if err != nil {
+		return nil, err
 	}
+	events = append(events, more...)
 	events = append(events, connector.RetainRange{From: articlePrefix, To: articleEnd, Keep: st.Keep})
+	st.Articles = append([]string(nil), st.Keep...)
+	sort.Strings(st.Articles)
 	if st.Newest > st.ArticlesSince {
 		st.ArticlesSince = st.Newest
 	}
 	st.Newest = 0
 	c.advance(st, "articles")
+	return events, nil
+}
+
+// maxConfirm caps the unlisted articles read one by one per run; the rest
+// are kept until a later run.
+const maxConfirm = 200
+
+func (c *Connector) confirmArticles(ctx context.Context, r *roster, st *cursorState) ([]connector.Event, error) {
+	listed := map[string]bool{}
+	for _, id := range st.Keep {
+		listed[id] = true
+	}
+	var events []connector.Event
+	n := 0
+	for _, id := range st.Articles {
+		if listed[id] {
+			continue
+		}
+		if n++; n > maxConfirm {
+			st.Keep = append(st.Keep, id)
+			continue
+		}
+		var a article
+		err := c.do(ctx, http.MethodGet, "articles/"+url.PathEscape(strings.TrimPrefix(id, articlePrefix)), nil, &a)
+		switch {
+		case errors.Is(err, connector.ErrGone):
+			continue // deleted
+		case err != nil:
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			c.log.Warn("intercom: could not read an unlisted article; keeping it", "article", id, "error", err)
+			st.Keep = append(st.Keep, id)
+		case ArticleID(string(a.ID)) == id:
+			st.Keep = append(st.Keep, id)
+			events = append(events, connector.Upsert{Doc: c.articleDoc(r, a)})
+		}
+	}
 	return events, nil
 }
 

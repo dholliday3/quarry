@@ -213,6 +213,9 @@ Ported from the shape of Onyx's MIT-licensed GitHub connector (Copyright (c) 202
 - `region` is `us` (default), `eu` or `au`. `conversations` and `articles` default to true.
 - The token is an access token from an Intercom app with read access to conversations, teammates, teams and articles.
 - Conversations are never visible to customers. By default every teammate sees every conversation, as in Intercom's default permissions. `conversation_access: "assigned"` limits each conversation to its assigned team and teammate (unassigned ones stay with everyone). Intercom's API doesn't say which teammates may see everything regardless, so this setting can hide a conversation from someone who could open it in Intercom, never the other way round.
-- Each run reads conversations updated since the last one, with their newest 500 parts. Every `reconcile_hours` (24 by default) a run lists every conversation by creation time and removes deleted ones a page at a time. Articles are listed in full every run.
+- Changing `conversation_access` makes the next run read every conversation again; switching to `"assigned"` hides them until each is read. A teammate who leaves Intercom loses access at the next run.
+- Every teammate Intercom lists counts, including those without an inbox seat. Published articles are treated as public; if your Help Center is private, set `"articles": false` or expect them to be readable by everyone in Quarry.
+- Each run reads conversations updated since the last one, with their newest 500 parts. Every `reconcile_hours` (24 by default) a run lists every conversation by creation time and removes deleted ones a page at a time. Articles are listed in full every run; an article indexed before but missing from the listing is read directly before it is removed.
 - Rate limits (429) are waited out, up to 15 minutes.
+- Unknown config keys are refused, so a misspelt setting can't fall back to a wider default.
 - Not indexed yet: tickets and their attributes.
