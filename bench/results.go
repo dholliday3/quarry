@@ -54,7 +54,6 @@ type IndexResult struct {
 	Docs           int     `json:"docs"`
 	Passages       int     `json:"passages"`
 	StoreSeconds   float64 `json:"store_seconds"`
-	MirrorSeconds  float64 `json:"mirror_seconds,omitempty"`
 	WallSeconds    float64 `json:"wall_seconds"`
 	DocsPerSec     float64 `json:"docs_per_sec"`
 	PassagesPerSec float64 `json:"passages_per_sec"`
@@ -107,17 +106,6 @@ type PGSizes struct {
 	Total   int64       `json:"total_bytes"`
 }
 
-type TypesenseResources struct {
-	MemAllocatedBefore int64              `json:"mem_allocated_before"`
-	MemAllocatedAfter  int64              `json:"mem_allocated_after"`
-	MemResidentBefore  int64              `json:"mem_resident_before"`
-	MemResidentAfter   int64              `json:"mem_resident_after"`
-	DiskUsedDelta      int64              `json:"system_disk_used_delta"`
-	DataDirBefore      int64              `json:"data_dir_before,omitempty"`
-	DataDirAfter       int64              `json:"data_dir_after,omitempty"`
-	Stats              map[string]float64 `json:"stats,omitempty"`
-}
-
 // SQLiteResources is the sqlite backend's file and in-memory vectors.
 type SQLiteResources struct {
 	FileBytes   int64 `json:"file_bytes"`
@@ -127,12 +115,11 @@ type SQLiteResources struct {
 }
 
 type Resources struct {
-	Postgres     *PGSizes            `json:"postgres,omitempty"`
-	SQLite       *SQLiteResources    `json:"sqlite,omitempty"`
-	Typesense    *TypesenseResources `json:"typesense,omitempty"`
-	BenchRSS     int64               `json:"bench_rss_bytes"`
-	BenchPeakRSS int64               `json:"bench_peak_rss_bytes"`
-	GoHeap       int64               `json:"go_heap_bytes"`
+	Postgres     *PGSizes         `json:"postgres,omitempty"`
+	SQLite       *SQLiteResources `json:"sqlite,omitempty"`
+	BenchRSS     int64            `json:"bench_rss_bytes"`
+	BenchPeakRSS int64            `json:"bench_peak_rss_bytes"`
+	GoHeap       int64            `json:"go_heap_bytes"`
 }
 
 type ContentSide struct {
@@ -187,9 +174,6 @@ func (r *Results) Metrics() map[string]float64 {
 	if sq := r.Resources.SQLite; sq != nil {
 		m["resources.sqlite_file_mb"] = float64(sq.FileBytes) / mib
 		m["resources.sqlite_vector_mb"] = float64(sq.VectorBytes) / mib
-	}
-	if ts := r.Resources.Typesense; ts != nil {
-		m["resources.typesense_mem_delta_mb"] = float64(ts.MemAllocatedAfter-ts.MemAllocatedBefore) / mib
 	}
 	if c := r.Content; c != nil {
 		m["content.full_bytes_per_doc"] = c.Full.BytesPerDoc
@@ -270,9 +254,6 @@ func (r *Results) Markdown() string {
 
 	b.WriteString("\n| Indexing | |\n| --- | --- |\n")
 	fmt.Fprintf(&b, "| Documents/s | %.0f |\n| Passages/s | %.0f |\n| Store write | %.1f s |\n", r.Index.DocsPerSec, r.Index.PassagesPerSec, r.Index.StoreSeconds)
-	if r.Index.MirrorSeconds > 0 {
-		fmt.Fprintf(&b, "| Mirror drain | %.1f s |\n", r.Index.MirrorSeconds)
-	}
 	fmt.Fprintf(&b, "| Wall | %.1f s |\n", r.Index.WallSeconds)
 	if r.Index.VacuumSeconds > 0 {
 		fmt.Fprintf(&b, "| VACUUM ANALYZE (not counted) | %.1f s |\n", r.Index.VacuumSeconds)
@@ -300,15 +281,6 @@ func (r *Results) Markdown() string {
 	}
 	if sq := r.Resources.SQLite; sq != nil {
 		fmt.Fprintf(&b, "| SQLite file | %s |\n| SQLite vectors in memory | %s |\n", mb(sq.FileBytes), mb(sq.VectorBytes))
-	}
-	if ts := r.Resources.Typesense; ts != nil {
-		fmt.Fprintf(&b, "| Typesense memory allocated | %s -> %s (+%s) |\n", mb(ts.MemAllocatedBefore), mb(ts.MemAllocatedAfter), mb(ts.MemAllocatedAfter-ts.MemAllocatedBefore))
-		fmt.Fprintf(&b, "| Typesense resident | %s -> %s |\n", mb(ts.MemResidentBefore), mb(ts.MemResidentAfter))
-		if ts.DataDirAfter > 0 {
-			fmt.Fprintf(&b, "| Typesense data dir | %s -> %s (+%s) |\n", mb(ts.DataDirBefore), mb(ts.DataDirAfter), mb(ts.DataDirAfter-ts.DataDirBefore))
-		} else {
-			fmt.Fprintf(&b, "| Typesense disk (whole volume, noisy) | %+.1f MiB |\n", float64(ts.DiskUsedDelta)/mib)
-		}
 	}
 	fmt.Fprintf(&b, "| Bench process RSS (peak) | %s (%s) |\n", mb(r.Resources.BenchRSS), mb(r.Resources.BenchPeakRSS))
 
@@ -444,12 +416,6 @@ func CompareMarkdown(runs []*Results) string {
 	row("SQLite file (vectors in memory)", func(r *Results) string {
 		if sq := r.Resources.SQLite; sq != nil {
 			return fmt.Sprintf("%s (%s)", mb(sq.FileBytes), mb(sq.VectorBytes))
-		}
-		return "n/a"
-	})
-	row("Typesense memory added", func(r *Results) string {
-		if ts := r.Resources.Typesense; ts != nil {
-			return mb(ts.MemAllocatedAfter - ts.MemAllocatedBefore)
 		}
 		return "n/a"
 	})

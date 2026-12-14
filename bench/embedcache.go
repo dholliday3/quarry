@@ -18,7 +18,7 @@ import (
 )
 
 // CachedEmbedder keeps every vector it is given in a file, so a rerun on the
-// same dataset (or the other backend in CI) embeds nothing twice. Embedding
+// same dataset embeds nothing twice. Embedding
 // BEIR's larger datasets on CPU takes far longer than indexing them.
 type CachedEmbedder struct {
 	Inner embed.Embedder

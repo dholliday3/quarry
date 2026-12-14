@@ -27,7 +27,8 @@ import (
 const Tenant = "default"
 
 // Factory builds an engine on a fresh, empty backend whose tenant Tenant
-// exists. Its Index must search what its Store holds without a mirror step.
+// exists. Its Index must search what its Store holds as soon as a write
+// returns.
 type Factory func(t testing.TB) *engine.Engine
 
 // Run runs every check against the backend f builds.

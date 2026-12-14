@@ -3,7 +3,7 @@
 Quarry has two storage tiers behind one engine (`store.Backend` plus a
 `search.Index`):
 
-- **Postgres** (`store` + `search/postgres`, optionally Typesense): many
+- **Postgres** (`store` + `search/postgres`): many
   servers, large workspaces, heavy sync.
 - **SQLite** (`sqlite`): one file and one process, no server to run. Built
   for a person or a small team with up to a few hundred thousand passages,
@@ -36,8 +36,8 @@ chosen. The Go scan does the same work with the filter first.
 The file holds the same records as the Postgres store, method for method:
 tenants, tokens, sources and their sync leases, documents and passages,
 groups, people, partitions and secrets. `sqlite.DB` satisfies
-`store.Backend` and `search.Index`; it does not implement `store.Outbox`, as
-it is its own index.
+`store.Backend` and `search.Index`: one file is both the store and the
+index.
 
 ## Tests
 
@@ -58,7 +58,7 @@ Postgres when `QUARRY_TEST_DATABASE_URL` is set.
 
 `quarry-bench -backend sqlite` runs the shared benchmark against a SQLite
 file (`-sqlite-path`, default a temporary file), with the same synthetic
-corpus, questions, permission groups and gates as Postgres and Typesense:
+corpus, questions, permission groups and gates as Postgres:
 
 ```sh
 go run ./cmd/quarry-bench -backend sqlite -docs 100000
@@ -217,8 +217,8 @@ model; then the sample also measures indexing speed.
 
 ## Open items
 
-- Typesense and pg_search could be benchmarked with tuned settings; the
-  Postgres numbers above are out of the box.
+- pg_search could be benchmarked with tuned settings; the Postgres numbers
+  above are out of the box.
 - The sample test's built-in questions test finding a known document, not
   understanding paraphrase. A model-written question set is the next step.
 - Go has no stable SIMD yet; an assembly or `simd` dot product would make

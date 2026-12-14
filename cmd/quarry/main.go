@@ -1,8 +1,7 @@
 // Command quarry runs the Quarry server and its admin tasks.
 //
-//	quarry serve                 run the API, sync runner and index copier
+//	quarry serve                 run the API and sync runner
 //	quarry token create -kind service [-principal email] [-sources a,b] [-label text]
-//	quarry rebuild-index         rebuild the Typesense copy from Postgres
 //	quarry version
 //
 // Settings come from QUARRY_* environment variables; see the README.
@@ -29,9 +28,7 @@ import (
 	"github.com/dholliday3/quarry/engine"
 	"github.com/dholliday3/quarry/model"
 	"github.com/dholliday3/quarry/rerank"
-	"github.com/dholliday3/quarry/search"
 	pgsearch "github.com/dholliday3/quarry/search/postgres"
-	"github.com/dholliday3/quarry/search/typesense"
 	"github.com/dholliday3/quarry/secrets"
 	"github.com/dholliday3/quarry/store"
 	"github.com/dholliday3/quarry/syncer"
@@ -52,14 +49,12 @@ func main() {
 		err = serve(ctx)
 	case "token":
 		err = token(ctx, os.Args[2:])
-	case "rebuild-index":
-		err = rebuild(ctx)
 	case "extract-pdf":
 		err = extractPDF()
 	case "version":
 		fmt.Println(version)
 	default:
-		err = fmt.Errorf("unknown command %q; expected serve, token, rebuild-index or version", cmd)
+		err = fmt.Errorf("unknown command %q; expected serve, token or version", cmd)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "quarry:", err)
@@ -73,7 +68,6 @@ type app struct {
 	log     *slog.Logger
 	store   *store.Store
 	engine  *engine.Engine
-	mirror  search.Mirror
 	secrets *secrets.Secrets
 	runner  *syncer.Runner
 }
@@ -107,32 +101,12 @@ func open(ctx context.Context) (*app, error) {
 	} else {
 		log.Warn("no embedding model set; using the offline hashing embedder, which finds shared words, not meaning")
 	}
-	var index search.Index
-	switch cfg.Search {
-	case "typesense":
-		m, err := typesense.Open(ctx, typesense.Config{URL: cfg.TypesenseURL, APIKey: cfg.TypesenseKey, Collection: cfg.TypesenseCollect})
-		if err != nil {
-			return nil, err
-		}
-		st.Outbox = true
-		a.mirror, index = m, m
-		if m.FieldsAdded() {
-			// Older passages in the collection lack the date and author
-			// fields; queue every document so the mirror rewrites them.
-			log.Info("typesense: added date and author fields; rewriting every passage in the background")
-			if err := st.EnqueueAll(ctx); err != nil {
-				return nil, err
-			}
-		}
-	default:
-		ix, err := pgsearch.Open(ctx, st.Pool, cfg.RequireBM25)
-		if err != nil {
-			return nil, err
-		}
-		if !ix.BM25 {
-			log.Warn("pg_search is not installed; keyword search uses Postgres full-text ranking, which is weaker and slower at scale")
-		}
-		index = ix
+	index, err := pgsearch.Open(ctx, st.Pool, cfg.RequireBM25)
+	if err != nil {
+		return nil, err
+	}
+	if !index.BM25 {
+		log.Warn("pg_search is not installed; keyword search uses Postgres full-text ranking, which is weaker and slower at scale")
 	}
 	var rr rerank.Reranker
 	if cfg.RerankProvider != "" {
@@ -206,9 +180,6 @@ func serve(ctx context.Context) error {
 	}
 	go a.upgrade(ctx)
 	go a.runner.Run(ctx)
-	if a.mirror != nil {
-		go a.engine.RunMirror(ctx, a.mirror)
-	}
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
 	a.log.Info("quarry listening", "addr", a.cfg.Addr, "search", a.engine.Index.Name(), "embedder", a.engine.Embedder.Model(), "version", version)
@@ -281,28 +252,5 @@ func token(ctx context.Context, args []string) error {
 		return err
 	}
 	fmt.Println(secret)
-	return nil
-}
-
-func rebuild(ctx context.Context) error {
-	a, err := open(ctx)
-	if err != nil {
-		return err
-	}
-	defer a.store.Close()
-	if a.mirror == nil {
-		return errors.New("rebuild-index is for QUARRY_SEARCH=typesense; the Postgres index is always current")
-	}
-	if err := a.mirror.Reset(ctx); err != nil {
-		return err
-	}
-	if err := a.store.EnqueueAll(ctx); err != nil {
-		return err
-	}
-	start := time.Now()
-	if err := a.engine.SyncMirror(ctx, a.mirror); err != nil {
-		return err
-	}
-	a.log.Info("index rebuilt", "took", time.Since(start))
 	return nil
 }

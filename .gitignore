@@ -4,3 +4,4 @@ __pycache__/
 target/
 bench/data/
 bench/embed-cache/
+bench/results/

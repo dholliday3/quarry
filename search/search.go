@@ -1,14 +1,11 @@
 // Package search defines the search index Quarry's engine queries. Postgres
-// (search/postgres) indexes the passages table in place; an index outside
-// Postgres, such as Typesense (search/typesense), is a Mirror fed from the
-// store's outbox and can always be rebuilt from Postgres.
+// (search/postgres) indexes the passages table in place; the SQLite tier
+// (package sqlite) searches its own file.
 package search
 
 import (
 	"context"
 	"sort"
-
-	"github.com/dholliday3/quarry/store"
 )
 
 type Mode string
@@ -84,16 +81,6 @@ type Hit struct {
 type Index interface {
 	Name() string
 	Search(ctx context.Context, q Query) ([]Hit, error)
-}
-
-// Mirror is an index kept outside Postgres.
-type Mirror interface {
-	Index
-	// Replace makes the index hold exactly these passages for docIDs; a
-	// document with no passages given is removed.
-	Replace(ctx context.Context, docIDs []string, passages []store.IndexPassage) error
-	// Reset empties the index before a rebuild.
-	Reset(ctx context.Context) error
 }
 
 // RRFK is the usual reciprocal rank fusion constant.

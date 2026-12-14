@@ -279,20 +279,6 @@ func (s *server) status(w http.ResponseWriter, r *http.Request, c *caller) error
 		out = append(out, st)
 	}
 	index := map[string]any{"name": s.Engine.Index.Name()}
-	if _, mirrored := s.Engine.Index.(search.Mirror); mirrored {
-		if ob, ok := s.Engine.Store.(store.Outbox); ok {
-			if n, err := ob.OutboxLen(ctx); err == nil {
-				index["pending_documents"] = n
-			}
-		}
-		if f, ok := s.Engine.Store.(interface {
-			OutboxFailed(context.Context) (int64, error)
-		}); ok {
-			if n, err := f.OutboxFailed(ctx); err == nil {
-				index["failed_documents"] = n
-			}
-		}
-	}
 	resp := map[string]any{"sources": out, "index": index, "embedder": s.Engine.Embedder.Model()}
 	if a != nil && s.searchLog != nil {
 		total, empty, slow, err := a.SearchStats(ctx, c.tenant, now.Add(-24*time.Hour), 1000)

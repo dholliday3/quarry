@@ -27,7 +27,6 @@ import (
 	"github.com/dholliday3/quarry/model"
 	"github.com/dholliday3/quarry/search"
 	pgsearch "github.com/dholliday3/quarry/search/postgres"
-	"github.com/dholliday3/quarry/search/typesense"
 	"github.com/dholliday3/quarry/sqlite"
 	"github.com/dholliday3/quarry/store"
 )
@@ -42,9 +41,8 @@ type Config struct {
 	// Synth, when the dataset is synthetic, describes it in the results.
 	Synth *SynthStats
 
-	// Backend is "postgres" (search in Postgres), "typesense" (Postgres
-	// stores, Typesense searches) or "sqlite" (one file, in process; see
-	// docs/sqlite-tier.md).
+	// Backend is "postgres" (store and search in Postgres) or "sqlite" (one
+	// file, in process; see docs/sqlite-tier.md).
 	Backend string
 	// SQLitePath is the database file for the sqlite backend; empty means a
 	// new temporary file, removed afterwards unless Keep.
@@ -54,13 +52,8 @@ type Config struct {
 	PGURL       string
 	Isolate     string
 	RequireBM25 bool
-	// Keep leaves the database and the Typesense collection in place.
+	// Keep leaves the database in place.
 	Keep bool
-
-	TypesenseURL     string
-	TypesenseKey     string
-	TypesenseDataDir string
-	TypesenseHybrid  string
 
 	Embedder embed.Embedder
 	// EmbedderKind is "hash" or "model", for gates.
@@ -100,11 +93,8 @@ func (c *Config) defaults() error {
 	if c.Backend == "" {
 		c.Backend = "postgres"
 	}
-	if c.Backend != "postgres" && c.Backend != "typesense" && c.Backend != "sqlite" {
-		return fmt.Errorf("backend must be postgres, typesense or sqlite, not %q", c.Backend)
-	}
-	if c.Backend == "typesense" && c.TypesenseURL == "" {
-		return errors.New("the typesense backend needs a Typesense url")
+	if c.Backend != "postgres" && c.Backend != "sqlite" {
+		return fmt.Errorf("backend must be postgres or sqlite, not %q", c.Backend)
 	}
 	if c.PGURL == "" && c.Backend != "sqlite" {
 		return errors.New("no Postgres url")
@@ -145,17 +135,15 @@ func (c *Config) defaults() error {
 }
 
 type runner struct {
-	cfg    Config
-	ds     *Dataset
-	eng    *engine.Engine
-	st     store.Backend
-	pg     *store.Store // nil on SQLite
-	lite   *sqlite.DB   // nil on Postgres
-	src    model.Source
-	ids    map[string]string // Quarry document id -> external id
-	res    *Results
-	tsix   *typesense.Index
-	before tsSnapshot
+	cfg  Config
+	ds   *Dataset
+	eng  *engine.Engine
+	st   store.Backend
+	pg   *store.Store // nil on SQLite
+	lite *sqlite.DB   // nil on Postgres
+	src  model.Source
+	ids  map[string]string // Quarry document id -> external id
+	res  *Results
 }
 
 func (r *runner) progress(format string, args ...any) {
@@ -297,9 +285,6 @@ func Run(ctx context.Context, cfg Config) (*Results, error) {
 	if r.ds.Truth != nil && cfg.PermQueries > 0 {
 		r.res.Permissions = r.permissions(ctx)
 	}
-	if r.tsix != nil {
-		r.res.Resources.Typesense.Stats = typesenseStats(ctx, cfg.TypesenseURL, cfg.TypesenseKey)
-	}
 	if cfg.ContentCompare > 0 {
 		c, err := r.contentModes(ctx)
 		if err != nil {
@@ -325,36 +310,11 @@ func (r *runner) open(ctx context.Context, dbURL string) error {
 	if err := st.EnsureTenant(ctx, Tenant, "Bench"); err != nil {
 		return err
 	}
-	var index search.Index
-	switch cfg.Backend {
-	case "postgres":
-		ix, err := pgsearch.Open(ctx, st.Pool, cfg.RequireBM25)
-		if err != nil {
-			return fmt.Errorf("postgres search: %w", err)
-		}
-		index = ix
-	case "typesense":
-		st.Outbox = true
-		if r.before, err = typesenseSnapshot(ctx, cfg.TypesenseURL, cfg.TypesenseKey, cfg.TypesenseDataDir); err != nil {
-			return fmt.Errorf("typesense metrics: %w", err)
-		}
-		ix, err := typesense.Open(ctx, typesense.Config{URL: cfg.TypesenseURL, APIKey: cfg.TypesenseKey,
-			Collection: "bench_" + randomSuffix(), Hybrid: typesense.HybridStrategy(cfg.TypesenseHybrid)})
-		if err != nil {
-			return fmt.Errorf("typesense: %w", err)
-		}
-		r.tsix = ix
-		index = ix
+	index, err := pgsearch.Open(ctx, st.Pool, cfg.RequireBM25)
+	if err != nil {
+		return fmt.Errorf("postgres search: %w", err)
 	}
 	r.res.Setup.Index = index.Name()
-	if r.tsix != nil {
-		// The collection name is random; name the strategy instead.
-		h := cfg.TypesenseHybrid
-		if h == "" {
-			h = string(typesense.HybridNative)
-		}
-		r.res.Setup.Index = "typesense (hybrid " + h + ")"
-	}
 	r.eng = &engine.Engine{Store: st, Index: index, Embedder: cfg.Embedder, Log: cfg.Log, LiveFetch: r.liveFetch}
 	r.src, err = st.CreateSource(ctx, model.Source{TenantID: Tenant, Kind: "push", Name: "bench", ContentMode: cfg.ContentMode})
 	return err
@@ -394,11 +354,6 @@ func (r *runner) openSQLite(ctx context.Context) (func(), error) {
 }
 
 func (r *runner) close() {
-	if r.tsix != nil && !r.cfg.Keep {
-		if err := r.tsix.Drop(context.Background()); err != nil {
-			r.progress("dropping the Typesense collection: %v", err)
-		}
-	}
 	if r.pg != nil {
 		r.pg.Close()
 	}
@@ -519,14 +474,6 @@ func (r *runner) index(ctx context.Context) error {
 	}
 	ix := &r.res.Index
 	ix.StoreSeconds = time.Since(start).Seconds()
-	if r.tsix != nil {
-		ms := time.Now()
-		r.progress("copying passages to Typesense")
-		if err := r.eng.SyncMirror(ctx, r.tsix); err != nil {
-			return fmt.Errorf("typesense mirror: %w", err)
-		}
-		ix.MirrorSeconds = time.Since(ms).Seconds()
-	}
 	ix.WallSeconds = time.Since(start).Seconds()
 	if r.lite != nil {
 		sz, err := r.lite.SourceSizes(ctx, r.src.ID)
@@ -573,20 +520,6 @@ func (r *runner) resources(ctx context.Context) {
 		r.res.Resources.Postgres = sz
 	} else {
 		r.res.Notes = append(r.res.Notes, "Postgres sizes: "+err.Error())
-	}
-	if r.tsix != nil {
-		time.Sleep(time.Second) // let Typesense settle its allocator stats
-		after, err := typesenseSnapshot(ctx, r.cfg.TypesenseURL, r.cfg.TypesenseKey, r.cfg.TypesenseDataDir)
-		if err != nil {
-			r.res.Notes = append(r.res.Notes, "Typesense metrics: "+err.Error())
-			after = r.before
-		}
-		r.res.Resources.Typesense = &TypesenseResources{
-			MemAllocatedBefore: r.before.allocated, MemAllocatedAfter: after.allocated,
-			MemResidentBefore: r.before.resident, MemResidentAfter: after.resident,
-			DiskUsedDelta: after.diskUsed - r.before.diskUsed,
-			DataDirBefore: r.before.dataDir, DataDirAfter: after.dataDir,
-		}
 	}
 }
 

@@ -6,9 +6,10 @@
 # Datasets default to scifact, nfcorpus and fiqa; DIR defaults to
 # $QUARRY_BENCH_DATA or ./bench/data. Each lands in DIR/<name>/ with
 # corpus.jsonl, queries.jsonl and qrels/test.tsv; a dataset already there is
-# skipped, so CI can cache DIR. The zips come from the official BEIR mirror.
-# Their MD5 sums (from the BEIR README) are checked; a mismatch is fatal only
-# with BEIR_STRICT=1, since the mirror has re-zipped files before.
+# skipped, so DIR can be kept between runs. The zips come from the official
+# BEIR mirror. Their MD5 sums (from the BEIR README) are checked; a mismatch
+# is fatal only with BEIR_STRICT=1, since the mirror has re-zipped files
+# before.
 set -euo pipefail
 
 dir="${QUARRY_BENCH_DATA:-bench/data}"

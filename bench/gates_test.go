@@ -32,7 +32,7 @@ func TestEvaluate(t *testing.T) {
 		{Name: "hybrid gain", Metric: "hybrid.ndcg@10", Op: ">=", Ref: "keyword.ndcg@10", Value: 0.02, When: When{Embedder: "model"}},
 		{Name: "p95", Metric: "hybrid.p95_ms", Op: "<=", Value: 150, When: When{MinPassages: 100000}},
 		{Name: "leaks", Metric: "permissions.leaks", Op: "<=", Value: 0},
-		{Name: "synthetic only", Metric: "keyword.ndcg@10", Op: ">=", Value: 0.9, When: When{Dataset: "synthetic-*", Backend: "typesense"}},
+		{Name: "synthetic only", Metric: "keyword.ndcg@10", Op: ">=", Value: 0.9, When: When{Dataset: "synthetic-*", Backend: "sqlite"}},
 	}
 	m := map[string]float64{"keyword.ndcg@10": 0.660, "hybrid.ndcg@10": 0.675, "hybrid.p95_ms": 151}
 	got := Evaluate(gates, RunInfo{Dataset: "scifact", Passages: 120000, Embedder: "model", Backend: "postgres"}, m)
@@ -53,7 +53,7 @@ func TestEvaluate(t *testing.T) {
 	}
 
 	// The same gates on a small synthetic run with the hash embedder.
-	got = Evaluate(gates, RunInfo{Dataset: "synthetic-10k", Passages: 10000, Embedder: "hash", Backend: "typesense"},
+	got = Evaluate(gates, RunInfo{Dataset: "synthetic-10k", Passages: 10000, Embedder: "hash", Backend: "sqlite"},
 		map[string]float64{"keyword.ndcg@10": 0.95, "permissions.leaks": 1})
 	want = []string{"skip", "skip", "skip", "fail", "pass"}
 	for i, r := range got {

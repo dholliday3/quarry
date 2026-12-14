@@ -1,8 +1,8 @@
 # Retrieval eval
 
 `eval.py` measures a running Quarry through its HTTP API, so every backend
-(SQLite with the local index, Postgres with pgvector, a future Typesense
-index) is judged by the same numbers:
+(SQLite with the local index, Postgres with pgvector) is judged by the same
+numbers:
 
 | Measure | How |
 | --- | --- |
