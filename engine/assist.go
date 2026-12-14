@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -130,13 +129,11 @@ func (e *Engine) AssistedSearch(ctx context.Context, tenantID string, p acl.Prin
 
 	candidates := merged[:min(len(merged), assistCandidates)]
 	info.Candidates = len(candidates)
+	// The model sees the stretches of each document that match the question
+	// or its rewrites, not just how the document begins.
 	docs := make([]assist.Doc, len(candidates))
 	for i, res := range candidates {
-		var text []string
-		for _, ps := range res.Passages {
-			text = append(text, ps.Text)
-		}
-		docs[i] = assist.Doc{Title: res.Title, Text: strings.Join(text, " … ")}
+		docs[i] = assist.Doc{Title: res.Title, Text: snippet(res.Passages, all)}
 	}
 	out := merged
 	pctx, cancel := stepContext(ctx, pickTimeout, pickReserve)
@@ -153,11 +150,20 @@ func (e *Engine) AssistedSearch(ctx context.Context, tenantID string, p acl.Prin
 		}
 		info.Error += "pick failed"
 	default:
-		out = make([]Result, 0, len(picked))
+		// The picks come first; the rest keep their merged order below
+		// them, so a pick that misses something doesn't cost recall.
+		out = make([]Result, 0, len(merged))
+		isPicked := make([]bool, len(candidates))
 		for _, i := range picked {
 			out = append(out, candidates[i])
+			isPicked[i] = true
 		}
 		info.Picked = len(out)
+		for i, res := range merged {
+			if i >= len(candidates) || !isPicked[i] {
+				out = append(out, res)
+			}
+		}
 	}
 	out = out[:min(len(out), limit)]
 	for i := range out {

@@ -89,8 +89,10 @@ func TestAssistedSearch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if titles(rs) != "Travel policy,Expense guide" && titles(rs) != "Expense guide,Travel policy" {
-		t.Errorf("results: %q", titles(rs))
+	// The picks first, then what the model left out, in search order.
+	if got := titles(rs); !strings.HasPrefix(got, "Travel policy,Expense guide") && !strings.HasPrefix(got, "Expense guide,Travel policy") ||
+		!strings.HasSuffix(got, ",Parking") {
+		t.Errorf("results: %q", got)
 	}
 	if info.Model != "fake-model" || info.ModelCalls != 2 || info.PromptTokens != 200 || info.CompletionTokens != 20 ||
 		len(info.Queries) != 1 || info.Picked != 2 || info.Candidates < 2 || info.Error != "" {
