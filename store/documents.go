@@ -88,11 +88,6 @@ func (s *Store) PutDocuments(ctx context.Context, f Fence, docs []DocumentWrite,
 			pgx.CopyFromRows(rows)); err != nil {
 			return fmt.Errorf("write passages: %w", err)
 		}
-		for _, w := range docs {
-			if err := s.enqueue(ctx, tx, w.Doc.TenantID, w.Doc.ID); err != nil {
-				return err
-			}
-		}
 		return nil
 	})
 }
@@ -110,10 +105,8 @@ func (s *Store) SetACL(ctx context.Context, f Fence, tenantID, docID string, acl
 		if tag.RowsAffected() == 0 {
 			return ErrNotFound
 		}
-		if _, err := tx.Exec(ctx, `UPDATE passages SET acl = $2 WHERE document_id = $1 AND tenant_id = $3`, docID, acl, tenantID); err != nil {
-			return err
-		}
-		return s.enqueue(ctx, tx, tenantID, docID)
+		_, err = tx.Exec(ctx, `UPDATE passages SET acl = $2 WHERE document_id = $1 AND tenant_id = $3`, docID, acl, tenantID)
+		return err
 	})
 }
 
@@ -129,7 +122,7 @@ func (s *Store) DeleteDocuments(ctx context.Context, f Fence, tenantID, sourceID
 			return err
 		}
 		var err error
-		n, err = s.deleteReturning(ctx, tx, `DELETE FROM documents WHERE tenant_id = $1 AND id = ANY($2) RETURNING id`, tenantID, ids)
+		n, err = deleted(ctx, tx, `DELETE FROM documents WHERE tenant_id = $1 AND id = ANY($2)`, tenantID, ids)
 		return err
 	})
 	return n, err
@@ -147,39 +140,22 @@ func (s *Store) Retain(ctx context.Context, f Fence, tenantID, sourceID string, 
 			return err
 		}
 		var err error
-		n, err = s.deleteReturning(ctx, tx, `
+		n, err = deleted(ctx, tx, `
 			DELETE FROM documents WHERE tenant_id = $1 AND source_id = $2
 			  AND external_id COLLATE "C" >= $3 AND ($4 = '' OR external_id COLLATE "C" < $4)
-			  AND NOT (external_id = ANY($5)) RETURNING id`, tenantID, sourceID, from, to, keep)
+			  AND NOT (external_id = ANY($5))`, tenantID, sourceID, from, to, keep)
 		return err
 	})
 	return n, err
 }
 
-func (s *Store) deleteReturning(ctx context.Context, tx pgx.Tx, sql string, args ...any) (int64, error) {
-	rows, err := tx.Query(ctx, sql, args...)
+// deleted runs a DELETE and reports how many rows it removed.
+func deleted(ctx context.Context, tx pgx.Tx, sql string, args ...any) (int64, error) {
+	tag, err := tx.Exec(ctx, sql, args...)
 	if err != nil {
 		return 0, err
 	}
-	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
-		return 0, err
-	}
-	tenantID := args[0].(string)
-	for _, id := range ids {
-		if err := s.enqueue(ctx, tx, tenantID, id); err != nil {
-			return 0, err
-		}
-	}
-	return int64(len(ids)), nil
-}
-
-func (s *Store) enqueue(ctx context.Context, tx pgx.Tx, tenantID, docID string) error {
-	if !s.Outbox {
-		return nil
-	}
-	_, err := tx.Exec(ctx, `INSERT INTO outbox (tenant_id, document_id) VALUES ($1, $2)`, tenantID, docID)
-	return err
+	return tag.RowsAffected(), nil
 }
 
 // Documents loads documents by id, in no particular order. Body is
@@ -220,45 +196,6 @@ func (s *Store) PassageTexts(ctx context.Context, ids []int64) (map[int64]model.
 			return nil, err
 		}
 		out[p.ID] = p
-	}
-	return out, rows.Err()
-}
-
-// IndexPassage is a passage with everything a search index stores.
-type IndexPassage struct {
-	ID         int64
-	TenantID   string
-	DocumentID string
-	SourceID   string
-	Title      string
-	Text       string
-	ACL        []string
-	Model      string
-	Embedding  []float32
-	UpdatedAt  int64
-	Author     string
-}
-
-// PassagesOf loads the full passages of documents, for copying into an
-// external search index.
-func (s *Store) PassagesOf(ctx context.Context, docIDs []string) ([]IndexPassage, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT id, tenant_id, document_id, source_id, title, text, acl, model, embedding, updated_at, author
-		FROM passages WHERE document_id = ANY($1) ORDER BY document_id, ordinal`, docIDs)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []IndexPassage
-	for rows.Next() {
-		var p IndexPassage
-		var v *pgvector.Vector
-		if err := rows.Scan(&p.ID, &p.TenantID, &p.DocumentID, &p.SourceID, &p.Title, &p.Text, &p.ACL, &p.Model, &v, &p.UpdatedAt, &p.Author); err != nil {
-			return nil, err
-		}
-		if v != nil {
-			p.Embedding = v.Slice()
-		}
-		out = append(out, p)
 	}
 	return out, rows.Err()
 }

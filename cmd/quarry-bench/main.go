@@ -1,6 +1,6 @@
 // Command quarry-bench measures Quarry's search in process: it loads a BEIR
 // dataset or a synthetic enterprise corpus into a fresh Quarry (Postgres or
-// Typesense search), runs every labelled query in keyword, vector and
+// SQLite), runs every labelled query in keyword, vector and
 // hybrid modes, checks permissions, measures latency, indexing and resource
 // use, and checks the results against bench/gates.json. See bench/README.md.
 //
@@ -85,7 +85,6 @@ type runFlags struct {
 	backend, pgURL, isolate                string
 	sqlitePath                             string
 	requireBM25, keep, vacuum              bool
-	tsURL, tsKey, tsDataDir, tsHybrid      string
 	embedder                               string
 	hashDims                               int
 	embedURL, embedModel, embedKey         string
@@ -110,17 +109,13 @@ func parseRun(args []string, stderr io.Writer) (*runFlags, *flag.FlagSet, error)
 	fs.StringVar(&f.seed, "seed", "1", "synthetic: seed")
 	fs.IntVar(&f.queries, "queries", 0, "most labelled queries to run (synthetic default 300; BEIR default all)")
 	fs.IntVar(&f.maxDocs, "max-docs", 0, "BEIR: keep judged documents and fill up to this many (0: all)")
-	fs.StringVar(&f.backend, "backend", "postgres", "postgres, typesense or sqlite")
+	fs.StringVar(&f.backend, "backend", "postgres", "postgres or sqlite")
 	fs.StringVar(&f.sqlitePath, "sqlite-path", "", "SQLite database file for -backend sqlite (default: a temporary file)")
 	fs.StringVar(&f.pgURL, "pg-url", env("QUARRY_BENCH_DATABASE_URL", ""), "Postgres server url (QUARRY_BENCH_DATABASE_URL)")
 	fs.StringVar(&f.isolate, "isolate", "db", "db: run in a new database; schema: a new schema; none: use the url as is")
 	fs.BoolVar(&f.requireBM25, "require-bm25", false, "fail when pg_search is not installed instead of using Postgres full-text search")
-	fs.BoolVar(&f.keep, "keep", false, "keep the database and Typesense collection afterwards")
+	fs.BoolVar(&f.keep, "keep", false, "keep the database afterwards")
 	fs.BoolVar(&f.vacuum, "vacuum", true, "VACUUM ANALYZE after loading (timed apart from indexing)")
-	fs.StringVar(&f.tsURL, "typesense-url", env("QUARRY_BENCH_TYPESENSE_URL", ""), "Typesense url (QUARRY_BENCH_TYPESENSE_URL)")
-	fs.StringVar(&f.tsKey, "typesense-key", env("QUARRY_BENCH_TYPESENSE_KEY", ""), "Typesense admin key (QUARRY_BENCH_TYPESENSE_KEY)")
-	fs.StringVar(&f.tsDataDir, "typesense-data-dir", "", "Typesense data folder to measure with du, when it is local")
-	fs.StringVar(&f.tsHybrid, "typesense-hybrid", "", "Typesense hybrid strategy: native (default) or fuse")
 	fs.StringVar(&f.embedder, "embedder", "hash", "hash (offline, word hashing) or openai (any OpenAI-compatible endpoint, such as Text Embeddings Inference)")
 	fs.IntVar(&f.hashDims, "hash-dims", 256, "hash embedder dimensions")
 	fs.StringVar(&f.embedURL, "embed-url", env("QUARRY_BENCH_EMBED_URL", ""), "embeddings base url; POST {url}/embeddings (QUARRY_BENCH_EMBED_URL)")
@@ -269,7 +264,6 @@ func runBench(ctx context.Context, args []string, stdout, stderr io.Writer) (int
 	cfg := bench.Config{
 		Label: f.label, Dataset: ds, Synth: synth,
 		Backend: f.backend, PGURL: f.pgURL, Isolate: f.isolate, SQLitePath: f.sqlitePath, RequireBM25: f.requireBM25, Keep: f.keep,
-		TypesenseURL: f.tsURL, TypesenseKey: f.tsKey, TypesenseDataDir: f.tsDataDir, TypesenseHybrid: f.tsHybrid,
 		Embedder: emb, EmbedderKind: kind, ContentMode: cm, Modes: modes, K: f.k,
 		Concurrency: f.concurrency, Warmup: f.warmup, IndexWorkers: f.workers, IndexBatch: f.batch, Vacuum: f.vacuum,
 		PermQueries: f.permQueries, ContentCompare: f.contentCompare, FetchDelay: f.fetchDelay, Gates: gates,

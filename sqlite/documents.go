@@ -243,35 +243,6 @@ func (db *DB) PassageTexts(ctx context.Context, ids []int64) (map[int64]model.Pa
 	return out, rows.Err()
 }
 
-// PassagesOf loads the full passages of documents. The small tier needs no
-// mirror; this is for moving a workspace into the Postgres tier.
-func (db *DB) PassagesOf(ctx context.Context, docIDs []string) ([]store.IndexPassage, error) {
-	rows, err := db.r.QueryContext(ctx, `SELECT p.id, p.tenant_id, p.document_id, p.source_id, d.title, p.text, d.acl, p.model, p.embedding, d.updated_at, d.author
-		FROM passages p JOIN documents d ON d.id = p.document_id
-		WHERE p.document_id IN (SELECT value FROM json_each(?)) ORDER BY p.document_id, p.ordinal`, list(docIDs))
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []store.IndexPassage
-	for rows.Next() {
-		var p store.IndexPassage
-		var acl string
-		var emb []byte
-		if err := rows.Scan(&p.ID, &p.TenantID, &p.DocumentID, &p.SourceID, &p.Title, &p.Text, &acl, &p.Model, &emb, &p.UpdatedAt, &p.Author); err != nil {
-			return nil, err
-		}
-		if p.ACL, err = parseACL(acl); err != nil {
-			return nil, err
-		}
-		if len(emb) > 0 {
-			p.Embedding = decodeVector(emb)
-		}
-		out = append(out, p)
-	}
-	return out, rows.Err()
-}
-
 // ExternalIDs lists a source's documents by their ids at the source.
 func (db *DB) ExternalIDs(ctx context.Context, sourceID string) ([]string, error) {
 	rows, err := db.r.QueryContext(ctx, `SELECT external_id FROM documents WHERE source_id = ? ORDER BY external_id`, sourceID)

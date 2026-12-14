@@ -27,18 +27,13 @@ type Config struct {
 	MinSimilarity           float64
 	HashDims                int
 
-	// Search is "postgres" or "typesense".
-	Search           string
-	RequireBM25      bool
-	TypesenseURL     string
-	TypesenseKey     string
-	TypesenseCollect string
-	RerankProvider   string
-	RerankKey        string
-	RerankModel      string
-	RerankURL        string
-	SyncInterval     time.Duration
-	SyncWorkers      int
+	RequireBM25    bool
+	RerankProvider string
+	RerankKey      string
+	RerankModel    string
+	RerankURL      string
+	SyncInterval   time.Duration
+	SyncWorkers    int
 	// SearchLogDays keeps each search this many days; 0 (the default)
 	// keeps no log and deletes any kept before.
 	SearchLogDays     int
@@ -60,10 +55,6 @@ func FromEnv() (Config, error) {
 		EmbeddingsModel:         os.Getenv("QUARRY_EMBEDDINGS_MODEL"),
 		EmbeddingsQueryPrefix:   os.Getenv("QUARRY_EMBEDDINGS_QUERY_PREFIX"),
 		EmbeddingsPassagePrefix: os.Getenv("QUARRY_EMBEDDINGS_PASSAGE_PREFIX"),
-		Search:                  env("QUARRY_SEARCH", "postgres"),
-		TypesenseURL:            os.Getenv("QUARRY_TYPESENSE_URL"),
-		TypesenseKey:            os.Getenv("QUARRY_TYPESENSE_KEY"),
-		TypesenseCollect:        os.Getenv("QUARRY_TYPESENSE_COLLECTION"),
 		RerankProvider:          os.Getenv("QUARRY_RERANK_PROVIDER"),
 		RerankKey:               os.Getenv("QUARRY_RERANK_KEY"),
 		RerankModel:             os.Getenv("QUARRY_RERANK_MODEL"),
@@ -106,15 +97,6 @@ func FromEnv() (Config, error) {
 func (c Config) validate() error {
 	if c.DatabaseURL == "" {
 		return fmt.Errorf("QUARRY_DATABASE_URL is required")
-	}
-	switch c.Search {
-	case "postgres":
-	case "typesense":
-		if c.TypesenseURL == "" || c.TypesenseKey == "" {
-			return fmt.Errorf("QUARRY_SEARCH=typesense needs QUARRY_TYPESENSE_URL and QUARRY_TYPESENSE_KEY")
-		}
-	default:
-		return fmt.Errorf("QUARRY_SEARCH must be postgres or typesense, not %q", c.Search)
 	}
 	if (c.EmbeddingsURL == "") != (c.EmbeddingsModel == "") {
 		return fmt.Errorf("set both QUARRY_EMBEDDINGS_URL and QUARRY_EMBEDDINGS_MODEL, or neither for the offline hashing embedder")

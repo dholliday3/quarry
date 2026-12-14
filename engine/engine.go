@@ -546,9 +546,9 @@ func (e *Engine) Search(ctx context.Context, tenantID string, p acl.Principal, r
 		if err != nil {
 			return nil, err
 		}
-		// An index may return fewer than asked even when more exist (as
-		// Typesense's hybrid does), so only a list that stopped growing, or
-		// the cap, means there is nothing more to find.
+		// An index may return fewer than asked even when more exist, so only
+		// a list that stopped growing, or the cap, means there is nothing more
+		// to find.
 		exhausted := len(hits) == prev || len(hits) < q.Limit*3/4 || q.Limit >= maxCandidates
 		prev = len(hits)
 		hits, docs := bestPerDocument(hits)
@@ -601,14 +601,14 @@ func (e *Engine) results(ctx context.Context, q search.Query, p acl.Principal, r
 	if err != nil {
 		return nil, err
 	}
-	// Postgres is the truth: an index copy may lag a delete or an ACL
-	// change, so every hit is checked against the stored document.
+	// The stored document is the truth: a delete or an ACL change may land
+	// between the index search and this read, so every hit is checked
+	// against it.
 	kept := hits[:0]
 	for _, h := range hits {
 		pa, ok := passages[h.PassageID]
 		d, dok := docs[h.DocumentID]
-		// The filters are checked here too: an index copy may hold an older
-		// date or author.
+		// The filters are checked here too, for the same reason.
 		if ok && dok && pa.DocumentID == h.DocumentID && p.CanSee(d.ACL) && q.Admits(d.SourceID, d.UpdatedAt, d.Author) {
 			kept = append(kept, h)
 		}
@@ -736,75 +736,4 @@ func (e *Engine) Fetch(ctx context.Context, tenantID string, p acl.Principal, id
 		d.Title = live.title
 	}
 	return d, nil
-}
-
-// ErrNoOutbox is returned when a mirror is used with a backend that cannot
-// feed one.
-var ErrNoOutbox = errors.New("this storage backend cannot feed an external search index")
-
-func (e *Engine) outbox() (store.Outbox, error) {
-	ob, ok := e.Store.(store.Outbox)
-	if !ok {
-		return nil, ErrNoOutbox
-	}
-	return ob, nil
-}
-
-// RunMirror copies changed documents into a search index outside the store
-// until ctx ends.
-func (e *Engine) RunMirror(ctx context.Context, m search.Mirror) {
-	for ctx.Err() == nil {
-		n, err := e.DrainMirror(ctx, m)
-		if err != nil {
-			e.Log.Error("copying to search index failed; will retry", "index", m.Name(), "error", err)
-		}
-		if n == 0 || err != nil {
-			select {
-			case <-ctx.Done():
-			case <-time.After(500 * time.Millisecond):
-			}
-		}
-	}
-}
-
-// DrainMirror copies one batch; it returns how many documents it copied.
-func (e *Engine) DrainMirror(ctx context.Context, m search.Mirror) (int, error) {
-	ob, err := e.outbox()
-	if err != nil {
-		return 0, err
-	}
-	return ob.DrainOutbox(ctx, 500, func(ctx context.Context, docIDs []string) error {
-		passages, err := e.Store.PassagesOf(ctx, docIDs)
-		if err != nil {
-			return err
-		}
-		return m.Replace(ctx, docIDs, passages)
-	})
-}
-
-// SyncMirror drains the outbox completely; for tests and rebuilds.
-func (e *Engine) SyncMirror(ctx context.Context, m search.Mirror) error {
-	ob, err := e.outbox()
-	if err != nil {
-		return err
-	}
-	for {
-		n, err := e.DrainMirror(ctx, m)
-		if err != nil {
-			return err
-		}
-		if n > 0 {
-			continue
-		}
-		left, err := ob.OutboxLen(ctx)
-		if err != nil || left == 0 {
-			return err
-		}
-		// Another server holds the drain; wait for it.
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(50 * time.Millisecond):
-		}
-	}
 }

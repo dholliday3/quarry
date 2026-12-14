@@ -1,8 +1,7 @@
 // Package store keeps Quarry's records in Postgres: tenants, tokens,
 // sources and their sync state, documents and their passages, group
 // memberships, people, secrets and memory partitions. Postgres is the source
-// of truth; a search index outside it (Typesense) is a copy that can be
-// rebuilt from here, fed through the outbox table.
+// of truth and, through search/postgres, the search index too.
 package store
 
 import (
@@ -26,9 +25,6 @@ var ErrFenced = errors.New("sync lease lost")
 
 type Store struct {
 	Pool *pgxpool.Pool
-	// Outbox records every document change for a search index outside
-	// Postgres to copy. Off when Postgres is the search index.
-	Outbox bool
 }
 
 // migrationLock serialises schema changes across servers.
@@ -263,22 +259,8 @@ CREATE TABLE IF NOT EXISTS partitions (
 	PRIMARY KEY (tenant_id, partition)
 );
 
--- Documents whose search copy is out of date. A search index outside
--- Postgres drains it; Postgres's own index needs none.
--- Documents an external index refused while others in their batch went
--- through; kept for inspection, cleared by a rebuild.
-CREATE TABLE IF NOT EXISTS outbox_failed (
-	document_id text PRIMARY KEY,
-	tenant_id   text NOT NULL,
-	error       text NOT NULL,
-	failed_at   timestamptz NOT NULL DEFAULT now()
-);
-
-CREATE TABLE IF NOT EXISTS outbox (
-	id          bigserial PRIMARY KEY,
-	tenant_id   text NOT NULL,
-	document_id text NOT NULL,
-	created_at  timestamptz NOT NULL DEFAULT now()
-);
-
+-- The outbox fed a search index kept outside Postgres (Typesense), which
+-- Quarry no longer has; installs that ran it drop its tables here.
+DROP TABLE IF EXISTS outbox;
+DROP TABLE IF EXISTS outbox_failed;
 `
