@@ -593,6 +593,24 @@ func TestTokensLimitedToSources(t *testing.T) {
 	if res["isError"] != true {
 		t.Errorf("MCP fetch outside scope: %v", res)
 	}
+	// Memory recall and its tools hold to the scope too, whoever the
+	// partition names.
+	status, body := en.memory(scoped, recall("ocmem_v1_scoped", "payroll"))
+	if text := body["text"].(string); status != 200 || strings.Contains(text, "Onboarding") || !strings.Contains(text, "Payroll leave policy") {
+		t.Errorf("recall: %d %v", status, body)
+	}
+	tool := func(name string, args map[string]any) (int, map[string]any) {
+		return en.memory(scoped, map[string]any{"version": 1, "operation": "tool", "partition": "ocmem_v1_scoped", "tool": name, "arguments": args})
+	}
+	if status, body := tool("search", map[string]any{"query": "payroll"}); status != 200 || strings.Contains(fmt.Sprint(body), "Onboarding") {
+		t.Errorf("memory search: %d %v", status, body)
+	}
+	if status, _ := tool("search", map[string]any{"query": "payroll", "sources": []string{en.wiki}}); status == 200 {
+		t.Errorf("memory search of an out-of-scope source: %d", status)
+	}
+	if status, body := tool("fetch", map[string]any{"id": en.public}); status == 200 {
+		t.Errorf("memory fetch outside scope: %d %v", status, body)
+	}
 	var tokens struct{ Tokens []model.Token }
 	en.must(en.do("GET", "/v1/tokens", en.admin, nil, nil), 200, &tokens)
 	found := false

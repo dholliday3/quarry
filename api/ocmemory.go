@@ -104,6 +104,8 @@ func (s *server) ocMemory(w http.ResponseWriter, r *http.Request, c *caller) err
 			return ocErr(ctx, err)
 		}
 	}
+	// The token's source scope still holds, whoever the partition names.
+	principal.Sources = c.principal.Sources
 	as := &caller{token: c.token, tenant: c.tenant, kind: c.kind, principal: principal}
 
 	switch req.Operation {
