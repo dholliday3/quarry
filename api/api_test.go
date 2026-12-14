@@ -548,8 +548,12 @@ func TestTokensLimitedToSources(t *testing.T) {
 	if r := en.do("POST", "/v1/tokens", en.admin, nil, map[string]any{"kind": "admin", "sources": []string{"hr"}}); r.status != 400 {
 		t.Errorf("admin with sources: %d", r.status)
 	}
-	if r := en.do("POST", "/v1/tokens", en.admin, nil, map[string]any{"kind": "service", "sources": []string{"nope"}}); r.status != 400 {
-		t.Errorf("unknown source: %d", r.status)
+	// A scope names sources exactly: an unknown name, a kind or a name in
+	// another case is refused rather than taking in more than was named.
+	for _, v := range []string{"nope", "push", "HR"} {
+		if r := en.do("POST", "/v1/tokens", en.admin, nil, map[string]any{"kind": "service", "sources": []string{v}}); r.status != 400 {
+			t.Errorf("scope %q: %d", v, r.status)
+		}
 	}
 	var tok struct {
 		Token   string

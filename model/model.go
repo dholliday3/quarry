@@ -125,11 +125,24 @@ func (t Token) Allows(sourceID string) bool {
 // ids of the sources among all they name. A value that names none is
 // returned as unmatched.
 func MatchSources(all []Source, values []string) (ids []string, unmatched string) {
+	return match(all, values, func(src Source, v string) bool {
+		return src.ID == v || strings.EqualFold(src.Name, v) || strings.EqualFold(src.Kind, v)
+	})
+}
+
+// ExactSources is MatchSources for grants, such as a token's scope: a value
+// must be a source's id or its exact name, so a scope never takes in more
+// sources than were named.
+func ExactSources(all []Source, values []string) (ids []string, unmatched string) {
+	return match(all, values, func(src Source, v string) bool { return src.ID == v || src.Name == v })
+}
+
+func match(all []Source, values []string, is func(Source, string) bool) (ids []string, unmatched string) {
 	for _, v := range values {
 		v = strings.TrimSpace(v)
 		found := false
 		for _, src := range all {
-			if src.ID == v || strings.EqualFold(src.Name, v) || strings.EqualFold(src.Kind, v) {
+			if is(src, v) {
 				found = true
 				if !slices.Contains(ids, src.ID) {
 					ids = append(ids, src.ID)

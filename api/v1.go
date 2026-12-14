@@ -488,8 +488,8 @@ type tokenBody struct {
 	Kind      string `json:"kind"`
 	Principal string `json:"principal"`
 	SourceID  string `json:"source_id"`
-	// Sources limits a service or user token to these sources (ids, names
-	// or kinds, stored as the ids they name now).
+	// Sources limits a service or user token to these sources (ids or
+	// exact names, stored as ids).
 	Sources []string `json:"sources"`
 	Label   string   `json:"label"`
 }
@@ -545,8 +545,13 @@ func (s *server) createToken(w http.ResponseWriter, r *http.Request, c *caller) 
 		if kind != model.Service && kind != model.User {
 			return badRequest("only service and user tokens take sources")
 		}
-		if t.Sources, err = s.resolveSources(r.Context(), c, body.Sources); err != nil {
+		all, err := s.Engine.Store.ListSources(r.Context(), c.tenant)
+		if err != nil {
 			return err
+		}
+		var unmatched string
+		if t.Sources, unmatched = model.ExactSources(all, body.Sources); unmatched != "" {
+			return badRequest("no source with the id or exact name %q", unmatched)
 		}
 	}
 	tok, secret, err := s.Engine.Store.CreateToken(r.Context(), t)
