@@ -2,7 +2,7 @@
 
 Quarry is a permission-aware search service for AI agents: a lighter,
 self-hosted alternative to Onyx's knowledge layer. It syncs documents from
-your systems (folders, Slack, Google Drive, or anything that can push),
+your systems (folders, Slack, Google Drive, GitHub, or anything that can push),
 remembers who may read each one, and answers searches with only what the
 person asking may see. Agents reach it over HTTP, MCP, or OpenComputer's
 memory API.
