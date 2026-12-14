@@ -34,8 +34,16 @@ type Config struct {
 	HashDims                int
 	// EmbeddingsConcurrency is how many embedding requests run at once.
 	EmbeddingsConcurrency int
+	// QueryCacheSize is how many query embeddings are kept (0: none);
+	// QueryCacheTTL how long each is kept.
+	QueryCacheSize int
+	QueryCacheTTL  time.Duration
 
-	RequireBM25    bool
+	RequireBM25 bool
+	// Fusion and HybridAlpha: how hybrid search merges keyword and vector
+	// results (search.Fusion), and the vector weight in score fusion.
+	Fusion         string
+	HybridAlpha    float64
 	RerankProvider string
 	RerankKey      string
 	RerankModel    string
@@ -74,7 +82,7 @@ func FromEnv() (Config, error) {
 		name string
 		dst  *int
 		def  int
-	}{{"QUARRY_HASH_DIMS", &c.HashDims, 256}, {"QUARRY_EMBEDDINGS_CONCURRENCY", &c.EmbeddingsConcurrency, 4}, {"QUARRY_SYNC_WORKERS", &c.SyncWorkers, 2}, {"QUARRY_SEARCH_LOG_DAYS", &c.SearchLogDays, 0}}
+	}{{"QUARRY_HASH_DIMS", &c.HashDims, 256}, {"QUARRY_EMBEDDINGS_CONCURRENCY", &c.EmbeddingsConcurrency, 4}, {"QUARRY_QUERY_CACHE_SIZE", &c.QueryCacheSize, 2000}, {"QUARRY_SYNC_WORKERS", &c.SyncWorkers, 2}, {"QUARRY_SEARCH_LOG_DAYS", &c.SearchLogDays, 0}}
 	for _, i := range ints {
 		if *i.dst, err = intEnv(i.name, i.def); err != nil {
 			return c, err
@@ -106,6 +114,18 @@ func FromEnv() (Config, error) {
 	if c.MinSimilarity, err = floatEnv("QUARRY_MIN_SIMILARITY", 0); err != nil {
 		return c, err
 	}
+	ttl, err := intEnv("QUARRY_QUERY_CACHE_TTL_SECS", 3600)
+	if err != nil {
+		return c, err
+	}
+	if ttl < 0 || c.QueryCacheSize < 0 {
+		return c, fmt.Errorf("QUARRY_QUERY_CACHE_SIZE and QUARRY_QUERY_CACHE_TTL_SECS must be 0 or more")
+	}
+	c.QueryCacheTTL = time.Duration(ttl) * time.Second
+	c.Fusion = os.Getenv("QUARRY_FUSION")
+	if c.HybridAlpha, err = floatEnv("QUARRY_HYBRID_ALPHA", 0.5); err != nil {
+		return c, err
+	}
 	if c.RequireBM25, err = boolEnv("QUARRY_SEARCH_REQUIRE_BM25", false); err != nil {
 		return c, err
 	}
@@ -132,6 +152,9 @@ func (c Config) validate() error {
 	}
 	if c.MinSimilarity < 0 || c.MinSimilarity >= 1 {
 		return fmt.Errorf("QUARRY_MIN_SIMILARITY must be at least 0 and below 1")
+	}
+	if c.HybridAlpha <= 0 || c.HybridAlpha > 1 {
+		return fmt.Errorf("QUARRY_HYBRID_ALPHA must be above 0 and at most 1")
 	}
 	if c.AdminToken != "" && len(c.AdminToken) < 24 {
 		return fmt.Errorf("QUARRY_ADMIN_TOKEN must be at least 24 characters")

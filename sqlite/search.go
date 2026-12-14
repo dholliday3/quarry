@@ -17,8 +17,8 @@ import (
 func (db *DB) Name() string { return "sqlite (fts5 bm25 + exact vectors)" }
 
 // Search finds passages the caller may see: FTS5 BM25 for keywords, an exact
-// pass over the in-memory embeddings for vectors, fused by reciprocal rank
-// fusion, as the Postgres index does.
+// pass over the in-memory embeddings for vectors, fused as the query says
+// (search.Combine), as the Postgres index does.
 func (db *DB) Search(ctx context.Context, q search.Query) ([]search.Hit, error) {
 	if len(q.Tokens) == 0 || q.Limit <= 0 {
 		return nil, nil
@@ -53,7 +53,7 @@ func (db *DB) Search(ctx context.Context, q search.Query) ([]search.Hit, error) 
 	case search.Vector:
 		out = vec
 	default:
-		out = search.Fuse(kw, vec)
+		return search.Combine(q, kw, vec), nil
 	}
 	if len(out) > q.Limit {
 		out = out[:q.Limit]
@@ -127,6 +127,11 @@ func (db *DB) vectorSearch(ctx context.Context, q search.Query, n int) ([]search
 		if s, found := ok[c.PassageID]; found {
 			if !math.IsNaN(s) {
 				c.Score = s
+			}
+			// As Postgres does: a query with no real match pulls in no
+			// noise, and a zero vector matches nothing.
+			if math.IsNaN(c.Score) || math.IsInf(c.Score, 0) || c.Score < q.MinSimilarity {
+				continue
 			}
 			out = append(out, c)
 		}

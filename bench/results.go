@@ -35,19 +35,21 @@ type DatasetInfo struct {
 }
 
 type Setup struct {
-	Backend      string `json:"backend"`
-	Index        string `json:"index"`
-	Embedder     string `json:"embedder"` // hash or model
-	EmbedModel   string `json:"embed_model"`
-	Dims         int    `json:"dims"`
-	ContentMode  string `json:"content_mode"`
-	Concurrency  int    `json:"concurrency"`
-	Warmup       int    `json:"warmup"`
-	IndexWorkers int    `json:"index_workers"`
-	K            int    `json:"k"`
-	GoVersion    string `json:"go_version"`
-	CPUs         int    `json:"cpus"`
-	Host         string `json:"host"`
+	Backend      string  `json:"backend"`
+	Index        string  `json:"index"`
+	Embedder     string  `json:"embedder"` // hash or model
+	EmbedModel   string  `json:"embed_model"`
+	Fusion       string  `json:"fusion,omitempty"`
+	Alpha        float64 `json:"alpha,omitempty"`
+	Dims         int     `json:"dims"`
+	ContentMode  string  `json:"content_mode"`
+	Concurrency  int     `json:"concurrency"`
+	Warmup       int     `json:"warmup"`
+	IndexWorkers int     `json:"index_workers"`
+	K            int     `json:"k"`
+	GoVersion    string  `json:"go_version"`
+	CPUs         int     `json:"cpus"`
+	Host         string  `json:"host"`
 }
 
 type IndexResult struct {

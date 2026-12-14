@@ -5,7 +5,10 @@ package search
 
 import (
 	"context"
+	"fmt"
+	"math"
 	"sort"
+	"strings"
 )
 
 type Mode string
@@ -40,6 +43,38 @@ type Query struct {
 	Authors []string
 	Limit   int
 	Mode    Mode
+	// Fusion is how a hybrid search merges its keyword and vector lists:
+	// FuseScore (the default) or FuseRank. Alpha is the vector list's weight
+	// in FuseScore, above 0 and at most 1; 0 means DefaultAlpha. (A
+	// keyword-only search is Mode Keyword.)
+	Fusion Fusion
+	Alpha  float64
+}
+
+// Fusion names a way to merge a hybrid search's two lists.
+type Fusion string
+
+const (
+	// FuseScore scales each list's scores to 0..1 (min-max) and adds them,
+	// weighted by Alpha, as Onyx does. A passage a list did not return
+	// counts 0 there.
+	FuseScore Fusion = "score"
+	// FuseRank is reciprocal rank fusion: only positions count.
+	FuseRank Fusion = "rrf"
+)
+
+// DefaultAlpha weighs keyword and vector scores equally.
+const DefaultAlpha = 0.5
+
+// ParseFusion reads a fusion name; empty is FuseScore.
+func ParseFusion(s string) (Fusion, error) {
+	switch Fusion(strings.ToLower(strings.TrimSpace(s))) {
+	case "", FuseScore:
+		return FuseScore, nil
+	case FuseRank, "rank":
+		return FuseRank, nil
+	}
+	return "", fmt.Errorf("fusion must be score or rrf, not %q", s)
 }
 
 // Filtered reports whether the query has a date or author filter.
@@ -92,9 +127,19 @@ type Halves interface {
 	Vector(ctx context.Context, q Query) ([]Hit, error)
 }
 
-// Combine fuses a hybrid search's halves and cuts the result to q.Limit.
+// Combine fuses a hybrid search's halves, as q.Fusion says, and cuts the
+// result to q.Limit.
 func Combine(q Query, kw, vec []Hit) []Hit {
-	out := Fuse(kw, vec)
+	var out []Hit
+	if q.Fusion == FuseRank {
+		out = Fuse(kw, vec)
+	} else {
+		alpha := q.Alpha
+		if alpha <= 0 || alpha > 1 {
+			alpha = DefaultAlpha
+		}
+		out = FuseScores(kw, vec, alpha)
+	}
 	if len(out) > q.Limit {
 		out = out[:q.Limit]
 	}
@@ -119,6 +164,61 @@ func Fuse(lists ...[]Hit) []Hit {
 			}
 		}
 	}
+	out := make([]Hit, 0, len(scores))
+	for _, h := range scores {
+		out = append(out, *h)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Score != out[j].Score {
+			return out[i].Score > out[j].Score
+		}
+		return out[i].PassageID < out[j].PassageID
+	})
+	return out
+}
+
+// FuseScores merges a keyword list and a vector list by their scores, each
+// scaled to 0..1 within its own list (min-max), the vector list weighted by
+// alpha and the keyword list by 1-alpha. Scores within a list need only be
+// higher for better matches; BM25 and cosine similarity are not otherwise
+// comparable, which is what the scaling is for.
+func FuseScores(kw, vec []Hit, alpha float64) []Hit {
+	scores := map[int64]*Hit{}
+	add := func(list []Hit, weight float64) {
+		if len(list) == 0 {
+			return
+		}
+		// A non-finite score (pgvector's NaN for a zero vector) would make
+		// every scaled score NaN; such hits are left out.
+		finite := list[:0:0]
+		for _, h := range list {
+			if !math.IsNaN(h.Score) && !math.IsInf(h.Score, 0) {
+				finite = append(finite, h)
+			}
+		}
+		if len(finite) == 0 {
+			return
+		}
+		lo, hi := finite[0].Score, finite[0].Score
+		for _, h := range finite {
+			lo, hi = min(lo, h.Score), max(hi, h.Score)
+		}
+		for _, h := range finite {
+			norm := 1.0
+			if hi > lo {
+				norm = (h.Score - lo) / (hi - lo)
+			}
+			if cur, ok := scores[h.PassageID]; ok {
+				cur.Score += weight * norm
+			} else {
+				h := h
+				h.Score = weight * norm
+				scores[h.PassageID] = &h
+			}
+		}
+	}
+	add(kw, 1-alpha)
+	add(vec, alpha)
 	out := make([]Hit, 0, len(scores))
 	for _, h := range scores {
 		out = append(out, *h)

@@ -56,6 +56,9 @@ type Config struct {
 	Keep bool
 
 	Embedder embed.Embedder
+	// Fusion and Alpha set the engine's hybrid merging (search.Query).
+	Fusion search.Fusion
+	Alpha  float64
 	// EmbedderKind is "hash" or "model", for gates.
 	EmbedderKind string
 
@@ -245,7 +248,7 @@ func Run(ctx context.Context, cfg Config) (*Results, error) {
 	r.res = &Results{
 		Label: cfg.Label, StartedAt: time.Now().UTC(),
 		Dataset: DatasetInfo{Name: r.ds.Name, Kind: r.ds.Kind, Docs: r.ds.N, Queries: len(r.ds.Queries), Synth: cfg.Synth},
-		Setup: Setup{Backend: cfg.Backend, Embedder: cfg.EmbedderKind, EmbedModel: cfg.Embedder.Model(),
+		Setup: Setup{Backend: cfg.Backend, Embedder: cfg.EmbedderKind, EmbedModel: cfg.Embedder.Model(), Fusion: string(cfg.Fusion), Alpha: cfg.Alpha,
 			ContentMode: string(cfg.ContentMode), Concurrency: cfg.Concurrency, Warmup: cfg.Warmup,
 			IndexWorkers: cfg.IndexWorkers, K: cfg.K, GoVersion: runtime.Version(), CPUs: runtime.NumCPU(), Host: host},
 	}
@@ -323,7 +326,7 @@ func (r *runner) open(ctx context.Context, dbURL string) error {
 		return fmt.Errorf("postgres search: %w", err)
 	}
 	r.res.Setup.Index = index.Name()
-	r.eng = &engine.Engine{Store: st, Index: index, Embedder: cfg.Embedder, Log: cfg.Log, LiveFetch: r.liveFetch}
+	r.eng = &engine.Engine{Store: st, Index: index, Embedder: cfg.Embedder, Log: cfg.Log, LiveFetch: r.liveFetch, Fusion: cfg.Fusion, HybridAlpha: cfg.Alpha}
 	r.src, err = st.CreateSource(ctx, model.Source{TenantID: Tenant, Kind: "push", Name: "bench", ContentMode: cfg.ContentMode})
 	return err
 }
@@ -356,7 +359,7 @@ func (r *runner) openSQLite(ctx context.Context) (func(), error) {
 		return cleanup, err
 	}
 	r.res.Setup.Index = db.Name()
-	r.eng = &engine.Engine{Store: db, Index: db, Embedder: cfg.Embedder, Log: cfg.Log, LiveFetch: r.liveFetch}
+	r.eng = &engine.Engine{Store: db, Index: db, Embedder: cfg.Embedder, Log: cfg.Log, LiveFetch: r.liveFetch, Fusion: cfg.Fusion, HybridAlpha: cfg.Alpha}
 	r.src, err = db.CreateSource(ctx, model.Source{TenantID: Tenant, Kind: "push", Name: "bench", ContentMode: cfg.ContentMode})
 	return cleanup, err
 }

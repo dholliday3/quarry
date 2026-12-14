@@ -89,6 +89,8 @@ type runFlags struct {
 	hashDims                               int
 	embedURL, embedModel, embedKey         string
 	queryDelay                             time.Duration
+	fusion                                 string
+	alpha                                  float64
 	embedConcurrency                       int
 	embedCache                             string
 	queryPrefix, passagePrefix             string
@@ -123,6 +125,8 @@ func parseRun(args []string, stderr io.Writer) (*runFlags, *flag.FlagSet, error)
 	fs.StringVar(&f.embedURL, "embed-url", env("QUARRY_BENCH_EMBED_URL", ""), "embeddings base url; POST {url}/embeddings (QUARRY_BENCH_EMBED_URL)")
 	fs.StringVar(&f.embedModel, "embed-model", env("QUARRY_BENCH_EMBED_MODEL", ""), "embedding model name (QUARRY_BENCH_EMBED_MODEL)")
 	fs.IntVar(&f.embedConcurrency, "embed-concurrency", embed.DefaultConcurrency, "embedding requests in flight at once, per indexing worker")
+	fs.StringVar(&f.fusion, "fusion", "score", "how hybrid search merges its lists: score (min-max scaled scores, as Onyx) or rrf (ranks)")
+	fs.Float64Var(&f.alpha, "alpha", search.DefaultAlpha, "vector weight in score fusion, 0 to 1")
 	fs.DurationVar(&f.queryDelay, "query-embed-delay", 0, "add this delay to every query embedding, to stand in for a remote model's round trip")
 	fs.StringVar(&f.embedKey, "embed-key", "", "embeddings API key (default QUARRY_BENCH_EMBED_KEY)")
 	fs.StringVar(&f.embedCache, "embed-cache", "", "folder that keeps model vectors between runs (openai embedder only)")
@@ -268,10 +272,17 @@ func runBench(ctx context.Context, args []string, stdout, stderr io.Writer) (int
 	if err != nil {
 		return exitError, err
 	}
+	fusion, err := search.ParseFusion(f.fusion)
+	if err != nil {
+		return exitError, err
+	}
+	if f.alpha <= 0 || f.alpha > 1 {
+		return exitError, errors.New("-alpha must be above 0 and at most 1")
+	}
 	cfg := bench.Config{
 		Label: f.label, Dataset: ds, Synth: synth,
 		Backend: f.backend, PGURL: f.pgURL, Isolate: f.isolate, SQLitePath: f.sqlitePath, RequireBM25: f.requireBM25, Keep: f.keep,
-		Embedder: emb, EmbedderKind: kind, ContentMode: cm, Modes: modes, K: f.k,
+		Embedder: emb, EmbedderKind: kind, ContentMode: cm, Modes: modes, K: f.k, Fusion: fusion, Alpha: f.alpha,
 		Concurrency: f.concurrency, Warmup: f.warmup, IndexWorkers: f.workers, IndexBatch: f.batch, Vacuum: f.vacuum,
 		PermQueries: f.permQueries, ContentCompare: f.contentCompare, FetchDelay: f.fetchDelay, Gates: gates,
 		Log: slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelWarn})),
