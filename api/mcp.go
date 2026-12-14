@@ -46,9 +46,10 @@ func (s *server) mcpHandler() http.Handler {
 		InputSchema: &jsonschema.Schema{
 			Type: "object",
 			Properties: map[string]*jsonschema.Schema{
-				"query": {Type: "string", Description: "What to look for, in natural language or keywords."},
-				"limit": {Type: "integer", Description: "How many documents to return (1 to 50, default 10).", Minimum: new(float64(1)), Maximum: new(float64(engine.MaxLimit))},
-				"mode":  {Type: "string", Description: "hybrid (default), keyword or vector.", Enum: []any{"hybrid", "keyword", "vector"}},
+				"query":  {Type: "string", Description: "What to look for, in natural language or keywords."},
+				"limit":  {Type: "integer", Description: "How many documents to return (1 to 50, default 10).", Minimum: new(float64(1)), Maximum: new(float64(engine.MaxLimit))},
+				"mode":   {Type: "string", Description: "hybrid (default), keyword or vector.", Enum: []any{"hybrid", "keyword", "vector"}},
+				"assist": {Type: "boolean", Description: "Ask a language model to rephrase the question and pick the results that answer it. Slower (seconds) and costs model tokens; use for hard or vague questions. Works only if the server has a model set up."},
 				"sources": {Type: "array", Items: &jsonschema.Schema{Type: "string"},
 					Description: "Only search these sources: source names, kinds (slack, google_drive, files) or ids."},
 				"updated_after":  {Type: "string", Description: "Only documents updated at or after this RFC 3339 time or date (2026-12-01). Documents with no known date are left out."},
@@ -131,10 +132,12 @@ type searchArgs struct {
 	UpdatedBefore string   `json:"updated_before,omitempty"`
 	Authors       []string `json:"authors,omitempty"`
 	RecencyBoost  float64  `json:"recency_boost,omitempty"`
+	Assist        bool     `json:"assist,omitempty"`
 }
 
 type searchOutput struct {
-	Results []engine.Result `json:"results"`
+	Results []engine.Result    `json:"results"`
+	Assist  *engine.AssistInfo `json:"assist,omitempty"`
 }
 
 func (s *server) mcpSearch(ctx context.Context, req *mcp.CallToolRequest, args searchArgs) (*mcp.CallToolResult, searchOutput, error) {
@@ -146,7 +149,11 @@ func (s *server) mcpSearch(ctx context.Context, req *mcp.CallToolRequest, args s
 	if err != nil {
 		return nil, out, err
 	}
-	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: searchText(out.Results)}}}, out, nil
+	text := searchText(out.Results)
+	if a := out.Assist; a != nil {
+		text = fmt.Sprintf("Assisted by %s: %d ms, %d model calls, %d tokens in, %d out.", a.Model, a.Millis, a.ModelCalls, a.PromptTokens, a.CompletionTokens) + "\n\n" + text
+	}
+	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}, out, nil
 }
 
 // toolSearch runs the search tool for MCP and /oc/memory. Its errors are
@@ -171,6 +178,18 @@ func (s *server) toolSearch(ctx context.Context, c *caller, via string, args sea
 	ctx, cancel := context.WithTimeout(ctx, defaultTimeout)
 	defer cancel()
 	start := time.Now()
+	if args.Assist {
+		results, info, err := s.Engine.AssistedSearch(ctx, c.tenant, c.principal, req)
+		if errors.Is(err, engine.ErrAssistOff) {
+			return searchOutput{}, err
+		}
+		if err != nil {
+			s.Log.Error("search tool failed", "error", err)
+			return searchOutput{}, errToolInternal
+		}
+		s.logSearch(c, via, req, len(results), start)
+		return searchOutput{Results: results, Assist: &info}, nil
+	}
 	results, err := s.Engine.Search(ctx, c.tenant, c.principal, req)
 	if err != nil {
 		s.Log.Error("search tool failed", "error", err)

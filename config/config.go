@@ -42,14 +42,17 @@ type Config struct {
 	RequireBM25 bool
 	// Fusion and HybridAlpha: how hybrid search merges keyword and vector
 	// results (search.Fusion), and the vector weight in score fusion.
-	Fusion         string
-	HybridAlpha    float64
-	RerankProvider string
-	RerankKey      string
-	RerankModel    string
-	RerankURL      string
-	SyncInterval   time.Duration
-	SyncWorkers    int
+	Fusion      string
+	HybridAlpha float64
+	// AssistURL, AssistModel and AssistKey set the chat model (any
+	// OpenAI-compatible endpoint) for LLM-assisted search.
+	AssistURL, AssistModel, AssistKey string
+	RerankProvider                    string
+	RerankKey                         string
+	RerankModel                       string
+	RerankURL                         string
+	SyncInterval                      time.Duration
+	SyncWorkers                       int
 	// SearchLogDays keeps each search this many days; 0 (the default)
 	// keeps no log and deletes any kept before.
 	SearchLogDays     int
@@ -72,6 +75,9 @@ func FromEnv() (Config, error) {
 		EmbeddingsQueryPrefix:   os.Getenv("QUARRY_EMBEDDINGS_QUERY_PREFIX"),
 		EmbeddingsPassagePrefix: os.Getenv("QUARRY_EMBEDDINGS_PASSAGE_PREFIX"),
 		RerankProvider:          os.Getenv("QUARRY_RERANK_PROVIDER"),
+		AssistURL:               strings.TrimSpace(os.Getenv("QUARRY_ASSIST_URL")),
+		AssistModel:             strings.TrimSpace(os.Getenv("QUARRY_ASSIST_MODEL")),
+		AssistKey:               os.Getenv("QUARRY_ASSIST_KEY"),
 		RerankKey:               os.Getenv("QUARRY_RERANK_KEY"),
 		RerankModel:             os.Getenv("QUARRY_RERANK_MODEL"),
 		RerankURL:               os.Getenv("QUARRY_RERANK_URL"),
@@ -136,6 +142,9 @@ func FromEnv() (Config, error) {
 }
 
 func (c Config) validate() error {
+	if (c.AssistURL == "") != (c.AssistModel == "") {
+		return fmt.Errorf("set both QUARRY_ASSIST_URL and QUARRY_ASSIST_MODEL, or neither")
+	}
 	if c.EmbeddingsConcurrency < 1 {
 		return fmt.Errorf("QUARRY_EMBEDDINGS_CONCURRENCY must be 1 or more")
 	}
