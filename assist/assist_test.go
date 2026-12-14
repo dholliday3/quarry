@@ -3,6 +3,7 @@ package assist
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -74,5 +75,33 @@ func TestModelErrors(t *testing.T) {
 	c, _ = fakeModel(t, 200, "I can't help with that.")
 	if _, _, err := c.Pick(context.Background(), "q", []Doc{{"A", "a"}}); err == nil {
 		t.Error("a reply without JSON should fail")
+	}
+}
+
+func TestEmptyReplyGivesTheStopReason(t *testing.T) {
+	for _, tc := range []struct {
+		choice map[string]any
+		want   string
+	}{
+		{map[string]any{"message": map[string]any{"content": ""}, "finish_reason": "content_filter"},
+			"assist model sent an empty reply (finish reason: content_filter)"},
+		{map[string]any{"message": map[string]any{"content": "  ", "refusal": "I can't help with documents about osprey"}, "finish_reason": "stop"},
+			"assist model sent an empty reply (finish reason: stop), with a refusal"},
+		{map[string]any{"message": map[string]any{"content": nil}},
+			"assist model sent an empty reply (finish reason: none given)"},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			json.NewEncoder(w).Encode(map[string]any{"choices": []any{tc.choice}, "usage": map[string]any{"prompt_tokens": 9}})
+		}))
+		c := &Client{BaseURL: srv.URL, Model: "m"}
+		_, u, err := c.Rewrite(context.Background(), "q")
+		srv.Close()
+		var empty *EmptyReplyError
+		if !errors.As(err, &empty) || err.Error() != tc.want || u.Calls != 1 || u.PromptTokens != 9 {
+			t.Errorf("%v: err %v, usage %+v", tc.choice, err, u)
+		}
+		if err != nil && strings.Contains(err.Error(), "osprey") {
+			t.Errorf("refusal text leaked: %v", err)
+		}
 	}
 }

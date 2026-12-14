@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -96,7 +97,7 @@ func (e *Engine) AssistedSearch(ctx context.Context, tenantID string, p acl.Prin
 		}
 		// Logged without the model's words, which can quote documents.
 		e.Log.Warn("assisted search: rewriting the question failed; searching it as asked", "error", err)
-		info.Error = "rewrite failed"
+		info.Error = "rewrite failed" + failureDetail(err)
 	}
 	info.Queries = queries
 
@@ -148,7 +149,7 @@ func (e *Engine) AssistedSearch(ctx context.Context, tenantID string, p acl.Prin
 		if info.Error != "" {
 			info.Error += "; "
 		}
-		info.Error += "pick failed"
+		info.Error += "pick failed" + failureDetail(err)
 	default:
 		// The picks come first; the rest keep their merged order below
 		// them, so a pick that misses something doesn't cost recall.
@@ -172,6 +173,16 @@ func (e *Engine) AssistedSearch(ctx context.Context, tenantID string, p acl.Prin
 	info.ModelCalls, info.PromptTokens, info.CompletionTokens = usage.Calls, usage.PromptTokens, usage.CompletionTokens
 	info.Millis = time.Since(start).Milliseconds()
 	return out, info, nil
+}
+
+// failureDetail says why a model step failed when the model's own reply
+// shows it, as for an empty reply and its stop reason.
+func failureDetail(err error) string {
+	var empty *assist.EmptyReplyError
+	if errors.As(err, &empty) {
+		return ": " + strings.TrimPrefix(empty.Error(), "assist model ")
+	}
+	return ""
 }
 
 // fuseResults merges result lists by reciprocal rank, one entry per

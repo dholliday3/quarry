@@ -174,7 +174,9 @@ func (c *Client) chat(ctx context.Context, system, user string) (string, Usage, 
 		Choices []struct {
 			Message struct {
 				Content string `json:"content"`
+				Refusal string `json:"refusal"`
 			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
 		Usage struct {
 			PromptTokens     int `json:"prompt_tokens"`
@@ -188,7 +190,32 @@ func (c *Client) chat(ctx context.Context, system, user string) (string, Usage, 
 	if len(parsed.Choices) == 0 {
 		return "", u, errors.New("assist model returned no answer")
 	}
-	return parsed.Choices[0].Message.Content, u, nil
+	ch := parsed.Choices[0]
+	if strings.TrimSpace(ch.Message.Content) == "" {
+		return "", u, &EmptyReplyError{FinishReason: ch.FinishReason, Refused: ch.Message.Refusal != ""}
+	}
+	return ch.Message.Content, u, nil
+}
+
+// EmptyReplyError is a model reply with no text. FinishReason is the
+// model's own stop reason (such as "stop", "length" or "content_filter");
+// Refused says the reply carried a refusal. The refusal's words are left
+// out, as they can quote the documents in the prompt.
+type EmptyReplyError struct {
+	FinishReason string
+	Refused      bool
+}
+
+func (e *EmptyReplyError) Error() string {
+	r := e.FinishReason
+	if r == "" {
+		r = "none given"
+	}
+	msg := "assist model sent an empty reply (finish reason: " + clip(r, 40) + ")"
+	if e.Refused {
+		msg += ", with a refusal"
+	}
+	return msg
 }
 
 // decodeJSON reads the first JSON object in a reply, which models sometimes

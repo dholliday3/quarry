@@ -26,6 +26,7 @@ type chatModel struct {
 	failPick    bool
 	slowRewrite time.Duration
 	pickReply   string
+	emptyPick   bool
 }
 
 func (m *chatModel) serve(w http.ResponseWriter, r *http.Request) {
@@ -44,6 +45,12 @@ func (m *chatModel) serve(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		}
+	}
+	if strings.Contains(body.Messages[0].Content, "Pick") && m.emptyPick {
+		json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{"message": map[string]any{"content": ""}, "finish_reason": "content_filter"}},
+		})
+		return
 	}
 	if strings.Contains(body.Messages[0].Content, "Pick") && m.pickReply != "" {
 		reply = m.pickReply
@@ -119,6 +126,14 @@ func TestAssistedSearch(t *testing.T) {
 	if len(rs) == 0 || !strings.Contains(info.Error, "pick failed") {
 		t.Errorf("missing list: %q %+v", titles(rs), info)
 	}
+
+	// An empty reply says why, from the model's stop reason.
+	m.pickReply, m.emptyPick = "", true
+	rs, info, _ = e.AssistedSearch(context.Background(), testenv.Tenant, p, engine.Request{Query: "travel", Limit: 5})
+	if len(rs) == 0 || info.Error != "pick failed: sent an empty reply (finish reason: content_filter)" {
+		t.Errorf("empty reply: %q %+v", titles(rs), info)
+	}
+	m.emptyPick = false
 
 	// A model that hangs on the rewrite still leaves time for results.
 	defer engine.SetAssistTimeouts(200*time.Millisecond, 200*time.Millisecond)()
