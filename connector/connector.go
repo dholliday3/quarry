@@ -7,6 +7,7 @@
 package connector
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -173,4 +174,22 @@ func (e Env) Endpoint(configured, vendor string) (string, error) {
 		return "", fmt.Errorf("custom endpoint %q is not allowed; set QUARRY_ALLOW_CUSTOM_ENDPOINTS for tests or proxies", configured)
 	}
 	return configured, nil
+}
+
+// DecodeConfig reads a source's config into v, refusing keys v does not
+// have: a misspelt setting must not quietly fall back to a default, which
+// is often the widest one (every repository, every channel, public).
+func DecodeConfig(config json.RawMessage, v any) error {
+	if len(config) == 0 {
+		config = json.RawMessage("{}")
+	}
+	dec := json.NewDecoder(bytes.NewReader(config))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	if dec.More() {
+		return errors.New("config holds more than one JSON value")
+	}
+	return nil
 }

@@ -294,6 +294,7 @@ func TestConfig(t *testing.T) {
 		"all_users, no admin": {"service_account": sa, "all_users": true},
 		"no credentials":      {"users": []string{"a@acme.com"}},
 		"not a key":           {"service_account": map[string]any{"type": "authorized_user"}, "users": []string{"a@acme.com"}},
+		"misspelt key":        {"service_account": sa, "user": []string{"a@acme.com"}, "all_users": true, "admin": "admin@acme.com"},
 	} {
 		if err := ok("drive", cfg, strict); err == nil {
 			t.Errorf("%s should be refused", name)
@@ -304,6 +305,9 @@ func TestConfig(t *testing.T) {
 	}
 	if err := ok("groups", map[string]any{"access_token": "x", "admin": "a@acme.com"}, strict); err == nil {
 		t.Error("groups with an access token should be refused")
+	}
+	if err := ok("groups", map[string]any{"service_account": sa, "admin": "admin@acme.com", "costumer": "C123"}, strict); err == nil {
+		t.Error("groups with a misspelt key should be refused")
 	}
 }
 

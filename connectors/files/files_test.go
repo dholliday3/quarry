@@ -312,7 +312,9 @@ func TestLargeFoldersSpanBatchesAndBigFilesAreSkipped(t *testing.T) {
 
 func TestBadConfig(t *testing.T) {
 	root := t.TempDir()
-	for _, cfg := range []string{`{}`, `{"path": ""}`, `{"path": ".", "acl": []}`, `{"path": 3}`} {
+	for _, cfg := range []string{`{}`, `{"path": ""}`, `{"path": ".", "acl": []}`, `{"path": 3}`,
+		// A misspelt key would otherwise leave the files public.
+		`{"path": ".", "acls": ["user:boss@acme.com"]}`} {
 		if _, err := New(json.RawMessage(cfg), connector.Env{FilesRoot: root}); err == nil {
 			t.Errorf("config %s should be refused", cfg)
 		}

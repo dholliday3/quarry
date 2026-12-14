@@ -35,6 +35,7 @@ type Groups struct {
 }
 
 type groupsConfig struct {
+	authConfig
 	Admin    string `json:"admin"`
 	Customer string `json:"customer"`
 }
@@ -42,10 +43,10 @@ type groupsConfig struct {
 // NewGroups is the google_groups Factory.
 func NewGroups(config json.RawMessage, env connector.Env) (connector.Connector, error) {
 	var cfg groupsConfig
-	if err := json.Unmarshal(config, &cfg); err != nil {
+	if err := connector.DecodeConfig(config, &cfg); err != nil {
 		return nil, fmt.Errorf("google_groups source config: %w", err)
 	}
-	a, err := newAuth(config, env, GroupsScope)
+	a, err := newAuth(cfg.authConfig, env, GroupsScope)
 	if err != nil {
 		return nil, fmt.Errorf("google_groups source config: %w", err)
 	}

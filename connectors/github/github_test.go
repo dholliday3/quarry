@@ -282,6 +282,8 @@ func TestConfigIsChecked(t *testing.T) {
 		`{"token": "t", "owner": "acme", "reconcile_hours": -1}`,
 		`{"token": "t", "owner": "acme", "repos": [" "]}`,
 		`{"token": "t", "owner": "acme", "api_url": "https://evil.example/"}`,
+		// A misspelt key would otherwise mean every repository.
+		`{"token": "t", "owner": "acme", "repo": ["api"]}`,
 	} {
 		if _, err := New(json.RawMessage(cfg), connector.Env{}); err == nil {
 			t.Errorf("accepted %s", cfg)

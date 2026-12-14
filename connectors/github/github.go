@@ -138,7 +138,7 @@ const (
 // New is the github Factory.
 func New(config json.RawMessage, env connector.Env) (connector.Connector, error) {
 	var cfg Config
-	if err := json.Unmarshal(config, &cfg); err != nil {
+	if err := connector.DecodeConfig(config, &cfg); err != nil {
 		return nil, fmt.Errorf("github source config: %w", err)
 	}
 	cfg.Owner = strings.TrimSpace(cfg.Owner)

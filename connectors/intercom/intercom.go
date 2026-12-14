@@ -125,10 +125,7 @@ var maxCarry = 5000
 // New is the intercom Factory.
 func New(config json.RawMessage, env connector.Env) (connector.Connector, error) {
 	var cfg Config
-	// A misspelt setting must not quietly fall back to a wider default.
-	dec := json.NewDecoder(bytes.NewReader(config))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&cfg); err != nil {
+	if err := connector.DecodeConfig(config, &cfg); err != nil {
 		return nil, fmt.Errorf("intercom source config: %w", err)
 	}
 	if strings.TrimSpace(cfg.Token) == "" {

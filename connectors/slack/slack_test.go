@@ -174,7 +174,9 @@ func TestConfig(t *testing.T) {
 			t.Errorf("%s: %v", cfg, err)
 		}
 	}
-	for _, cfg := range []string{`{}`, `{"token":""}`, `{"token":"x","max_history_days":0}`, `{"token":"x","lookback_days":-1}`} {
+	for _, cfg := range []string{`{}`, `{"token":""}`, `{"token":"x","max_history_days":0}`, `{"token":"x","lookback_days":-1}`,
+		// A misspelt key would otherwise mean every channel.
+		`{"token":"x","channel":["general"]}`} {
 		if _, err := New(json.RawMessage(cfg), connector.Env{}); err == nil {
 			t.Errorf("%s should be refused", cfg)
 		}

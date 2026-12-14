@@ -79,7 +79,7 @@ type Connector struct {
 // New is the slack Factory.
 func New(config json.RawMessage, env connector.Env) (connector.Connector, error) {
 	var cfg Config
-	if err := json.Unmarshal(config, &cfg); err != nil {
+	if err := connector.DecodeConfig(config, &cfg); err != nil {
 		return nil, fmt.Errorf("slack source config: %w", err)
 	}
 	if strings.TrimSpace(cfg.Token) == "" {
