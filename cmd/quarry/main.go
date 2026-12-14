@@ -97,7 +97,8 @@ func open(ctx context.Context) (*app, error) {
 	var emb embed.Embedder = embed.Hash{Dims: cfg.HashDims, MinSim: hashMin}
 	if cfg.EmbeddingsURL != "" {
 		emb = &embed.OpenAI{BaseURL: cfg.EmbeddingsURL, Name: cfg.EmbeddingsModel, APIKey: cfg.EmbeddingsKey,
-			QueryPrefix: cfg.EmbeddingsQueryPrefix, PassagePrefix: cfg.EmbeddingsPassagePrefix, MinSim: cfg.MinSimilarity}
+			QueryPrefix: cfg.EmbeddingsQueryPrefix, PassagePrefix: cfg.EmbeddingsPassagePrefix, MinSim: cfg.MinSimilarity,
+			Concurrency: cfg.EmbeddingsConcurrency}
 	} else {
 		log.Warn("no embedding model set; using the offline hashing embedder, which finds shared words, not meaning")
 	}

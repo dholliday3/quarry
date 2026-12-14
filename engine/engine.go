@@ -522,27 +522,29 @@ func (e *Engine) Search(ctx context.Context, tenantID string, p acl.Principal, r
 	if strings.TrimSpace(r.Query) == "" {
 		return []Result{}, nil
 	}
-	if r.Mode != search.Keyword {
-		v, err := e.Embedder.EmbedQuery(ctx, r.Query)
-		switch {
-		case err == nil:
-			q.Vector = v
-		case r.Mode == search.Hybrid && ctx.Err() == nil:
-			e.Log.Warn("query embedding failed; using keyword results only", "error", err)
-			q.Mode = search.Keyword
-		default:
-			return nil, fmt.Errorf("embed query: %w", err)
-		}
-	}
 	// Enough passages that several per document still fill the page.
 	q.Limit = r.Limit * 3
 	if e.Reranker != nil {
 		q.Limit = max(q.Limit, rerankCandidate)
 	}
+	halves, split := e.Index.(search.Halves)
+	split = split && q.Mode == search.Hybrid
+	if q.Mode != search.Keyword && !split {
+		v, err := e.Embedder.EmbedQuery(ctx, r.Query)
+		if err = e.useVector(ctx, &q, v, err); err != nil {
+			return nil, err
+		}
+	}
 	page := q.Limit
 	prev := -1
-	for {
-		hits, err := e.Index.Search(ctx, q)
+	for first := true; ; first = false {
+		var hits []search.Hit
+		var err error
+		if first && split {
+			hits, err = e.searchWhileEmbedding(ctx, halves, &q)
+		} else {
+			hits, err = e.Index.Search(ctx, q)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -566,6 +568,55 @@ func (e *Engine) Search(ctx context.Context, tenantID string, p acl.Principal, r
 		// One long document filled the list; look further for the others.
 		q.Limit = min(q.Limit*4, maxCandidates)
 	}
+}
+
+// useVector sets the query's embedding, or falls back to keywords when a
+// hybrid search's embedding failed.
+func (e *Engine) useVector(ctx context.Context, q *search.Query, v []float32, err error) error {
+	switch {
+	case err == nil:
+		q.Vector = v
+	case q.Mode == search.Hybrid && ctx.Err() == nil:
+		e.Log.Warn("query embedding failed; using keyword results only", "error", err)
+		q.Mode = search.Keyword
+	default:
+		return fmt.Errorf("embed query: %w", err)
+	}
+	return nil
+}
+
+// searchWhileEmbedding runs a hybrid search's keyword half while the query
+// is embedded, then its vector half, so the embedding's round trip (often
+// the slowest part of a search) overlaps the keyword search.
+func (e *Engine) searchWhileEmbedding(ctx context.Context, halves search.Halves, q *search.Query) ([]search.Hit, error) {
+	type embedded struct {
+		v   []float32
+		err error
+	}
+	ch := make(chan embedded, 1)
+	go func() {
+		v, err := e.Embedder.EmbedQuery(ctx, q.Text)
+		ch <- embedded{v, err}
+	}()
+	kw, kwErr := halves.Keyword(ctx, *q)
+	got := <-ch
+	if err := e.useVector(ctx, q, got.v, got.err); err != nil {
+		return nil, err
+	}
+	if kwErr != nil {
+		return nil, kwErr
+	}
+	if q.Mode == search.Keyword {
+		if len(kw) > q.Limit {
+			kw = kw[:q.Limit]
+		}
+		return kw, nil
+	}
+	vec, err := halves.Vector(ctx, *q)
+	if err != nil {
+		return nil, err
+	}
+	return search.Combine(*q, kw, vec), nil
 }
 
 // maxCandidates caps how many passages one search asks the index for.
