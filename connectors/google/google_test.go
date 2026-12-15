@@ -88,8 +88,9 @@ func TestDriveAndGroupsWithPermissionsAndChanges(t *testing.T) {
 	s := conformance.NewSink()
 
 	st, dcur, batches := s.Run(t, drive, "drive", "")
-	// Two pages for each user.
-	if batches != 4 || s.Count() != 4 {
+	// Two pages for each user, then a first prune listing them again (ids
+	// and permissions only) over as many batches.
+	if batches != 8 || s.Count() != 4 {
 		t.Fatalf("%d batches, %d documents (the folder is skipped): %+v", batches, s.Count(), st)
 	}
 	for word, want := range map[string]string{

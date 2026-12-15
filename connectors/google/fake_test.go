@@ -122,6 +122,15 @@ type fakeGoogle struct {
 	staticUser  string
 	// calls counts API requests by path; guarded by mu.
 	calls map[string]int
+	// failFiles, when set, answers a files.list as who with the status it
+	// returns, if not 0.
+	failFiles func(who string, r *http.Request) int
+}
+
+// pruneListing says whether a files.list is a prune's: it asks for no
+// content links.
+func pruneListing(r *http.Request) bool {
+	return !strings.Contains(r.URL.Query().Get("fields"), "webViewLink")
 }
 
 func newFakeGoogle(t *testing.T, w func() *gWorld) *fakeGoogle {
@@ -302,6 +311,15 @@ func (f *fakeGoogle) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, resp)
 	case p == "drive/v3/files":
+		if f.failFiles != nil {
+			if code := f.failFiles(who, r); code != 0 {
+				apiError(w, code)
+				return
+			}
+		}
+		if pruneListing(r) {
+			f.calls["prune "+who]++
+		}
 		var out []map[string]any
 		for _, file := range wd.Files {
 			if !file.Trashed && file.visible(who) {

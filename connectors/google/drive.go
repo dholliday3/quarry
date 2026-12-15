@@ -2,6 +2,7 @@ package google
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,18 +38,34 @@ const DriveKind = "google_drive"
 //
 // Config, besides the shared keys:
 //
-//	{"users": ["ana@acme.com"], "all_users": false, "admin": "admin@acme.com"}
+//	{"users": ["ana@acme.com"], "all_users": false, "admin": "admin@acme.com",
+//	 "prune_hours": 24}
 //
 // admin is the account the user list is read as, needed for all_users.
 //
 // A user's first crawl reads every file they can open, a page per batch;
 // after it, their Changes feed drives incremental sync. A file is deleted
 // when it is trashed, or when no crawled user can open it any more.
+//
+// The Changes feed does not report everything: files a user lost with a
+// shared drive are not listed one by one, and files only a user no longer
+// crawled could see are never mentioned again. So every prune_hours (24 by
+// default; 0 means every run), after a run's crawls and changes, a prune
+// lists every crawled user's files again, ids and permissions only, a page
+// per batch: each file's ACL is refreshed (SetACL, no content is read), and
+// once every user's listing has ended, files no crawled user listed are
+// removed (Retain). A listing that fails for any user removes nothing; the
+// prune is tried again within the hour.
 type Drive struct {
 	auth  *auth
 	cfg   driveConfig
 	users []string
 	now   func() time.Time
+	// prune is how often every user's files are listed again.
+	prune time.Duration
+	// pruning is the prune in progress: what it has listed, kept in memory
+	// between the batches of one run, never in the cursor.
+	pruning *pruneRun
 
 	mu       sync.Mutex
 	services map[string]*drive.Service
@@ -65,9 +82,28 @@ const subjectsTTL = 10 * time.Minute
 
 type driveConfig struct {
 	authConfig
-	Users    []string `json:"users"`
-	AllUsers bool     `json:"all_users"`
-	Admin    string   `json:"admin"`
+	Users      []string `json:"users"`
+	AllUsers   bool     `json:"all_users"`
+	Admin      string   `json:"admin"`
+	PruneHours *int     `json:"prune_hours"`
+}
+
+// DefaultDrivePruneHours is how often a Drive source prunes when neither it
+// nor the server says (connectors.google_drive.prune_hours).
+const DefaultDrivePruneHours = 24
+
+// pruneFields is what a prune lists of each file: enough to know it is
+// there and who may read it, nothing to read its content by.
+const pruneFields = "nextPageToken,files(id,mimeType,trashed,owners(emailAddress),permissions(type,emailAddress,domain,allowFileDiscovery))"
+
+// pruneRun is what a prune has listed so far.
+type pruneRun struct {
+	id      string
+	listing *connector.Listing
+	// fromPerms are the files whose ACL came from their permissions; a
+	// file without readable permissions gets the first lister's.
+	fromPerms map[string]bool
+	acled     map[string]bool
 }
 
 const fileFields = "id,name,mimeType,modifiedTime,webViewLink,size,trashed,owners(emailAddress,displayName),permissions(type,emailAddress,domain,allowFileDiscovery)"
@@ -89,6 +125,9 @@ func NewDrive(config json.RawMessage, env connector.Env) (connector.Connector, e
 		return nil, errors.New("google_drive source config: all_users needs a service_account")
 	}
 	d := &Drive{auth: a, cfg: cfg, now: time.Now, services: map[string]*drive.Service{}}
+	if d.prune, err = env.PruneEvery(DriveKind, cfg.PruneHours, nil, DefaultDrivePruneHours); err != nil {
+		return nil, fmt.Errorf("google_drive source config: %w", err)
+	}
 	for _, u := range cfg.Users {
 		if u = acl.NormalizeEmail(u); u != "" {
 			d.users = append(d.users, u)
@@ -412,6 +451,17 @@ type driveCursor struct {
 	Page string `json:"page,omitempty"`
 	// Start is the Changes token taken before the current crawl began.
 	Start string `json:"start,omitempty"`
+
+	// Prune is when the last prune ran and what stopped it.
+	Prune connector.PruneState `json:"prune"`
+	// PruneKept is how many files the last complete prune kept: a listing
+	// of none after one that kept some is not taken at its word.
+	PruneKept int `json:"prune_kept,omitempty"`
+	// The prune in progress: its id (what it listed is in memory under
+	// it), the users left to list, the first being listed, and the page.
+	PruneID      string   `json:"prune_id,omitempty"`
+	PrunePending []string `json:"prune_pending,omitempty"`
+	PrunePage    string   `json:"prune_page,omitempty"`
 }
 
 // NextBatch reads one page of one user's crawl or changes.
@@ -425,6 +475,17 @@ func (d *Drive) NextBatch(ctx context.Context, cursor string) (connector.Batch, 
 	}
 	if st.Tokens == nil {
 		st.Tokens = map[string]string{}
+	}
+	if len(st.Pending) == 0 && st.PruneID != "" {
+		events, err := d.pruneStep(ctx, &st)
+		if err != nil {
+			return connector.Batch{}, err
+		}
+		out, err := json.Marshal(st)
+		if err != nil {
+			return connector.Batch{}, err
+		}
+		return connector.Batch{Events: events, Cursor: string(out), More: st.PruneID != ""}, nil
 	}
 	if len(st.Pending) == 0 {
 		subjects, err := d.subjects(ctx)
@@ -442,6 +503,8 @@ func (d *Drive) NextBatch(ctx context.Context, cursor string) (connector.Batch, 
 			}
 		}
 		if len(subjects) == 0 {
+			// Nothing to crawl as; a prune with no user would list nothing,
+			// so files are kept until there is one.
 			out, _ := json.Marshal(st)
 			return connector.Batch{Cursor: string(out)}, nil
 		}
@@ -463,12 +526,127 @@ func (d *Drive) NextBatch(ctx context.Context, cursor string) (connector.Batch, 
 	}
 	if done {
 		st.Pending, st.Page, st.Start = st.Pending[1:], "", ""
+		if len(st.Pending) == 0 && st.Prune.Due(d.now(), d.prune) {
+			// Every user is crawled and their changes read: the prune
+			// follows, in the batches after this one.
+			d.startPrune(&st)
+		}
 	}
 	out, err := json.Marshal(st)
 	if err != nil {
 		return connector.Batch{}, err
 	}
-	return connector.Batch{Events: events, Cursor: string(out), More: len(st.Pending) > 0}, nil
+	return connector.Batch{Events: events, Cursor: string(out), More: len(st.Pending) > 0 || st.PruneID != ""}, nil
+}
+
+// startPrune begins a prune over the run's users.
+func (d *Drive) startPrune(st *driveCursor) {
+	st.PruneID = rand.Text()
+	st.PrunePending, st.PrunePage = append([]string(nil), st.Subjects...), ""
+	d.pruning = &pruneRun{id: st.PruneID, listing: connector.NewListing("", ""), fromPerms: map[string]bool{}, acled: map[string]bool{}}
+}
+
+// endPrune clears the prune in progress from the cursor.
+func endPrune(st *driveCursor) {
+	st.PruneID, st.PrunePending, st.PrunePage = "", nil, ""
+}
+
+// pruneStep lists one page of one user's files: ids and permissions. Each
+// file's ACL is refreshed; once the last user's last page is read, the
+// files nobody listed are removed. A failure removes nothing: the prune is
+// given up and tried again later.
+func (d *Drive) pruneStep(ctx context.Context, st *driveCursor) ([]connector.Event, error) {
+	run := d.pruning
+	if run == nil || run.id != st.PruneID {
+		// What this prune listed was in another process's memory (a
+		// restart, or a run that failed): list everything again.
+		d.auth.log.Info("google_drive: starting a prune over, as what it had listed was lost")
+		d.startPrune(st)
+		run = d.pruning
+	}
+	if len(st.PrunePending) == 0 {
+		endPrune(st)
+		return nil, nil
+	}
+	subject := st.PrunePending[0]
+	events, next, err := d.prunePage(ctx, run, subject, st.PrunePage)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		// No Retain: a file this user alone could open would be removed.
+		d.auth.log.Warn("google_drive: a prune could not list a user's files; removing nothing, and trying again later",
+			"user", subject, "error", err)
+		run.listing.Fail(err)
+		st.Prune.Abort(d.now(), fmt.Errorf("listing %s's files: %w", subject, err))
+		endPrune(st)
+		return nil, nil
+	}
+	if next != "" {
+		st.PrunePage = next
+		return events, nil
+	}
+	st.PrunePending, st.PrunePage = st.PrunePending[1:], ""
+	if len(st.PrunePending) > 0 {
+		return events, nil
+	}
+	// Every user's listing ended.
+	if run.listing.Len() == 0 && st.PruneKept > 0 {
+		err := fmt.Errorf("no user listed any file, though the last prune kept %d; removing none (check the users' access)", st.PruneKept)
+		d.auth.log.Warn("google_drive: " + err.Error())
+		st.Prune.Abort(d.now(), err)
+		endPrune(st)
+		return events, nil
+	}
+	// Complete yields nothing for a listing it already completed: this
+	// batch asked for again (its cursor was not saved), the Retain applied.
+	if ev := run.listing.Complete(); ev != nil {
+		events = append(events, ev)
+	}
+	st.PruneKept = run.listing.Len()
+	st.Prune.Finish(d.now(), nil)
+	endPrune(st)
+	return events, nil
+}
+
+// prunePage lists one page of a user's files, refreshing their ACLs.
+func (d *Drive) prunePage(ctx context.Context, run *pruneRun, subject, page string) ([]connector.Event, string, error) {
+	srv, err := d.service(ctx, subject)
+	if err != nil {
+		return nil, "", err
+	}
+	call := srv.Files.List().Q("trashed = false").PageSize(1000).Fields(pruneFields).
+		SupportsAllDrives(true).IncludeItemsFromAllDrives(true).Corpora("allDrives").Context(ctx)
+	if page != "" {
+		call = call.PageToken(page)
+	}
+	list, err := call.Do()
+	if err != nil {
+		return nil, "", fmt.Errorf("drive files.list as %s: %w", subject, err)
+	}
+	var events []connector.Event
+	for _, f := range list.Files {
+		if f.Trashed || f.MimeType == "application/vnd.google-apps.folder" || f.Id == "" {
+			continue
+		}
+		run.listing.Add(f.Id)
+		if run.fromPerms[f.Id] && len(f.Permissions) == 0 {
+			continue // an earlier user's listing gave its permissions
+		}
+		perms, err := d.permissions(ctx, subject, srv, f)
+		if err != nil {
+			return nil, "", err
+		}
+		if len(perms) == 0 && run.acled[f.Id] {
+			continue // no permissions to read: the first lister's ACL stands
+		}
+		run.acled[f.Id] = true
+		if len(perms) > 0 {
+			run.fromPerms[f.Id] = true
+		}
+		events = append(events, connector.SetACL{ExternalID: f.Id, ACL: aclFor(subject, perms)})
+	}
+	return events, list.NextPageToken, nil
 }
 
 // crawl reads one page of every file a user can open.
@@ -527,7 +705,7 @@ func (d *Drive) changes(ctx context.Context, st *driveCursor, subject string, sr
 			// About a shared drive itself (renamed, or the user added or
 			// removed), not a file: there is no file id to read or remove.
 			// Drive may not list, one by one, the files a user lost with a
-			// shared drive; only a full crawl would notice those.
+			// shared drive; the next prune notices those.
 			continue
 		}
 		switch {
