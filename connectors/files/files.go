@@ -18,16 +18,19 @@
 // its folder: files nobody may read are not indexed.
 //
 // Hidden files and folders (a name starting with a dot) are skipped, as are
-// files over parse.MaxFileBytes. A symlink to a file is read as its target:
-// it is followed only to a file inside the folder that is not hidden, and
-// the target's own folder decides who may read it, so a link cannot publish
-// a private or hidden file. Reads go through os.Root, so nothing outside
-// the folder is ever opened, and symlinked folders are not walked.
+// files over parse.MaxFileBytes. A symlink to a file is read as its target,
+// and followed only to a file inside the folder that is not hidden, that
+// parse.Supported reads, and whose folder has the same ACL as the link's
+// own: a link cannot publish a private or hidden file, nor put its own name
+// in front of readers of another folder (the target is indexed in its own
+// right). Reads go through os.Root, so nothing outside the folder is ever
+// opened, and symlinked folders are not walked.
 //
 // The cursor records each file's size, modification time and ACL, so an
 // unchanged file is not read again; a run ends with Retain, so deleted
 // files are removed. A large folder is read over several batches, from one
-// walk kept between them.
+// walk kept between them; each batch works out the ACLs afresh, so a
+// .quarry-acl changed during the run applies to the files sent after it.
 package files
 
 import (
@@ -276,6 +279,22 @@ func (a *ACLs) Of(dir string) []string {
 	return v
 }
 
+// File returns the ACL a file found at rel and read from src is indexed
+// with: src is rel itself or, for a symlink, its target. It is empty when
+// the file is not indexed: nobody may read src's folder, or rel is a link
+// whose folder's ACL differs from its target's, since the link's name (its
+// title) would otherwise reach readers of the other folder.
+func (a *ACLs) File(rel, src string) []string {
+	tokens := a.Of(path.Dir(src))
+	if len(tokens) == 0 {
+		return nil
+	}
+	if src != rel && !sameTokens(a.Of(path.Dir(rel)), tokens) {
+		return nil
+	}
+	return tokens
+}
+
 // target returns the file a symlink inside the folder leads to, as a slash
 // path inside the folder; base is the folder's real path. It fails for a
 // link that is broken or leads outside the folder.
@@ -295,25 +314,47 @@ func target(base, rel string) (string, error) {
 }
 
 // Link resolves a symlink inside the folder to the file it is read as: a
-// regular file inside the folder that is not hidden, whose own folder's ACL
-// applies. root is the folder and base its real path. ok is false for a
-// link the connector does not follow.
+// regular file inside the folder that is not hidden and that parse.Supported
+// reads. Who may read it is ACLs.File's to say. root is the folder and base
+// its real path. ok is false for a link the connector does not follow.
 func Link(root *os.Root, base, rel string) (src string, info fs.FileInfo, ok bool) {
 	t, err := target(base, rel)
-	if err != nil || Hidden(t) {
+	if err != nil || Hidden(t) || !parse.Supported(t) {
+		return "", nil, false
+	}
+	// t was resolved outside root. A folder on its way swapped for a link
+	// since would have t name another file, judged by the wrong folder's
+	// ACL; so its folders must be folders, and the link must still lead to
+	// t once t is looked at.
+	if !realDirs(root, path.Dir(t)) {
 		return "", nil, false
 	}
 	info, err = root.Lstat(t)
 	if err != nil || !info.Mode().IsRegular() {
 		return "", nil, false
 	}
+	if again, err := target(base, rel); err != nil || again != t {
+		return "", nil, false
+	}
 	return t, info, true
 }
 
-// walk lists the indexable files under the root, sorted by path.
-func (c *Connector) walk(root *os.Root, base string) ([]entry, error) {
+// realDirs reports whether dir, a slash path inside root, and every folder
+// above it are folders rather than links.
+func realDirs(root *os.Root, dir string) bool {
+	for ; dir != "."; dir = path.Dir(dir) {
+		info, err := root.Lstat(dir)
+		if err != nil || !info.IsDir() {
+			return false
+		}
+	}
+	return true
+}
+
+// walk lists the indexable files under the root, sorted by path, with the
+// ACLs as resolves.
+func (c *Connector) walk(root *os.Root, base string, as *ACLs) ([]entry, error) {
 	c.walks++
-	as := NewACLs(root, c.defaultACL)
 	var out []entry
 	err := fs.WalkDir(root.FS(), ".", func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -334,11 +375,10 @@ func (c *Connector) walk(root *os.Root, base string) ([]entry, error) {
 		case d.IsDir():
 			return nil
 		case d.Type()&fs.ModeSymlink != 0:
-			// Read as its target, with the target's ACL: the link's own
-			// folder may be wider than the file's.
+			// Read as its target, with the target's ACL.
 			var ok bool
 			if src, info, ok = Link(root, base, p); !ok {
-				c.log.Debug("skipping a symlink that is broken, hidden or leaves the folder", "file", p)
+				c.log.Debug("skipping a symlink that is broken, hidden, unsupported or leaves the folder", "file", p)
 				return nil
 			}
 		case d.Type().IsRegular():
@@ -351,9 +391,9 @@ func (c *Connector) walk(root *os.Root, base string) ([]entry, error) {
 		if !parse.Supported(p) || info.Size() > parse.MaxFileBytes {
 			return nil
 		}
-		tokens := as.Of(path.Dir(src))
+		tokens := as.File(p, src)
 		if len(tokens) == 0 {
-			return nil // nobody may read it
+			return nil // nobody may read it, or a link across ACLs
 		}
 		out = append(out, entry{rel: p, src: src, info: info, size: info.Size(), mod: info.ModTime().UnixNano(), acl: tokens})
 		return nil
@@ -364,7 +404,8 @@ func (c *Connector) walk(root *os.Root, base string) ([]entry, error) {
 
 // NextBatch walks the folder, sends the files that changed since the
 // cursor, and ends the run with Retain once every changed file is sent.
-// A run's later batches go on from its first batch's walk.
+// A run's later batches go on from its first batch's walk, with the ACLs
+// read again.
 func (c *Connector) NextBatch(ctx context.Context, cursor string) (connector.Batch, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -385,6 +426,9 @@ func (c *Connector) NextBatch(ctx context.Context, cursor string) (connector.Bat
 	if st.Files == nil || !sameTokens(st.ACL, c.defaultACL) {
 		st = cursorState{ACL: c.defaultACL, Files: map[string]fileState{}}
 	}
+	// Read afresh for each batch: a .quarry-acl added or changed since the
+	// run's walk applies to every file sent after it.
+	as := NewACLs(root, c.defaultACL)
 	var entries []entry
 	start := 0
 	if run != nil && run.cursor == cursor && run.base == base {
@@ -392,7 +436,7 @@ func (c *Connector) NextBatch(ctx context.Context, cursor string) (connector.Bat
 		// file added since the walk waits for the next run, as it would had
 		// the walk been a moment later.
 		entries, start = run.entries, run.next
-	} else if entries, err = c.walk(root, base); err != nil {
+	} else if entries, err = c.walk(root, base, as); err != nil {
 		return connector.Batch{}, fmt.Errorf("walk %s: %w", c.cfg.Path, err)
 	}
 	var events []connector.Event
@@ -402,6 +446,10 @@ func (c *Connector) NextBatch(ctx context.Context, cursor string) (connector.Bat
 		e := entries[i]
 		if err := ctx.Err(); err != nil {
 			return connector.Batch{}, err
+		}
+		if e.acl = as.File(e.rel, e.src); len(e.acl) == 0 {
+			// Closed since the walk; the Retain below removes it.
+			continue
 		}
 		now := fileState{Size: e.size, MTime: e.mod, ACL: fingerprint(e.acl)}
 		if old, ok := st.Files[e.rel]; ok && old == now {
@@ -436,6 +484,11 @@ func (c *Connector) NextBatch(ctx context.Context, cursor string) (connector.Bat
 		keep := make([]string, 0, len(entries))
 		present := make(map[string]bool, len(entries))
 		for _, e := range entries {
+			if len(as.File(e.rel, e.src)) == 0 {
+				// Closed since the walk, perhaps after an earlier batch
+				// of this run sent it: remove it now.
+				continue
+			}
 			keep = append(keep, e.rel)
 			present[e.rel] = true
 		}
@@ -478,7 +531,9 @@ func (c *Connector) document(root *os.Root, e entry) (connector.Document, error)
 	if len(data) > parse.MaxFileBytes {
 		return connector.Document{}, parse.ErrTooLarge
 	}
-	text, err := parse.Extract(e.rel, data)
+	// By the name of the file read: a link's own name may not say what
+	// its target holds.
+	text, err := parse.Extract(e.src, data)
 	if err != nil {
 		return connector.Document{}, err
 	}
@@ -532,16 +587,14 @@ func (c *Connector) Fetch(ctx context.Context, externalID string) (connector.Doc
 	}
 	defer root.Close()
 	// The walk does not enter symlinked folders, so neither does Fetch.
-	for dir := path.Dir(rel); dir != "."; dir = path.Dir(dir) {
-		info, err := root.Lstat(dir)
-		if err != nil || !info.IsDir() {
-			return connector.Document{}, connector.ErrGone
-		}
+	if !realDirs(root, path.Dir(rel)) {
+		return connector.Document{}, connector.ErrGone
 	}
 	src := rel
 	info, err := root.Lstat(rel)
 	if err == nil && info.Mode()&fs.ModeSymlink != 0 {
-		// As in a sync: read as its target, with the target's ACL.
+		// As in a sync: read as its target, with the target's ACL, and only
+		// when the link's folder has the same.
 		var ok bool
 		if src, info, ok = Link(root, base, rel); !ok {
 			return connector.Document{}, connector.ErrGone
@@ -551,7 +604,7 @@ func (c *Connector) Fetch(ctx context.Context, externalID string) (connector.Doc
 		// Missing or not a file.
 		return connector.Document{}, connector.ErrGone
 	}
-	tokens := NewACLs(root, c.defaultACL).Of(path.Dir(src))
+	tokens := NewACLs(root, c.defaultACL).File(rel, src)
 	if len(tokens) == 0 {
 		return connector.Document{}, connector.ErrGone
 	}

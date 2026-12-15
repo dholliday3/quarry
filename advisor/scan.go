@@ -104,9 +104,9 @@ func Take(ctx context.Context, scanners ...Scanner) (Inventory, error) {
 
 // Dir scans a folder by the files connector's rules, which it reuses:
 // supported files up to parse.MaxFileBytes, hidden files and folders
-// skipped, symlinks read as their target inside the folder, and files
-// nobody may read (a .quarry-acl naming nobody, or one that cannot be read)
-// left out. Folders it cannot read are counted, not fatal.
+// skipped, symlinks read as their target inside the folder (and only when
+// the link's folder has the target's ACL), and files nobody may read (a
+// .quarry-acl naming nobody, or one that cannot be read) left out. Folders it cannot read are counted, not fatal.
 type Dir struct{ Root string }
 
 func (d Dir) Scan(ctx context.Context, fn func(Item) error) error {
@@ -162,7 +162,7 @@ func (d Dir) walk(ctx context.Context, fn func(Item) error) (int, error) {
 		case e.Type()&fs.ModeSymlink != 0:
 			var ok bool
 			if src, info, ok = files.Link(root, base, p); !ok {
-				return nil // broken, hidden, outside the folder, or a folder
+				return nil // broken, hidden, unsupported, outside the folder, or a folder
 			}
 		case e.Type().IsRegular():
 			if info, err = e.Info(); err != nil {
@@ -171,8 +171,8 @@ func (d Dir) walk(ctx context.Context, fn func(Item) error) (int, error) {
 		default:
 			return nil
 		}
-		if len(acls.Of(path.Dir(src))) == 0 {
-			return nil // nobody may read it
+		if len(acls.File(p, src)) == 0 {
+			return nil // nobody may read it, or a link across ACLs
 		}
 		return fn(Item{
 			ExternalID: p,

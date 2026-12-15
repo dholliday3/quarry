@@ -342,49 +342,66 @@ func TestUnreadableACLFileHidesItsFolder(t *testing.T) {
 	}
 }
 
-// A symlink is read as its target, with the target's ACL and hidden-ness:
-// a link in a public folder must not publish a private or hidden file.
-func TestSymlinkTakesItsTargetsACL(t *testing.T) {
+// A symlink is read as its target, and only when the link's folder has the
+// target folder's ACL: a link must not publish a private, hidden or closed
+// file, nor put its own name in front of the target's readers.
+func TestSymlinkIsFollowedOnlyWithinOneACL(t *testing.T) {
 	root := t.TempDir()
 	write(t, root, "secret/.quarry-acl", "user:boss@acme.com\n", time.Hour)
 	write(t, root, "secret/s.md", "# Salaries\n\nthe salary table", time.Hour)
+	write(t, root, "board/.quarry-acl", "user:Boss@acme.com # the same reader\n", time.Hour)
 	write(t, root, ".private/keys.txt", "the signing keys", time.Hour)
 	write(t, root, "pub/open.md", "# Open\n\nthe open page", time.Hour)
+	write(t, root, "pub/open.txt", "the open notes", time.Hour)
+	write(t, root, "pub/blob.bin", "not text", time.Hour)
 	write(t, root, "closed/.quarry-acl", "# nobody\n", time.Hour)
 	write(t, root, "closed/c.md", "# Closed\n\nthe closed page", time.Hour)
 	for link, target := range map[string]string{
-		"pub/link.md":    "../secret/s.md",
-		"pub/notes.txt":  "../.private/keys.txt",
-		"pub/closed.md":  "../closed/c.md",
-		"secret/open.md": "../pub/open.md",
+		"board/pay.md":                "../secret/s.md",  // same ACL: followed
+		"more/alias.md":               "../pub/open.md",  // both public: followed
+		"pub/link.md":                 "../secret/s.md",  // wider folder
+		"secret/open.md":              "../pub/open.md",  // narrower folder
+		"closed/layoff-list-2027.txt": "../pub/open.txt", // a folder naming nobody
+		"pub/notes.txt":               "../.private/keys.txt",
+		"pub/closed.md":               "../closed/c.md",
+		"pub/blob.md":                 "blob.bin", // a target parse cannot read
 	} {
-		if err := os.Symlink(target, filepath.Join(root, filepath.FromSlash(link))); err != nil {
+		p := filepath.Join(root, filepath.FromSlash(link))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, p); err != nil {
 			t.Fatal(err)
 		}
 	}
 	c := build(t, root, map[string]any{"path": "."})
 	s := conformance.NewSink()
 	s.Run(t, c, "files", "")
-	if d := s.Doc("files", "pub/link.md"); d == nil || strings.Join(d.ACL, ",") != "user:boss@acme.com" {
-		t.Errorf("a link to a private file takes the file's ACL: %+v", d)
+	if d := s.Doc("files", "board/pay.md"); d == nil || strings.Join(d.ACL, ",") != "user:boss@acme.com" || !strings.Contains(d.Text, "salary") {
+		t.Errorf("a link to a file with the same ACL is read as the file: %+v", d)
 	}
-	if d := s.Doc("files", "secret/open.md"); d == nil || strings.Join(d.ACL, ",") != "public" {
-		t.Errorf("a link to a public file is public: %+v", d)
+	if d := s.Doc("files", "more/alias.md"); d == nil || strings.Join(d.ACL, ",") != "public" {
+		t.Errorf("a public link to a public file: %+v", d)
 	}
-	for _, id := range []string{"pub/notes.txt", "pub/closed.md"} {
+	skipped := []string{"pub/link.md", "secret/open.md", "closed/layoff-list-2027.txt", "pub/notes.txt", "pub/closed.md", "pub/blob.md"}
+	for _, id := range skipped {
 		if d := s.Doc("files", id); d != nil {
-			t.Errorf("%s leads to a hidden or closed file and was indexed: %+v", id, d)
+			t.Errorf("%s was indexed: %+v", id, d)
 		}
 	}
 	if got := visible(s, "", "salary"); len(got) != 0 {
 		t.Errorf("anyone finds %v", got)
 	}
-
-	d, err := c.Fetch(context.Background(), "pub/link.md")
-	if err != nil || strings.Join(d.ACL, ",") != "user:boss@acme.com" || !strings.Contains(d.Text, "salary") {
-		t.Errorf("fetch of a link to a private file: %+v %v", d, err)
+	// The targets are indexed in their own right.
+	if s.Doc("files", "pub/open.txt") == nil || s.Doc("files", "secret/s.md") == nil {
+		t.Error("a target is indexed as itself")
 	}
-	for _, id := range []string{"pub/notes.txt", "pub/closed.md"} {
+
+	d, err := c.Fetch(context.Background(), "board/pay.md")
+	if err != nil || strings.Join(d.ACL, ",") != "user:boss@acme.com" || !strings.Contains(d.Text, "salary") {
+		t.Errorf("fetch of a link within one ACL: %+v %v", d, err)
+	}
+	for _, id := range skipped {
 		if _, err := c.Fetch(context.Background(), id); !errors.Is(err, connector.ErrGone) {
 			t.Errorf("fetch %s: %v, want ErrGone", id, err)
 		}
@@ -464,9 +481,66 @@ func TestFileSwappedDuringARunIsNotReadWithTheOldACL(t *testing.T) {
 	if got := visible(s, "", "salary"); len(got) != 0 {
 		t.Errorf("a file swapped during the run was read with the old ACL: %v", got)
 	}
-	// The next run reads it as it is now.
+	// The next run sees it as it is now: a link from a public folder to a
+	// private one, which is not followed.
 	s.Run(t, c, "files", b.Cursor)
-	if d := s.Doc("files", fmt.Sprintf("notes/n%03d.txt", n-1)); d == nil || strings.Join(d.ACL, ",") != "user:boss@acme.com" {
+	if d := s.Doc("files", fmt.Sprintf("notes/n%03d.txt", n-1)); d != nil {
 		t.Errorf("after the next run: %+v", d)
+	}
+	if got := visible(s, "", "salary"); len(got) != 0 {
+		t.Errorf("after the next run anyone finds %v", got)
+	}
+}
+
+// Each batch of a run reads the ACLs again: a .quarry-acl added after the
+// run's first batch applies to the files the later batches send, and a
+// folder closed meanwhile has nothing left indexed once the run ends.
+func TestACLChangedDuringARunAppliesToLaterBatches(t *testing.T) {
+	for _, tc := range []struct {
+		name, acl string
+		want      []string // the ACL of the later files; nil for none
+	}{
+		{"narrowed", "user:boss@acme.com\n", []string{"user:boss@acme.com"}},
+		{"closed", "# nobody\n", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			n := maxBatchFiles + 5
+			for i := range n {
+				write(t, root, fmt.Sprintf("notes/n%03d.txt", i), fmt.Sprintf("note number %d", i), time.Hour)
+			}
+			c := build(t, root, map[string]any{"path": "."})
+			s := conformance.NewSink()
+			b, err := c.NextBatch(context.Background(), "")
+			if err != nil || !b.More {
+				t.Fatal(b.More, err)
+			}
+			if _, err := s.Apply("files", b.Events); err != nil {
+				t.Fatal(err)
+			}
+			write(t, root, "notes/"+ACLFile, tc.acl, 0)
+			b, err = c.NextBatch(context.Background(), b.Cursor)
+			if err != nil || b.More {
+				t.Fatal(b.More, err)
+			}
+			if c.walks != 1 {
+				t.Errorf("%d walks; the run's walk is kept", c.walks)
+			}
+			if _, err := s.Apply("files", b.Events); err != nil {
+				t.Fatal(err)
+			}
+			for i := maxBatchFiles; i < n; i++ {
+				d := s.Doc("files", fmt.Sprintf("notes/n%03d.txt", i))
+				switch {
+				case tc.want == nil && d != nil:
+					t.Errorf("n%03d is indexed in a folder closed during the run: %v", i, d.ACL)
+				case tc.want != nil && (d == nil || strings.Join(d.ACL, ",") != strings.Join(tc.want, ",")):
+					t.Errorf("n%03d was sent with the ACL of the run's walk: %+v", i, d)
+				}
+			}
+			if tc.want == nil && s.Count() != 0 {
+				t.Errorf("%d documents left in a closed folder", s.Count())
+			}
+		})
 	}
 }
