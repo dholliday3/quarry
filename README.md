@@ -68,7 +68,7 @@ see.
   SciFact, for about a tenth of a cent and 4 seconds a search.
 - 🤖 **Built for agents.** REST, MCP (`search` and `fetch` tools) and
   OpenComputer's httpMemory API. Service tokens act on behalf of a named
-  person, and any token can be limited to some sources.
+  person, and service and user tokens can be limited to some sources.
 - 🔌 **Connectors.** Slack, Google Drive, Google Groups, GitHub, Intercom,
   local folders, and a push API for writing connectors in any language.
 - 🧹 **Stays in sync.** Incremental syncs with resumable cursors, Slack's
@@ -76,7 +76,9 @@ see.
   source and refresh permissions.
 - 🪶 **Two sizes.** Postgres (ParadeDB's BM25 plus pgvector) for teams and
   scale; a single SQLite file for a person or a small team, with every
-  feature.
+  feature. On Postgres without pg_search, keyword search falls back to
+  Postgres full-text ranking, which is weaker at scale;
+  `QUARRY_SEARCH_REQUIRE_BM25=true` refuses to start that way.
 - ⚙️ **Safe defaults, full control.** One YAML settings file or `QUARRY_*`
   environment variables. Anything that widens access is an opt-in that
   Quarry warns about at every start.
@@ -96,7 +98,11 @@ This starts ParadeDB (Postgres with pgvector and pg_search), Quarry, and a
 seed script. The script indexes a sample folder and wiki, prints what four
 people find for the same searches, and prints a service token for your
 agent. Quarry answers on http://localhost:7700 with the admin token
-`qry_local_admin_token_change_me`, which is for local trials only.
+`qry_local_admin_token_change_me`, which is for local trials only:
+
+```sh
+export QUARRY_ADMIN_TOKEN=qry_local_admin_token_change_me
+```
 
 Without an embedding model, Quarry uses an offline hashing embedder that
 matches shared words only. For real semantic search, point it at any
@@ -115,6 +121,7 @@ docker compose up --build
 go build -o quarry ./cmd/quarry
 export QUARRY_DATABASE_URL=sqlite:quarry.db     # a file in this folder
 export QUARRY_ADMIN_TOKEN=$(openssl rand -hex 24)
+export QUARRY_SOURCE_GITHUB_TOKEN=ghp_...         # read by the GitHub source below
 ./quarry serve
 ```
 
@@ -130,27 +137,33 @@ docker run -v quarry-data:/data -p 127.0.0.1:7700:7700 \
 The SQLite tier suits a person or a small team, up to a few hundred
 thousand passages. `quarry-advise` says which tier fits a workspace, and
 [docs/sqlite-tier.md](docs/sqlite-tier.md) has the design and its limits.
+One process serves the file, and there is no migration between the two
+tiers yet.
 
 ### Your first search
 
-Add a source, then search as a person:
+Add a source, make a token for your agent, then search as a person. The
+GitHub source reads its token from the server's environment, so set
+`QUARRY_SOURCE_GITHUB_TOKEN` where Quarry runs (on Compose, add it to the
+`quarry` service's `environment`).
 
 ```sh
 curl -s localhost:7700/v1/sources -H "Authorization: Bearer $QUARRY_ADMIN_TOKEN" \
   -d '{"kind": "github", "name": "eng-github",
        "config": {"token": "env:QUARRY_SOURCE_GITHUB_TOKEN", "owner": "acme"}}'
 
-curl -s localhost:7700/v1/tokens -H "Authorization: Bearer $QUARRY_ADMIN_TOKEN" \
-  -d '{"kind": "service", "label": "my-agent"}'
+SERVICE_TOKEN=$(curl -s localhost:7700/v1/tokens -H "Authorization: Bearer $QUARRY_ADMIN_TOKEN" \
+  -d '{"kind": "service", "label": "my-agent"}' | jq -r .token)
 
 curl -s localhost:7700/v1/search -H "Authorization: Bearer $SERVICE_TOKEN" \
   -H "X-Quarry-Principal: ivan@acme.com" \
   -d '{"query": "how do we roll back a bad deploy?", "limit": 5}'
 ```
 
-Secrets in a source config are always references: `env:NAME` for an
-environment variable, or `secret:NAME` for a secret stored encrypted in
-Quarry (`PUT /v1/secrets/NAME`, with `QUARRY_MASTER_KEY` set).
+Put secrets in a source config as references: `env:QUARRY_SOURCE_*` for
+an environment variable on the server, or `secret:NAME` for a secret stored
+encrypted in Quarry (`PUT /v1/secrets/NAME`, with `QUARRY_MASTER_KEY` set).
+A literal value is stored as written and shown to admins.
 
 ## Connecting an agent
 
@@ -177,14 +190,14 @@ Token kinds decide who a search runs as:
 | --- | --- |
 | `service` | The person named in `X-Quarry-Principal`; public documents only without it. For agent platforms. |
 | `user` | Its own person only. |
-| `admin` | Manages a tenant: sources, tokens, secrets. |
+| `admin` | Like `service`; also manages its tenant: sources, tokens, secrets, principals, partitions. |
 | `connector` | Searches nothing; pushes events to one push source. |
 
 ## Connectors
 
 | Connector | What it indexes | Permissions from | Deleted content removed |
 | --- | --- | --- | --- |
-| Slack | Public and private channels, with threads | Channel membership (guests excluded from public channels) | Live via the Events API; full prune weekly |
+| Slack | Channels the bot is in (private ones with `include_private`), with threads | Channel membership (guests excluded from public channels) | Within the 7-day lookback on each sync, near-instant with the Events API webhook; older threads at the weekly prune |
 | Google Drive | My Drive and shared drives | File sharing, refreshed on every prune | Changes feed; full prune daily |
 | Google Groups | Workspace groups, nested groups flattened | Directory membership | Every run |
 | GitHub | Issues and pull requests with comments | Repository visibility and collaborators | Full prune every 6 hours |
@@ -224,7 +237,8 @@ connector's config and for writing your own.
 1. **Sync.** A connector returns batches of events. The sync runner takes
    the source's lease in the database, applies each batch, and saves the
    cursor after it, so a run that stops resumes where it left off and two
-   servers never sync one source at once.
+   servers never sync one source at once; writes from a run that lost its
+   lease are refused.
 2. **Index.** Documents are chunked into passages, embedded, and written
    with their ACL in one transaction. Every passage carries its document's
    title, so a passage deep in a long document still matches a question
@@ -241,8 +255,9 @@ connector's config and for writing your own.
 
 Measured on one Mac with the same `text-embedding-3-small` vectors for
 both systems, on SciFact (a BEIR dataset) and Quarry's synthetic company
-corpus. The benchmark runs locally, not in CI; [bench/README.md](bench/README.md)
-says how to run it.
+corpus. The Onyx columns, memory and restart times were measured by hand
+outside this repository; [bench/README.md](bench/README.md) covers Quarry's
+own quality and latency runs, which run locally, not in CI.
 
 **Against Onyx** (Quarry before score merging, December 14):
 
@@ -272,9 +287,12 @@ Assisted searches took 3.6 to 4.8 seconds at the median and about 7,000
 tokens, roughly $0.001 each. Leave it off for agents that search in a
 loop; turn it on for one-off questions where precision matters.
 
-In plain search modes the benchmark also searches as every person for
-every query and checks each result against that person's access; no run
-has returned a document to someone who may not open it.
+On the synthetic corpus, the benchmark also takes 100 sampled queries and
+searches each, in every plain mode, as the asker, a contractor, someone
+outside the answer's group and a random person, checking every result
+against who may open it. No run has had a leak. SciFact has no permissions
+to check, and assisted mode isn't checked separately (it picks from the
+same filtered results).
 
 ## Configuration
 
@@ -309,7 +327,8 @@ leave a wider default in force.
   the database). `quarry healthcheck` is the Docker image's
   `HEALTHCHECK`.
 - **Status.** `GET /v1/status` shows each source's state, lag, last error
-  and last prune; `GET /v1/search-log` shows recent searches.
+  and last prune; `GET /v1/search-log` shows recent searches when
+  `search.log_days` is set.
 - **Shutdown.** On SIGTERM the server stops syncs (each releases its lease
   and records its run), gives requests under way 5 seconds to finish, and
   writes the search log before closing the database.
@@ -317,7 +336,9 @@ leave a wider default in force.
   [docs/upgrading.md](docs/upgrading.md) for defaults that changed.
 
 Commands: `quarry serve`, `quarry token create -kind ...`, `quarry
-settings`, `quarry healthcheck`, `quarry version`.
+settings` (also `quarry config show`), `quarry healthcheck` (exit 0 if the
+server on `server.addr` is ready), `quarry version` (also `--version`,
+`-v`). `serve`, `token create` and `settings` take `--config <file>`.
 
 ## Development
 
@@ -350,7 +371,7 @@ connectors should pass the conformance suite
 The GitHub connector follows the shape of Onyx's MIT-licensed connector
 (Copyright (c) 2023-present DanswerAI, Inc.); the permission handling is
 Quarry's own. A first version in Rust is kept under `reference/rust` for
-comparison.
+comparison, with a review of it in `reference/review-2026-12-13.md`.
 
 ## License
 

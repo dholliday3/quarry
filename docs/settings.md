@@ -88,7 +88,7 @@ list only sources they can read in.
 
 | Key | Variable | Default | What it does | Security |
 | --- | --- | --- | --- | --- |
-| `auth.admin_token` | `QUARRY_ADMIN_TOKEN` | (none) | Secret. Imported as an admin token when the server starts (24+ characters); changing it revokes the previous one. Every server on one database must share the value. See the README's Admin token section. | |
+| `auth.admin_token` | `QUARRY_ADMIN_TOKEN` | (none) | Secret. Imported as an admin token when the server starts (24+ characters); changing it revokes the previous one. Every server on one database must share the value. See [Admin token](upgrading.md#admin-token). | |
 | `auth.master_key` | `QUARRY_MASTER_KEY` | (none) | Secret. 64 hex characters; enables stored secrets (`secret:NAME` in source configs). | |
 
 ## embeddings
