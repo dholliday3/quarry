@@ -102,3 +102,38 @@ func TestXlsxSharedStringExpansionIsCapped(t *testing.T) {
 		t.Fatalf("len %d err %v", len(got), err)
 	}
 }
+
+// Office parts are streamed: a part many times larger than one token may
+// be is read in full, and a single token too large ends the part with the
+// text before it kept.
+func TestLargeOfficePartsStream(t *testing.T) {
+	defer func(n int) { maxToken = n }(maxToken)
+	maxToken = 64 << 10
+	const para = `<w:p><w:r><w:t>clause</w:t></w:r></w:p>`
+	n := 20 * maxToken / len(para)
+	doc := zipOf(t, map[string]string{"word/document.xml": `<w:document xmlns:w="w"><w:body>` +
+		strings.Repeat(para, n) + `</w:body></w:document>`})
+	got, err := Extract("big.docx", doc)
+	if err != nil || strings.Count(got, "clause") != n {
+		t.Fatalf("large part: %d of %d paragraphs, %v", strings.Count(got, "clause"), n, err)
+	}
+
+	// A tag larger than maxToken: decoding stops there rather than
+	// buffering it, and the text before it is kept.
+	huge := `<w:document xmlns:w="w"><w:body><w:p><w:r><w:t>first</w:t></w:r></w:p><w:p x="` +
+		strings.Repeat("x", 2*maxToken) + `"><w:r><w:t>second</w:t></w:r></w:p></w:body></w:document>`
+	got, err = Extract("huge.docx", zipOf(t, map[string]string{"word/document.xml": huge}))
+	if err != nil || got != "first" {
+		t.Fatalf("a token too large: %q, %v", got, err)
+	}
+
+	const row = `<row><c t="s"><v>0</v></c><c><v>42</v></c></row>`
+	rows := 20 * maxToken / len(row)
+	got, err = Extract("book.xlsx", zipOf(t, map[string]string{
+		"xl/sharedStrings.xml":     `<sst><si><t>North</t></si></sst>`,
+		"xl/worksheets/sheet1.xml": `<worksheet><sheetData>` + strings.Repeat(row, rows) + `</sheetData></worksheet>`,
+	}))
+	if err != nil || strings.Count(got, "North\t42") != rows {
+		t.Fatalf("large sheet: %d of %d rows, %v", strings.Count(got, "North\t42"), rows, err)
+	}
+}

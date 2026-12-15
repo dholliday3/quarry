@@ -51,10 +51,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dholliday3/quarry/acl"
 	"github.com/dholliday3/quarry/connector"
+	"github.com/dholliday3/quarry/internal/connutil"
 	"github.com/dholliday3/quarry/parse"
 )
 
@@ -93,8 +95,10 @@ type Connector struct {
 	now                     func() time.Time
 	sleep                   func(context.Context, time.Duration) error
 	perPage                 int
-	// The workspace's teammates and teams, read once per connector.
-	team *roster
+	// The workspace's teammates and teams, read once per run and kept for
+	// Fetch. The server may share one connector between concurrent Fetches.
+	teamMu sync.Mutex
+	team   *roster
 }
 
 type roster struct {
@@ -108,13 +112,6 @@ type admin struct{ name, email string }
 
 const (
 	defaultPerPage = 150
-	// maxWait is the longest a rate limit is waited out; a longer wait
-	// fails the run, which is retried later.
-	maxWait = 15 * time.Minute
-	// overlap is how far back each read reaches before the last one.
-	overlap = 2 * time.Minute
-	// maxRunAge restarts a run that has gone on this long.
-	maxRunAge = 48 * time.Hour
 )
 
 // maxCarry caps the ids kept from one creation second across pages of a
@@ -125,10 +122,7 @@ var maxCarry = 5000
 // New is the intercom Factory.
 func New(config json.RawMessage, env connector.Env) (connector.Connector, error) {
 	var cfg Config
-	// A misspelt setting must not quietly fall back to a wider default.
-	dec := json.NewDecoder(bytes.NewReader(config))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&cfg); err != nil {
+	if err := env.DecodeConfig(config, &cfg); err != nil {
 		return nil, fmt.Errorf("intercom source config: %w", err)
 	}
 	if strings.TrimSpace(cfg.Token) == "" {
@@ -143,7 +137,7 @@ func New(config json.RawMessage, env connector.Env) (connector.Connector, error)
 		return nil, fmt.Errorf("intercom source config: region is us, eu or au, not %q", cfg.Region)
 	}
 	c := &Connector{token: strings.TrimSpace(cfg.Token), app: r.app, conversations: true, articles: true,
-		reconcile: 24 * time.Hour, log: env.Log, now: time.Now, sleep: sleepCtx, perPage: defaultPerPage}
+		reconcile: 24 * time.Hour, log: env.Log, now: time.Now, sleep: connutil.Sleep, perPage: defaultPerPage}
 	if cfg.Conversations != nil {
 		c.conversations = *cfg.Conversations
 	}
@@ -187,17 +181,6 @@ func New(config json.RawMessage, env connector.Env) (connector.Connector, error)
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	c.http = &hc
 	return c, nil
-}
-
-func sleepCtx(ctx context.Context, d time.Duration) error {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
-	}
 }
 
 // WorkspaceGroup is the token of a workspace's teammates.
@@ -284,7 +267,7 @@ func (c *Connector) NextBatch(ctx context.Context, cursor string) (connector.Bat
 			return connector.Batch{}, fmt.Errorf("intercom: bad cursor: %w", err)
 		}
 	}
-	if st.Phase != "" && st.Started != 0 && c.now().Sub(time.Unix(st.Started, 0)) > maxRunAge {
+	if st.Phase != "" && st.Started != 0 && c.now().Sub(time.Unix(st.Started, 0)) > connutil.MaxRunAge {
 		c.log.Warn("intercom: a run went on too long; starting again")
 		st.Phase = ""
 	}
@@ -314,7 +297,9 @@ func (c *Connector) NextBatch(ctx context.Context, cursor string) (connector.Bat
 
 // start begins a run with the teammates and teams.
 func (c *Connector) start(ctx context.Context, st *cursorState) ([]connector.Event, error) {
+	c.teamMu.Lock()
 	c.team = nil
+	c.teamMu.Unlock()
 	r, err := c.roster(ctx)
 	if err != nil {
 		return nil, err
@@ -426,7 +411,7 @@ func (c *Connector) start(ctx context.Context, st *cursorState) ([]connector.Eve
 	st.From, st.Carry, st.SkipSec, st.Page, st.Keep = convPrefix, nil, 0, 1, nil
 	st.Fresh = st.Since == 0
 	if st.Since > 0 {
-		st.Window = st.Since - int64(overlap/time.Second)
+		st.Window = st.Since - int64(connutil.Overlap/time.Second)
 	}
 	c.advance(st, "")
 	return events, nil
@@ -568,6 +553,9 @@ func (c *Connector) changed(ctx context.Context, st *cursorState) ([]connector.E
 		}
 		conv, err := c.conversation(ctx, sc.ID)
 		if errors.Is(err, connector.ErrGone) {
+			// Listed, then deleted or out of the token's reach before it
+			// was read: remove it now rather than at the next reconcile.
+			events = append(events, connector.Delete{ExternalID: ConversationID(sc.CreatedAt, sc.ID)})
 			continue
 		}
 		if err != nil {
@@ -585,7 +573,7 @@ func (c *Connector) changed(ctx context.Context, st *cursorState) ([]connector.E
 			st.Since = st.Newest
 		}
 		// Only what the next run's overlap reaches needs remembering.
-		floor := st.Since - int64(overlap/time.Second)
+		floor := st.Since - int64(connutil.Overlap/time.Second)
 		for id, t := range st.Recent {
 			if t < floor {
 				delete(st.Recent, id)
@@ -598,7 +586,7 @@ func (c *Connector) changed(ctx context.Context, st *cursorState) ([]connector.E
 	// Nothing below the window is asked for again this run, and the next
 	// run reaches back only from Since, which is past the window.
 	for id, t := range st.Recent {
-		if t < st.Window-int64(overlap/time.Second)-1 {
+		if t < st.Window-int64(connutil.Overlap/time.Second)-1 {
 			delete(st.Recent, id)
 		}
 	}
@@ -693,13 +681,11 @@ func (c *Connector) conversationACL(r *roster, conv conversation) []string {
 	if a := string(conv.AdminAssignee); a != "" {
 		out = append(out, AdminGroup(r.app, a))
 	}
-	if string(conv.TeamAssignee) == "" && string(conv.AdminAssignee) == "" {
-		out = append(out, WorkspaceGroup(r.app))
-	}
 	if len(out) == 0 {
-		// Assigned to a teammate Quarry can't match: nobody, rather than
-		// everybody.
-		out = []string{TeamGroup(r.app, "unmatched")}
+		// Unassigned. A conversation assigned to a teammate Quarry cannot
+		// match is in that teammate's group, which has no members: nobody
+		// reads it, rather than everybody.
+		out = append(out, WorkspaceGroup(r.app))
 	}
 	return out
 }
@@ -816,7 +802,7 @@ func (c *Connector) articleStep(ctx context.Context, st *cursorState) ([]connect
 	if err := c.do(ctx, http.MethodGet, path, nil, &list); err != nil {
 		return nil, err
 	}
-	floor := st.ArticlesSince - int64(overlap/time.Second)
+	floor := st.ArticlesSince - int64(connutil.Overlap/time.Second)
 	var events []connector.Event
 	for _, a := range list.Data {
 		if a.ID == "" {
@@ -941,6 +927,8 @@ func (c *Connector) Fetch(ctx context.Context, externalID string) (connector.Doc
 
 // roster reads the workspace's id, teammates and teams, once per connector.
 func (c *Connector) roster(ctx context.Context) (*roster, error) {
+	c.teamMu.Lock()
+	defer c.teamMu.Unlock()
 	if c.team != nil {
 		return c.team, nil
 	}
@@ -1001,7 +989,7 @@ func (e *errStatus) Error() string {
 }
 
 // do sends one API request and decodes the answer into out, waiting out
-// rate limits (up to maxWait) and retrying server errors a few times. A
+// rate limits (up to connutil.MaxWait) and retrying server errors a few times. A
 // missing item is connector.ErrGone.
 func (c *Connector) do(ctx context.Context, method, path string, body, out any) error {
 	var payload []byte
@@ -1063,11 +1051,8 @@ func (c *Connector) do(ctx context.Context, method, path string, body, out any) 
 		default:
 			return fmt.Errorf("intercom: %s: %w", path, &errStatus{resp.StatusCode, string(data)})
 		}
-		if wait > maxWait || attempt >= 6 {
-			return fmt.Errorf("intercom: rate limited for %s; the run will be retried: %w", wait.Round(time.Second), &errStatus{resp.StatusCode, string(data)})
-		}
-		c.log.Info("intercom: waiting before retrying", "wait", wait.Round(time.Second), "status", resp.StatusCode)
-		if err := c.sleep(ctx, max(wait, 0)); err != nil {
+		r := connutil.Retry{Name: "intercom", Log: c.log, Sleep: c.sleep}
+		if err := r.Wait(ctx, attempt, wait, &errStatus{resp.StatusCode, string(data)}, "status", resp.StatusCode); err != nil {
 			return err
 		}
 	}

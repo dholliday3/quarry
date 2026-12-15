@@ -53,7 +53,8 @@ const (
 	DefaultAPIBase  = "https://www.googleapis.com"
 )
 
-// authConfig holds the keys both kinds share.
+// authConfig holds the keys both kinds share; each kind's config embeds
+// it, so one decode sees every key and refuses the ones neither knows.
 type authConfig struct {
 	ServiceAccount json.RawMessage `json:"service_account"`
 	AccessToken    string          `json:"access_token"`
@@ -76,11 +77,7 @@ type auth struct {
 	clients map[string]*http.Client // subject + scopes -> client
 }
 
-func newAuth(raw json.RawMessage, env connector.Env, scopes ...string) (*auth, error) {
-	var cfg authConfig
-	if err := json.Unmarshal(raw, &cfg); err != nil {
-		return nil, err
-	}
+func newAuth(cfg authConfig, env connector.Env, scopes ...string) (*auth, error) {
 	a := &auth{env: env, log: env.Log, clients: map[string]*http.Client{}}
 	if a.log == nil {
 		a.log = slog.New(slog.DiscardHandler)

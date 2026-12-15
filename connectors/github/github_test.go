@@ -13,6 +13,7 @@ import (
 	"github.com/dholliday3/quarry/acl"
 	"github.com/dholliday3/quarry/connector"
 	"github.com/dholliday3/quarry/connector/conformance"
+	"github.com/dholliday3/quarry/internal/connutil"
 )
 
 // mutable is a world a test changes between runs.
@@ -230,7 +231,10 @@ func TestRateLimitIsWaitedOut(t *testing.T) {
 	c := f.connector(t, nil)
 	var waited []time.Duration
 	// go-github refuses requests itself until the reset, so really wait.
-	c.sleep = func(ctx context.Context, d time.Duration) error { waited = append(waited, d); return sleepCtx(ctx, d) }
+	c.sleep = func(ctx context.Context, d time.Duration) error {
+		waited = append(waited, d)
+		return connutil.Sleep(ctx, d)
+	}
 	f.rateLimitOnce.Store(true)
 	sink := conformance.NewSink()
 	runAll(t, c, sink, "")
@@ -282,9 +286,85 @@ func TestConfigIsChecked(t *testing.T) {
 		`{"token": "t", "owner": "acme", "reconcile_hours": -1}`,
 		`{"token": "t", "owner": "acme", "repos": [" "]}`,
 		`{"token": "t", "owner": "acme", "api_url": "https://evil.example/"}`,
+		// A misspelt key would otherwise mean every repository.
+		`{"token": "t", "owner": "acme", "repo": ["api"]}`,
 	} {
 		if _, err := New(json.RawMessage(cfg), connector.Env{}); err == nil {
 			t.Errorf("accepted %s", cfg)
+		}
+	}
+}
+
+// A reconciling run moves the point the next run reads from, as a normal
+// run does; otherwise every run after it reads again everything updated
+// since the last normal run.
+func TestReconcilingRunAdvancesSince(t *testing.T) {
+	base := time.Now().Unix() - 3600
+	m := newWorld(base)
+	f := newFake(t, m.get)
+	c := f.connector(t, map[string]any{"reconcile_hours": 24})
+	sink := conformance.NewSink()
+	_, cur := runAll(t, c, sink, "")
+	var st cursorState
+	if err := json.Unmarshal([]byte(cur), &st); err != nil {
+		t.Fatal(err)
+	}
+	old := "2020-01-01T00:00:00Z"
+	for key := range st.Since {
+		st.Since[key] = old
+	}
+	st.LastFull = 0 // the next run reconciles
+	b, _ := json.Marshal(st)
+	_, cur = runAll(t, c, sink, string(b))
+	st = cursorState{}
+	if err := json.Unmarshal([]byte(cur), &st); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Since) == 0 {
+		t.Fatal("no repository in the cursor")
+	}
+	for key, since := range st.Since {
+		if since <= old {
+			t.Errorf("%s: a reconciling run left Since at %s", key, since)
+		}
+	}
+}
+
+// A reconciling run that leaves some unlisted issues unread keeps Since
+// where it was: the next normal run must still read those issues' updates.
+func TestReconcilingRunWithUnreadIssuesKeepsSince(t *testing.T) {
+	base := time.Now().Unix() - 3600
+	m := newWorld(base)
+	f := newFake(t, m.get)
+	c := f.connector(t, map[string]any{"repos": []string{"api"}, "reconcile_hours": 24})
+	sink := conformance.NewSink()
+	_, cur := runAll(t, c, sink, "")
+	var st cursorState
+	if err := json.Unmarshal([]byte(cur), &st); err != nil {
+		t.Fatal(err)
+	}
+	old := "2020-01-01T00:00:00Z"
+	for key := range st.Since {
+		st.Since[key] = old
+		// More issues the connector knew of than a run reads one by one;
+		// none of them is listed.
+		for n := 1000; n <= 1000+maxVerify; n++ {
+			st.known(key, n)
+		}
+	}
+	st.LastFull = 0 // the next run reconciles
+	b, _ := json.Marshal(st)
+	_, cur = runAll(t, c, sink, string(b))
+	st = cursorState{}
+	if err := json.Unmarshal([]byte(cur), &st); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Since) == 0 {
+		t.Fatal("no repository in the cursor")
+	}
+	for key, since := range st.Since {
+		if since != old {
+			t.Errorf("%s: a reconciling run with unread issues moved Since to %s", key, since)
 		}
 	}
 }

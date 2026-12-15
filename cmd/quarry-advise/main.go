@@ -8,6 +8,9 @@
 // Embeddings are the offline hashing embedder unless QUARRY_EMBEDDINGS_URL
 // (and _MODEL, _KEY) name a real one; with a real one, the sample test also
 // measures indexing speed.
+//
+// PDFs in the sample are parsed in a child process with memory and time
+// limits, as the server does, so a crafted PDF cannot exhaust the machine.
 package main
 
 import (
@@ -23,11 +26,25 @@ import (
 
 	"github.com/dholliday3/quarry/advisor"
 	"github.com/dholliday3/quarry/embed"
+	"github.com/dholliday3/quarry/parse"
 	"github.com/dholliday3/quarry/search"
 	"github.com/dholliday3/quarry/sqlite"
 )
 
+// pdfChildArg runs this program as the child that parses one PDF.
+const pdfChildArg = "-extract-pdf-child"
+
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == pdfChildArg {
+		if err := parse.PDFChild(); err != nil {
+			fmt.Fprintln(os.Stderr, "quarry-advise:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if err := parse.IsolatePDF(pdfChildArg); err != nil {
+		log.Fatal(err)
+	}
 	sampleN := flag.Int("sample", 300, "documents to index in the sample test (0 skips it)")
 	questions := flag.Int("questions", 50, "test questions")
 	dims := flag.Int("dims", 768, "embedding size of the model you will use")

@@ -16,7 +16,8 @@
 //
 // token is the bot token (resolved from a secret reference by the caller);
 // channels limits the run to those ids or names; api_base is honoured only
-// when custom endpoints are allowed.
+// when custom endpoints are allowed; signing_secret, for the Events API
+// webhook, is read by the server, not the connector.
 //
 // A run is several batches: first the directory (people, channels and
 // memberships), then one batch per channel. The cursor keeps, per channel,
@@ -25,7 +26,8 @@
 // and ends each channel with RetainRange over that window, so deleted
 // threads are removed; channels the bot left are removed whole. A channel
 // whose privacy changed is read again in full, so every thread carries the
-// new ACL.
+// new ACL; one made private has its threads removed in the directory batch,
+// so none stays readable by the workspace until its own batch.
 //
 // Bot token scopes: channels:read, channels:history, users:read,
 // users:read.email, and for private channels groups:read, groups:history.
@@ -41,6 +43,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/slack-go/slack"
@@ -63,6 +66,8 @@ type Config struct {
 	APIBase        string   `json:"api_base"`
 	LookbackDays   *int64   `json:"lookback_days"`
 	MaxHistoryDays *int64   `json:"max_history_days"`
+	// SigningSecret checks the Events API webhook; the server reads it.
+	SigningSecret string `json:"signing_secret"`
 }
 
 // Connector reads one Slack workspace.
@@ -74,12 +79,27 @@ type Connector struct {
 	log        *slog.Logger
 	// now is replaceable in tests.
 	now func() time.Time
+
+	// The workspace's id, URL and people, kept for Fetch so a live read
+	// does not list every user each time.
+	mu sync.Mutex
+	ws *workspace
 }
+
+// workspace is what a thread's document needs besides the thread.
+type workspace struct {
+	teamID, teamURL string
+	names           map[string]string
+	at              time.Time
+}
+
+// workspaceTTL is how long Fetch trusts the workspace it read last.
+const workspaceTTL = 10 * time.Minute
 
 // New is the slack Factory.
 func New(config json.RawMessage, env connector.Env) (connector.Connector, error) {
 	var cfg Config
-	if err := json.Unmarshal(config, &cfg); err != nil {
+	if err := env.DecodeConfig(config, &cfg); err != nil {
 		return nil, fmt.Errorf("slack source config: %w", err)
 	}
 	if strings.TrimSpace(cfg.Token) == "" {
@@ -252,6 +272,7 @@ func (c *Connector) directory(ctx context.Context, st *cursorState) ([]connector
 		return nil, err
 	}
 	st.Names = ppl.names
+	c.keep(&workspace{teamID: auth.TeamID, teamURL: auth.URL, names: ppl.names})
 	var events []connector.Event
 	var full []string
 	for _, u := range ppl.users {
@@ -315,6 +336,11 @@ func (c *Connector) directory(ctx context.Context, st *cursorState) ([]connector
 			}
 			sort.Strings(members)
 			events = append(events, connector.Group{Group: ChannelGroup(ch.ID), Members: members})
+			if was, known := st.Private[ch.ID]; known && !was {
+				// Just made private: its threads are open to the workspace
+				// until its own batch reads them again, so remove them now.
+				events = append(events, connector.RetainRange{From: ch.ID + "/", To: ch.ID + "/~"})
+			}
 		} else if st.Private[ch.ID] {
 			// Once private, now public: its old member group no longer
 			// guards anything.
@@ -511,20 +537,44 @@ func (c *Connector) Fetch(ctx context.Context, externalID string) (connector.Doc
 	if len(thread) == 0 || thread[0].Timestamp != ts || !isRoot(thread[0]) {
 		return connector.Document{}, connector.ErrGone
 	}
-	auth, err := c.api.AuthTestContext(ctx)
-	if err != nil {
-		return connector.Document{}, fmt.Errorf("slack auth.test: %w", err)
-	}
-	ppl, err := c.people(ctx)
+	ws, err := c.workspace(ctx)
 	if err != nil {
 		return connector.Document{}, err
 	}
-	st := &cursorState{TeamID: auth.TeamID, TeamURL: auth.URL, Names: ppl.names}
+	st := &cursorState{TeamID: ws.teamID, TeamURL: ws.teamURL, Names: ws.names}
 	doc, _, ok := c.document(channel{ID: info.ID, Name: info.Name, Private: info.IsPrivate}, st, thread)
 	if !ok {
 		return connector.Document{}, connector.ErrGone
 	}
 	return doc, nil
+}
+
+// workspace returns the workspace as read within workspaceTTL, reading it
+// again when older. One read serves concurrent callers.
+func (c *Connector) workspace(ctx context.Context) (*workspace, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ws != nil && c.now().Sub(c.ws.at) < workspaceTTL {
+		return c.ws, nil
+	}
+	auth, err := c.api.AuthTestContext(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("slack auth.test: %w", err)
+	}
+	ppl, err := c.people(ctx)
+	if err != nil {
+		return nil, err
+	}
+	c.ws = &workspace{teamID: auth.TeamID, teamURL: auth.URL, names: ppl.names, at: c.now()}
+	return c.ws, nil
+}
+
+// keep saves a workspace a sync just read, for Fetch.
+func (c *Connector) keep(ws *workspace) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ws.at = c.now()
+	c.ws = ws
 }
 
 // gone reports Slack errors that mean the item is not there for the bot.

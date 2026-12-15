@@ -169,12 +169,15 @@ func TestConfig(t *testing.T) {
 	if _, err := New(json.RawMessage(`{"token":"x","api_base":"http://127.0.0.1:1/api"}`), connector.Env{}); err == nil {
 		t.Error("a custom api_base needs AllowCustomEndpoints")
 	}
-	for _, cfg := range []string{`{"token":"x"}`, `{"token":"x","api_base":"https://slack.com/api/"}`, `{"token":"x","api_base":"https://slack.com/api"}`} {
+	for _, cfg := range []string{`{"token":"x"}`, `{"token":"x","api_base":"https://slack.com/api/"}`, `{"token":"x","api_base":"https://slack.com/api"}`,
+		`{"token":"x","signing_secret":"env:QUARRY_SOURCE_SLACK_SIGNING","group_namespaces":["files"]}`} {
 		if _, err := New(json.RawMessage(cfg), connector.Env{}); err != nil {
 			t.Errorf("%s: %v", cfg, err)
 		}
 	}
-	for _, cfg := range []string{`{}`, `{"token":""}`, `{"token":"x","max_history_days":0}`, `{"token":"x","lookback_days":-1}`} {
+	for _, cfg := range []string{`{}`, `{"token":""}`, `{"token":"x","max_history_days":0}`, `{"token":"x","lookback_days":-1}`,
+		// A misspelt key would otherwise mean every channel.
+		`{"token":"x","channel":["general"]}`} {
 		if _, err := New(json.RawMessage(cfg), connector.Env{}); err == nil {
 			t.Errorf("%s should be refused", cfg)
 		}
@@ -217,7 +220,21 @@ func TestPrivacyChangeRereadsTheChannel(t *testing.T) {
 	sh.w.Channels[0].Private = true
 	sh.w.Channels[0].Members = []string{"U1"}
 	fake.mu.Unlock()
-	st, cur, _ = s.Run(t, c, "slack", cur)
+	// The directory batch alone already takes the channel's threads away
+	// from the workspace; its own batch reads them back for its members.
+	b, err := c.NextBatch(context.Background(), cur)
+	if err != nil || !b.More {
+		t.Fatal(b.More, err)
+	}
+	if _, err := s.Apply("slack", b.Events); err != nil {
+		t.Fatal(err)
+	}
+	for _, word := range []string{"initech", "hooli"} {
+		if canRead(s, "ben@acme.com", word) {
+			t.Errorf("ben reads %q between the directory batch and the channel's batch", word)
+		}
+	}
+	st, cur, _ = s.Run(t, c, "slack", b.Cursor)
 	if st.Upserted != 2 {
 		t.Errorf("both threads are sent again with the new ACL: %+v", st)
 	}
@@ -316,6 +333,24 @@ func TestFetch(t *testing.T) {
 	d, err := c.Fetch(context.Background(), "C_GEN/"+ts(base, -300))
 	if err != nil || strings.Join(d.ACL, ",") != "group:slack:C_GEN" {
 		t.Errorf("fetch carries the channel's current ACL: %v %v", d.ACL, err)
+	}
+	// Repeated fetches read the workspace's people once, not each time.
+	before := fake.count("users.list") + fake.count("auth.test")
+	for range 3 {
+		if _, err := c.Fetch(context.Background(), "C_GEN/"+ts(base, -300)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := fake.count("users.list") + fake.count("auth.test"); got != before {
+		t.Errorf("fetches read the workspace again: %d calls, then %d", before, got)
+	}
+	// Once the copy is old, it is read again.
+	c.now = func() time.Time { return time.Now().Add(workspaceTTL + time.Minute) }
+	if _, err := c.Fetch(context.Background(), "C_GEN/"+ts(base, -300)); err != nil {
+		t.Fatal(err)
+	}
+	if fake.count("auth.test") == 0 || fake.count("users.list")+fake.count("auth.test") == before {
+		t.Error("an old copy of the workspace is read again")
 	}
 	off := fake.connector(t, map[string]any{"include_private": false})
 	gone = append(gone, "C_GEN/"+ts(base, -300))

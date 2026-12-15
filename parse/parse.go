@@ -24,9 +24,16 @@ const (
 	MaxFileBytes = 25 << 20
 	// MaxTextBytes caps the text kept from one document.
 	MaxTextBytes = 4 << 20
-	// maxUnzipped caps what an Office file may expand to.
+	// maxUnzipped caps what an Office file may expand to, as its parts
+	// declare; archive/zip refuses a part that holds more than it declares.
+	// Parts are streamed, so this bounds work, not memory.
 	maxUnzipped = 200 << 20
 )
+
+// maxToken caps one XML token (a run of text, a tag) of an Office part:
+// encoding/xml holds a whole token in memory before handing it over. Text
+// past MaxTextBytes is not kept anyway. A variable for tests.
+var maxToken = 2 * MaxTextBytes
 
 var ErrTooLarge = errors.New("file is too large")
 
@@ -242,13 +249,59 @@ func openZip(b []byte) (*zip.Reader, error) {
 	return z, nil
 }
 
-func readZipFile(f *zip.File) ([]byte, error) {
+// part streams the XML of one part of an Office file, without reading the
+// part into memory.
+type part struct {
+	rc io.ReadCloser
+	d  *xml.Decoder
+	// since counts the bytes read for the token being decoded.
+	since int
+	// err is a read error other than the part's end: a damaged file.
+	err error
+}
+
+var errTokenTooLarge = errors.New("an XML token is too large")
+
+func openPart(f *zip.File) (*part, error) {
 	rc, err := f.Open()
 	if err != nil {
 		return nil, err
 	}
-	defer rc.Close()
-	return io.ReadAll(io.LimitReader(rc, maxUnzipped))
+	p := &part{rc: rc}
+	p.d = xml.NewDecoder(p)
+	return p, nil
+}
+
+// Read feeds the decoder, refusing to give one token more than maxToken
+// bytes. The decoder reads through a small buffer, so the count is off by
+// at most its size.
+func (p *part) Read(b []byte) (int, error) {
+	if p.since >= maxToken {
+		return 0, errTokenTooLarge
+	}
+	if len(b) > maxToken-p.since {
+		b = b[:maxToken-p.since]
+	}
+	n, err := p.rc.Read(b)
+	p.since += n
+	if err != nil && err != io.EOF {
+		p.err = err
+	}
+	return n, err
+}
+
+// Token returns the next token; it ends with an error at the part's end
+// or at a token too large.
+func (p *part) Token() (xml.Token, error) {
+	p.since = 0
+	return p.d.Token()
+}
+
+// Close closes the part, returning the read error that ended it early, if
+// any; a token too large is not one, the text before it is kept.
+func (p *part) Close() error {
+	p.rc.Close()
+	return p.err
 }
 
 // office reads the text runs of the parts whose names start with prefixes,
@@ -271,11 +324,14 @@ func office(prefixes ...string) extractor {
 		sort.Slice(parts, func(i, j int) bool { return naturalLess(parts[i].Name, parts[j].Name) })
 		var out strings.Builder
 		for _, f := range parts {
-			data, err := readZipFile(f)
+			p, err := openPart(f)
 			if err != nil {
 				return "", err
 			}
-			out.WriteString(xmlRuns(data, "t", "p"))
+			xmlRuns(&out, p, "t", "p")
+			if err := p.Close(); err != nil {
+				return "", err
+			}
 			out.WriteString("\n\n")
 			if out.Len() > MaxTextBytes {
 				break
@@ -285,16 +341,15 @@ func office(prefixes ...string) extractor {
 	}
 }
 
-// xmlRuns concatenates the text of elements named text, starting a new line
-// at each element named para.
-func xmlRuns(data []byte, text, para string) string {
-	d := xml.NewDecoder(bytes.NewReader(data))
-	var out strings.Builder
+// xmlRuns writes the text of elements named text to out, starting a new
+// line at each element named para, until the part ends or out passes
+// MaxTextBytes.
+func xmlRuns(out *strings.Builder, p *part, text, para string) {
 	in := false
 	for {
-		tok, err := d.Token()
+		tok, err := p.Token()
 		if err != nil {
-			return out.String()
+			return
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
@@ -313,7 +368,7 @@ func xmlRuns(data []byte, text, para string) string {
 			if in {
 				out.Write(t)
 				if out.Len() > MaxTextBytes {
-					return out.String()
+					return
 				}
 			}
 		}
@@ -331,11 +386,14 @@ func xlsx(b []byte) (string, error) {
 	for _, f := range z.File {
 		switch {
 		case f.Name == "xl/sharedStrings.xml":
-			data, err := readZipFile(f)
+			p, err := openPart(f)
 			if err != nil {
 				return "", err
 			}
-			shared = sharedStrings(data)
+			shared = sharedStrings(p)
+			if err := p.Close(); err != nil {
+				return "", err
+			}
 		case strings.HasPrefix(f.Name, "xl/worksheets/sheet") && strings.HasSuffix(f.Name, ".xml"):
 			sheets = append(sheets, f)
 		}
@@ -343,74 +401,90 @@ func xlsx(b []byte) (string, error) {
 	sort.Slice(sheets, func(i, j int) bool { return naturalLess(sheets[i].Name, sheets[j].Name) })
 	var out strings.Builder
 	for _, f := range sheets {
-		data, err := readZipFile(f)
+		full, err := sheet(f, shared, &out)
 		if err != nil {
 			return "", err
 		}
-		d := xml.NewDecoder(bytes.NewReader(data))
-		var cellType string
-		var inV bool
-		var row []string
-		rowBytes := 0
-		for {
-			tok, err := d.Token()
-			if err != nil {
-				break
-			}
-			switch t := tok.(type) {
-			case xml.StartElement:
-				switch t.Name.Local {
-				case "c":
-					cellType = ""
-					for _, a := range t.Attr {
-						if a.Name.Local == "t" {
-							cellType = a.Value
-						}
-					}
-				case "v", "t":
-					inV = true
-				}
-			case xml.EndElement:
-				switch t.Name.Local {
-				case "v", "t":
-					inV = false
-				case "row":
-					if len(row) > 0 {
-						out.WriteString(strings.Join(row, "\t"))
-						out.WriteByte('\n')
-					}
-					row, rowBytes = row[:0], 0
-				}
-			case xml.CharData:
-				if !inV {
-					continue
-				}
-				v := string(t)
-				if cellType == "s" {
-					var i int
-					if _, err := fmt.Sscan(v, &i); err == nil && i >= 0 && i < len(shared) {
-						v = shared[i]
-					}
-				}
-				// A shared string may be referenced many times; stop once the
-				// sheet's text passes the cap instead of expanding them all.
-				if out.Len()+rowBytes+len(v) > MaxTextBytes {
-					if len(row) > 0 {
-						out.WriteString(strings.Join(row, "\t"))
-					}
-					return out.String(), nil
-				}
-				rowBytes += len(v) + 1
-				row = append(row, v)
-			}
+		if full {
+			break
 		}
-		out.WriteString("\n")
 	}
 	return out.String(), nil
 }
 
-func sharedStrings(data []byte) []string {
-	d := xml.NewDecoder(bytes.NewReader(data))
+// sheet writes one worksheet's rows to out, a row per line; full says the
+// text reached MaxTextBytes.
+func sheet(f *zip.File, shared []string, out *strings.Builder) (full bool, err error) {
+	d, err := openPart(f)
+	if err != nil {
+		return false, err
+	}
+	defer func() {
+		if cerr := d.Close(); err == nil {
+			err = cerr
+		}
+	}()
+	var cellType string
+	var inV bool
+	var row []string
+	rowBytes := 0
+	for {
+		tok, err := d.Token()
+		if err != nil {
+			break
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			switch t.Name.Local {
+			case "c":
+				cellType = ""
+				for _, a := range t.Attr {
+					if a.Name.Local == "t" {
+						cellType = a.Value
+					}
+				}
+			case "v", "t":
+				inV = true
+			}
+		case xml.EndElement:
+			switch t.Name.Local {
+			case "v", "t":
+				inV = false
+			case "row":
+				if len(row) > 0 {
+					out.WriteString(strings.Join(row, "\t"))
+					out.WriteByte('\n')
+				}
+				row, rowBytes = row[:0], 0
+			}
+		case xml.CharData:
+			if !inV {
+				continue
+			}
+			v := string(t)
+			if cellType == "s" {
+				var i int
+				if _, err := fmt.Sscan(v, &i); err == nil && i >= 0 && i < len(shared) {
+					v = shared[i]
+				}
+			}
+			// A shared string may be referenced many times; stop once the
+			// sheet's text passes the cap instead of expanding them all.
+			if out.Len()+rowBytes+len(v) > MaxTextBytes {
+				if len(row) > 0 {
+					out.WriteString(strings.Join(row, "\t"))
+				}
+				return true, nil
+			}
+			rowBytes += len(v) + 1
+			row = append(row, v)
+		}
+	}
+	out.WriteString("\n")
+	return false, nil
+}
+
+func sharedStrings(d *part) []string {
 	var out []string
 	var cur strings.Builder
 	inT := false

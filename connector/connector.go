@@ -7,13 +7,18 @@
 package connector
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"reflect"
+	"slices"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 )
 
@@ -108,6 +113,12 @@ type Env struct {
 	AllowCustomEndpoints bool
 	// FilesRoot confines the files connector; empty disables it.
 	FilesRoot string
+	// StoredConfig says the config was accepted when its source was made
+	// and is now read again for a sync or a live read. Env.DecodeConfig
+	// then logs unknown keys and ignores them instead of refusing them: a
+	// source's config cannot be edited, so a stray key stored before keys
+	// were checked must not stop the source for good.
+	StoredConfig bool
 }
 
 // Factory builds a connector from a source's config, with secret references
@@ -173,4 +184,124 @@ func (e Env) Endpoint(configured, vendor string) (string, error) {
 		return "", fmt.Errorf("custom endpoint %q is not allowed; set QUARRY_ALLOW_CUSTOM_ENDPOINTS for tests or proxies", configured)
 	}
 	return configured, nil
+}
+
+// ServerKeys are config keys the server itself reads from any source's
+// config; connectors do not see them, and DecodeConfig lets them through.
+var ServerKeys = []string{"group_namespaces"}
+
+// DecodeConfig reads a source's config into v, refusing keys v does not
+// have (besides ServerKeys): a misspelt setting must not quietly fall back
+// to a default, which is often the widest one (every repository, every
+// channel, public).
+func DecodeConfig(config json.RawMessage, v any) error {
+	if len(config) == 0 {
+		config = json.RawMessage("{}")
+	}
+	var keys map[string]json.RawMessage
+	if json.Unmarshal(config, &keys) == nil {
+		trimmed := false
+		for _, k := range ServerKeys {
+			if _, ok := keys[k]; ok {
+				delete(keys, k)
+				trimmed = true
+			}
+		}
+		if trimmed {
+			var err error
+			if config, err = json.Marshal(keys); err != nil {
+				return err
+			}
+		}
+	}
+	dec := json.NewDecoder(bytes.NewReader(config))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	if dec.More() {
+		return errors.New("config holds more than one JSON value")
+	}
+	return nil
+}
+
+// DecodeConfig reads a source's config into v as the package's
+// DecodeConfig does, except that for a StoredConfig unknown keys are
+// logged, by name only, and ignored.
+func (e Env) DecodeConfig(config json.RawMessage, v any) error {
+	err := DecodeConfig(config, v)
+	if err == nil || !e.StoredConfig || !strings.HasPrefix(err.Error(), unknownFieldPrefix) {
+		return err
+	}
+	// Start again from the zero value: the strict decode stopped midway.
+	rv := reflect.ValueOf(v).Elem()
+	rv.Set(reflect.Zero(rv.Type()))
+	if len(config) == 0 {
+		config = json.RawMessage("{}")
+	}
+	if err := json.Unmarshal(config, v); err != nil {
+		return err
+	}
+	keys := unknownKeys(config, rv.Type())
+	if len(keys) == 0 {
+		// A key inside a nested object; the error names it.
+		name, _ := strconv.Unquote(strings.TrimPrefix(err.Error(), unknownFieldPrefix))
+		keys = []string{name}
+	}
+	log := e.Log
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
+	log.Warn("the source's config has keys this version does not read; ignoring them", "keys", keys)
+	return nil
+}
+
+// unknownFieldPrefix starts encoding/json's error for a key a struct does
+// not have, when unknown fields are disallowed.
+const unknownFieldPrefix = "json: unknown field "
+
+// unknownKeys lists config's top-level keys that no field of t (a struct,
+// with its embedded structs) takes, nor the server; encoding/json matches
+// names without regard to case, and so does this.
+func unknownKeys(config json.RawMessage, t reflect.Type) []string {
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(config, &obj) != nil || t.Kind() != reflect.Struct {
+		return nil
+	}
+	var names []string
+	var collect func(reflect.Type)
+	collect = func(t reflect.Type) {
+		for f := range t.Fields() {
+			tag := f.Tag.Get("json")
+			if tag == "-" {
+				continue
+			}
+			name, _, _ := strings.Cut(tag, ",")
+			ft := f.Type
+			if ft.Kind() == reflect.Pointer {
+				ft = ft.Elem()
+			}
+			if f.Anonymous && name == "" && ft.Kind() == reflect.Struct {
+				collect(ft)
+				continue
+			}
+			if !f.IsExported() {
+				continue
+			}
+			if name == "" {
+				name = f.Name
+			}
+			names = append(names, name)
+		}
+	}
+	collect(t)
+	names = append(names, ServerKeys...)
+	var out []string
+	for k := range obj {
+		if !slices.ContainsFunc(names, func(n string) bool { return strings.EqualFold(n, k) }) {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
+	return out
 }

@@ -70,7 +70,9 @@ type gFile struct {
 }
 
 type gChange struct {
-	Seq     uint64
+	Seq uint64
+	// FileID is the changed file; "drive:<id>" is a change to a shared
+	// drive itself, which has no file id.
 	FileID  string
 	Subject string // "" for everyone
 }
@@ -118,10 +120,12 @@ type fakeGoogle struct {
 	tokens      atomic.Int64
 	staticToken string // access-token mode: this token acts as staticUser
 	staticUser  string
+	// calls counts API requests by path; guarded by mu.
+	calls map[string]int
 }
 
 func newFakeGoogle(t *testing.T, w func() *gWorld) *fakeGoogle {
-	f := &fakeGoogle{world: w}
+	f := &fakeGoogle{world: w, calls: map[string]int{}}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.srv.Close)
 	return f
@@ -258,6 +262,7 @@ func (f *fakeGoogle) serve(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	wd := f.world()
+	f.calls[strings.TrimPrefix(r.URL.Path, "/")]++
 	q := r.URL.Query()
 	p := strings.TrimPrefix(r.URL.Path, "/")
 	switch {
@@ -277,11 +282,15 @@ func (f *fakeGoogle) serve(w http.ResponseWriter, r *http.Request) {
 			if c.Seq < seq || (c.Subject != "" && c.Subject != who) {
 				continue
 			}
+			if id, ok := strings.CutPrefix(c.FileID, "drive:"); ok {
+				out = append(out, map[string]any{"changeType": "drive", "driveId": id, "removed": true})
+				continue
+			}
 			file := wd.file(c.FileID)
 			if file != nil && file.visible(who) {
-				out = append(out, map[string]any{"fileId": c.FileID, "removed": false, "file": f.meta(wd, file, who, true)})
+				out = append(out, map[string]any{"changeType": "file", "fileId": c.FileID, "removed": false, "file": f.meta(wd, file, who, true)})
 			} else {
-				out = append(out, map[string]any{"fileId": c.FileID, "removed": true})
+				out = append(out, map[string]any{"changeType": "file", "fileId": c.FileID, "removed": true})
 			}
 		}
 		items, next := page(out, off, 2)
@@ -408,4 +417,11 @@ func pdf(text string) []byte {
 	}
 	fmt.Fprintf(&b, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objects)+1, xref)
 	return b.Bytes()
+}
+
+// count returns how many requests a path has had.
+func (f *fakeGoogle) count(path string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls[path]
 }

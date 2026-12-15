@@ -16,10 +16,12 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"path/filepath"
 	"sort"
-	"strings"
 	"time"
 
+	"github.com/dholliday3/quarry/acl"
+	"github.com/dholliday3/quarry/connectors/files"
 	"github.com/dholliday3/quarry/parse"
 )
 
@@ -100,23 +102,12 @@ func Take(ctx context.Context, scanners ...Scanner) (Inventory, error) {
 	return inv, nil
 }
 
-// Dir scans a folder by the files connector's rules: supported files up to
-// parse.MaxFileBytes, hidden files and folders skipped, symlinks followed
-// only to files inside the folder, and folders whose .quarry-acl names
-// nobody left out. Folders it cannot read are counted, not fatal.
+// Dir scans a folder by the files connector's rules, which it reuses:
+// supported files up to parse.MaxFileBytes, hidden files and folders
+// skipped, symlinks read as their target inside the folder (and only when
+// the link's folder has the target's ACL), and files nobody may read (a
+// .quarry-acl naming nobody, or one that cannot be read) left out. Folders it cannot read are counted, not fatal.
 type Dir struct{ Root string }
-
-// aclFile is the files connector's permission file.
-const aclFile = ".quarry-acl"
-
-func hidden(rel string) bool {
-	for _, part := range strings.Split(rel, "/") {
-		if strings.HasPrefix(part, ".") && part != "." {
-			return true
-		}
-	}
-	return false
-}
 
 func (d Dir) Scan(ctx context.Context, fn func(Item) error) error {
 	_, err := d.walk(ctx, fn)
@@ -126,39 +117,22 @@ func (d Dir) Scan(ctx context.Context, fn func(Item) error) error {
 // walk calls fn for every file and returns how many folders it could not
 // read.
 func (d Dir) walk(ctx context.Context, fn func(Item) error) (int, error) {
-	root, err := os.OpenRoot(d.Root)
+	base, err := filepath.Abs(d.Root)
+	if err != nil {
+		return 0, err
+	}
+	if base, err = filepath.EvalSymlinks(base); err != nil {
+		return 0, err
+	}
+	root, err := os.OpenRoot(base)
 	if err != nil {
 		return 0, err
 	}
 	defer root.Close()
 	unreadable := 0
-	closed := map[string]bool{} // folder -> its .quarry-acl names nobody
-	isClosed := func(dir string) bool {
-		for ; ; dir = path.Dir(dir) {
-			c, ok := closed[dir]
-			if !ok {
-				c = false
-				if data, err := root.ReadFile(path.Join(dir, aclFile)); err == nil {
-					c = true
-					for _, line := range strings.Split(string(data), "\n") {
-						line, _, _ = strings.Cut(line, "#")
-						if strings.TrimSpace(line) != "" {
-							c = false
-							break
-						}
-					}
-					closed[dir] = c
-					return c
-				}
-				closed[dir] = false
-			} else if c {
-				return true
-			}
-			if dir == "." {
-				return false
-			}
-		}
-	}
+	// Any ACL will do for the default: the scan only asks whether someone
+	// may read a folder.
+	acls := files.NewACLs(root, []string{acl.Public})
 	err = fs.WalkDir(root.FS(), ".", func(p string, e fs.DirEntry, err error) error {
 		if err != nil {
 			if p != "." {
@@ -174,19 +148,21 @@ func (d Dir) walk(ctx context.Context, fn func(Item) error) (int, error) {
 			return err
 		}
 		if p == "." || e.IsDir() {
-			if p != "." && hidden(p) {
+			if p != "." && files.Hidden(p) {
 				return fs.SkipDir
 			}
 			return nil
 		}
-		if hidden(p) {
+		if files.Hidden(p) {
 			return nil
 		}
+		src := p
 		var info fs.FileInfo
 		switch {
 		case e.Type()&fs.ModeSymlink != 0:
-			if info, err = root.Stat(p); err != nil || !info.Mode().IsRegular() {
-				return nil // leaves the folder, broken, or a folder
+			var ok bool
+			if src, info, ok = files.Link(root, base, p); !ok {
+				return nil // broken, hidden, unsupported, outside the folder, or a folder
 			}
 		case e.Type().IsRegular():
 			if info, err = e.Info(); err != nil {
@@ -195,8 +171,8 @@ func (d Dir) walk(ctx context.Context, fn func(Item) error) (int, error) {
 		default:
 			return nil
 		}
-		if isClosed(path.Dir(p)) {
-			return nil
+		if len(acls.File(p, src)) == 0 {
+			return nil // nobody may read it, or a link across ACLs
 		}
 		return fn(Item{
 			ExternalID: p,

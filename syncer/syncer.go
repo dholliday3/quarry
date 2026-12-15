@@ -6,6 +6,8 @@ package syncer
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -35,6 +37,23 @@ type Runner struct {
 
 	mu      sync.Mutex
 	running map[string]bool
+
+	// Live readers by source id, kept for fetchTTL.
+	fetchMu  sync.Mutex
+	fetchers map[string]cachedFetcher
+}
+
+// fetchTTL is how long a source's live reader serves Fetches before it is
+// built again. Keeping it lets the caches a connector holds for Fetch (a
+// workspace's people, a domain's users) serve more than one read.
+const fetchTTL = 10 * time.Minute
+
+type cachedFetcher struct {
+	f connector.Fetcher
+	// config is a digest of the kind and the config with its secrets
+	// resolved: a changed config or secret builds a new reader.
+	config  [sha256.Size]byte
+	expires time.Time
 }
 
 func (r *Runner) defaults() {
@@ -53,19 +72,45 @@ func (r *Runner) defaults() {
 	}
 }
 
-// Build makes the connector for a source, with secrets resolved.
+// Build makes the connector for a stored source, with secrets resolved.
+// Its config was checked strictly when the source was made; here a key the
+// connector does not read is logged and ignored, so it cannot stop a
+// source whose config cannot be edited.
 func (r *Runner) Build(ctx context.Context, src model.Source) (connector.Connector, error) {
 	cfg, err := r.Secrets.Resolve(ctx, src.TenantID, src.Config)
 	if err != nil {
 		return nil, err
 	}
-	return r.Registry.Build(src.Kind, cfg, r.Env)
+	return r.build(src, cfg)
+}
+
+func (r *Runner) build(src model.Source, cfg json.RawMessage) (connector.Connector, error) {
+	env := r.Env
+	env.StoredConfig = true
+	if env.Log != nil {
+		env.Log = env.Log.With("source", src.Name, "kind", src.Kind)
+	}
+	return r.Registry.Build(src.Kind, cfg, env)
 }
 
 // Fetcher returns the live reader for an index-only source; it is the
-// engine's LiveFetch hook.
+// engine's LiveFetch hook. A source's reader is kept for fetchTTL and
+// shared by concurrent Fetches; a change to its config or to a secret it
+// uses builds a new one.
 func (r *Runner) Fetcher(ctx context.Context, src model.Source) (connector.Fetcher, error) {
-	c, err := r.Build(ctx, src)
+	cfg, err := r.Secrets.Resolve(ctx, src.TenantID, src.Config)
+	if err != nil {
+		return nil, err
+	}
+	digest := sha256.Sum256(append([]byte(src.Kind+"\x00"), cfg...))
+	now := time.Now()
+	r.fetchMu.Lock()
+	cached, ok := r.fetchers[src.ID]
+	r.fetchMu.Unlock()
+	if ok && cached.config == digest && now.Before(cached.expires) {
+		return cached.f, nil
+	}
+	c, err := r.build(src, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -73,6 +118,18 @@ func (r *Runner) Fetcher(ctx context.Context, src model.Source) (connector.Fetch
 	if !ok {
 		return nil, fmt.Errorf("%s sources cannot read items live", src.Kind)
 	}
+	r.fetchMu.Lock()
+	defer r.fetchMu.Unlock()
+	if r.fetchers == nil {
+		r.fetchers = map[string]cachedFetcher{}
+	}
+	// Drop expired readers, such as those of deleted sources.
+	for id, c := range r.fetchers {
+		if !now.Before(c.expires) {
+			delete(r.fetchers, id)
+		}
+	}
+	r.fetchers[src.ID] = cachedFetcher{f: f, config: digest, expires: now.Add(fetchTTL)}
 	return f, nil
 }
 

@@ -46,11 +46,13 @@ type fakeSlack struct {
 	// rateLimitFirstHistory answers the first history call with a 429.
 	rateLimitFirstHistory bool
 	historyCalls          atomic.Int64
-	srv                   *httptest.Server
+	// calls counts requests by method; guarded by mu.
+	calls map[string]int
+	srv   *httptest.Server
 }
 
 func newFake(t *testing.T, w func() *world) *fakeSlack {
-	f := &fakeSlack{world: w, token: "xoxb-test"}
+	f := &fakeSlack{world: w, token: "xoxb-test", calls: map[string]int{}}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.srv.Close)
 	return f
@@ -128,6 +130,7 @@ func (f *fakeSlack) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	f.mu.Lock()
 	wd := f.world()
+	f.calls[method]++
 	f.mu.Unlock()
 	channel := func() *fakeChannel {
 		for i := range wd.Channels {
@@ -235,4 +238,11 @@ func (f *fakeSlack) serve(w http.ResponseWriter, r *http.Request) {
 	default:
 		fail(w, "unknown_method")
 	}
+}
+
+// count returns how many requests a method has had.
+func (f *fakeSlack) count(method string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls[method]
 }

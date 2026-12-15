@@ -71,6 +71,7 @@ import (
 
 	"github.com/dholliday3/quarry/acl"
 	"github.com/dholliday3/quarry/connector"
+	"github.com/dholliday3/quarry/internal/connutil"
 )
 
 // Kind is the source kind this package registers.
@@ -114,9 +115,6 @@ const (
 	defaultPerPage = 100
 	// maxComments caps the comments read per issue; the newest are kept.
 	maxComments = 500
-	// maxWait is the longest the connector waits for a rate limit to reset;
-	// a longer wait fails the run, which is retried later.
-	maxWait = 15 * time.Minute
 	// profileTTL is how long a looked-up email is trusted; profileKeep how
 	// long an unused one is kept.
 	profileTTL  = 24 * time.Hour
@@ -127,18 +125,12 @@ const (
 	// maxVerify caps the issues a reconciling run reads one by one before
 	// removing them; the rest are kept until the next reconciling run.
 	maxVerify = 100
-	// overlap is how far back each read reaches before the last one, so
-	// updates in the same second, or seen late, are not missed.
-	overlap = 2 * time.Minute
-	// maxRunAge restarts a run that has gone on this long, so memberships
-	// and visibility are read again.
-	maxRunAge = 48 * time.Hour
 )
 
 // New is the github Factory.
 func New(config json.RawMessage, env connector.Env) (connector.Connector, error) {
 	var cfg Config
-	if err := json.Unmarshal(config, &cfg); err != nil {
+	if err := env.DecodeConfig(config, &cfg); err != nil {
 		return nil, fmt.Errorf("github source config: %w", err)
 	}
 	cfg.Owner = strings.TrimSpace(cfg.Owner)
@@ -149,7 +141,7 @@ func New(config json.RawMessage, env connector.Env) (connector.Connector, error)
 		return nil, errors.New("github source config: owner is a user or organization name, such as acme")
 	}
 	c := &Connector{owner: cfg.Owner, repos: map[string]bool{}, issues: true, prs: true, comments: true,
-		emails: map[string]string{}, reconcile: 6 * time.Hour, log: env.Log, now: time.Now, sleep: sleepCtx, perPage: defaultPerPage}
+		emails: map[string]string{}, reconcile: 6 * time.Hour, log: env.Log, now: time.Now, sleep: connutil.Sleep, perPage: defaultPerPage}
 	for _, r := range cfg.Repos {
 		r = strings.TrimSpace(r)
 		if r == "" {
@@ -225,17 +217,6 @@ func hostOf(u string) string {
 	u = strings.TrimPrefix(strings.TrimPrefix(u, "https://"), "http://")
 	host, _, _ := strings.Cut(u, "/")
 	return strings.ToLower(host)
-}
-
-func sleepCtx(ctx context.Context, d time.Duration) error {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
-	}
 }
 
 // RepoGroup is the token of the people who can read a private repository.
@@ -327,7 +308,7 @@ func (c *Connector) NextBatch(ctx context.Context, cursor string) (connector.Bat
 	if st.People == nil {
 		st.People = map[string]person{}
 	}
-	if st.Repos != nil && st.Started != 0 && c.now().Sub(time.Unix(st.Started, 0)) > maxRunAge {
+	if st.Repos != nil && st.Started != 0 && c.now().Sub(time.Unix(st.Started, 0)) > connutil.MaxRunAge {
 		c.log.Warn("github: a run went on too long; starting again so memberships are current", "owner", c.owner)
 		st.Repos = nil
 	}
@@ -542,7 +523,7 @@ func (c *Connector) step(ctx context.Context, st *cursorState) ([]connector.Even
 	// ended (less the overlap).
 	st.Step = "list"
 	if since := st.Since[key]; since != "" && !st.Full {
-		st.Window = formatTime(parseTime(since).Add(-overlap))
+		st.Window = formatTime(parseTime(since).Add(-connutil.Overlap))
 	}
 	if !repo.Collab {
 		return nil, nil
@@ -657,7 +638,7 @@ func (c *Connector) listed(ctx context.Context, st *cursorState, repo runRepo, k
 	since := st.Since[key]
 	var events []connector.Event
 	if st.Full {
-		more, err := c.verify(ctx, st, repo, key)
+		more, complete, err := c.verify(ctx, st, repo, key)
 		if err != nil {
 			return nil, err
 		}
@@ -666,16 +647,19 @@ func (c *Connector) listed(ctx context.Context, st *cursorState, repo runRepo, k
 		st.Seen.each(func(n int) { keep = append(keep, ExternalID(c.owner, repo.Name, n)) })
 		events = append(events, connector.RetainRange{From: key + "#", To: key + "$", Keep: keep})
 		st.Known[key] = st.Listed
-		if since == "" {
-			// Everything was read: the next run starts from when this
-			// listing began.
+		if complete && st.From > since {
+			// Everything updated before this listing began was read, so
+			// the next run starts from then. Not from Newest: an issue
+			// updated meanwhile on a page already read is not in it. When
+			// some unlisted issues were left unread, Since stays: the next
+			// normal run then still reads their updates.
 			st.Since[key] = st.From
 		}
 	} else if st.Newest > since {
 		st.Since[key] = st.Newest
 	}
 	if c.comments && since != "" && !repo.NoIssues {
-		st.Step, st.Page, st.Window = "comments", 1, formatTime(parseTime(since).Add(-overlap))
+		st.Step, st.Page, st.Window = "comments", 1, formatTime(parseTime(since).Add(-connutil.Overlap))
 		return events, nil
 	}
 	c.next(st)
@@ -684,15 +668,15 @@ func (c *Connector) listed(ctx context.Context, st *cursorState, repo runRepo, k
 
 // verify reads, one by one, issues that may be indexed but were not listed:
 // a listing paged while issues were deleted can skip a live one, and only a
-// direct read tells them apart. Live ones are kept and re-read.
-func (c *Connector) verify(ctx context.Context, st *cursorState, repo runRepo, key string) ([]connector.Event, error) {
+// direct read tells them apart. Live ones are kept and re-read. complete is
+// false when more than maxVerify were missing, so some were kept unread.
+func (c *Connector) verify(ctx context.Context, st *cursorState, repo runRepo, key string) (events []connector.Event, complete bool, err error) {
 	var missing []int
 	st.Known[key].each(func(n int) {
 		if !st.Listed.has(n) {
 			missing = append(missing, n)
 		}
 	})
-	var events []connector.Event
 	for i, n := range missing {
 		if i >= maxVerify {
 			// Kept until a later reconciling run reads them.
@@ -702,7 +686,7 @@ func (c *Connector) verify(ctx context.Context, st *cursorState, repo runRepo, k
 		}
 		is, err := c.issue(ctx, repo, n)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if is == nil {
 			continue // deleted or transferred
@@ -714,14 +698,15 @@ func (c *Connector) verify(ctx context.Context, st *cursorState, repo runRepo, k
 		st.Seen.add(n)
 		doc, err := c.document(ctx, repo, is)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		events = append(events, connector.Upsert{Doc: doc})
 	}
 	if len(missing) > maxVerify {
 		c.log.Info("github: some unlisted issues are left for the next reconciling run", "repo", key, "issues", len(missing)-maxVerify)
+		return events, false, nil
 	}
-	return events, nil
+	return events, true, nil
 }
 
 // issue reads one issue or pull request of a repository; nil when it is
@@ -792,7 +777,7 @@ func (c *Connector) listPulls(ctx context.Context, st *cursorState, repo runRepo
 	c.began(st, resp)
 	floor := ""
 	if since != "" {
-		floor = formatTime(parseTime(since).Add(-overlap))
+		floor = formatTime(parseTime(since).Add(-connutil.Overlap))
 	}
 	done := resp.NextPage == 0
 	var events []connector.Event
@@ -1227,7 +1212,7 @@ func (c *Connector) profile(ctx context.Context, st *cursorState, login string) 
 	return p
 }
 
-// call runs one API request, waiting out rate limits (up to maxWait) and
+// call runs one API request, waiting out rate limits (up to connutil.MaxWait) and
 // retrying server errors a few times.
 func (c *Connector) call(ctx context.Context, fn func() error) error {
 	backoff := time.Second
@@ -1253,11 +1238,8 @@ func (c *Connector) call(ctx context.Context, fn func() error) error {
 		default:
 			return err
 		}
-		if wait > maxWait || attempt >= 6 {
-			return fmt.Errorf("github: rate limited for %s; the run will be retried: %w", wait.Round(time.Second), err)
-		}
-		c.log.Info("github: waiting before retrying", "wait", wait.Round(time.Second), "error", err)
-		if err := c.sleep(ctx, max(wait, 0)); err != nil {
+		r := connutil.Retry{Name: "github", Log: c.log, Sleep: c.sleep}
+		if err := r.Wait(ctx, attempt, wait, err, "error", err); err != nil {
 			return err
 		}
 	}

@@ -14,7 +14,7 @@ Every built-in connector passes the same conformance suite
 
 | Field | Meaning |
 | --- | --- |
-| `external_id` | The source's own id. Stable for the document's life, unique within the source. |
+| `external_id` | The source's own id. Stable for the document's life, unique within the source. At most 1024 bytes of UTF-8 with no NUL; a document with an id outside that is skipped and counted as failed. |
 | `title` | Shown in results, and searched as the start of the text. |
 | `text` | Plain text. Or send `file` (`name`, `content_base64`) and Quarry extracts the text from PDF, Word, PowerPoint, Excel, HTML, Markdown or plain text. |
 | `url`, `author`, `updated_at` | Optional. `updated_at` is Unix seconds. |
@@ -180,6 +180,25 @@ that system's permissions.
 | `github` | Issues and pull requests, with comments, in one owner's repositories | Repository visibility: public to everyone, internal to the organization's members, private to its collaborators | Full listing every `reconcile_hours`; removed repositories every run | No; scheduled |
 | `intercom` | Intercom conversations (with replies and internal notes) and Help Center articles | Conversations: the workspace's teammates, or with `conversation_access: assigned` the assigned team or teammate; articles: published to everyone, drafts to teammates | Conversations: a full listing every `reconcile_hours`, removed page by page; articles: every run | No; scheduled |
 | `push` | Anything | Whatever the sender maps | Any | Whenever the sender sends |
+
+Every built-in connector refuses a config key it doesn't read when the source
+is created, so a misspelt setting can't quietly fall back to a default that is
+often the widest one (every repository, every channel, public). A source
+stored before keys were checked keeps syncing: the server ignores the unknown
+keys and logs a warning naming them (never their values) on each sync and live
+read.
+
+### Files
+
+```json
+{"path": "handbook", "acl": ["public"], "url_prefix": "https://git.example/docs"}
+```
+
+- `path` is a folder inside `QUARRY_FILES_ROOT`; after symlinks it must still be inside it. `acl` (default `["public"]`) applies where no `.quarry-acl` does.
+- A `.quarry-acl` holds one token per line and applies to its folder and everything below, until a deeper one replaces it. One that names nobody, or that can't be read, hides its folder: nothing in it is indexed.
+- Hidden files and folders (a name starting with a dot) and files over the size cap are skipped. Symlinked folders are not walked.
+- A symlink to a file is read as its target, and followed only when the target is inside the folder, not hidden, a kind Quarry reads, and in a folder with the same ACL as the link's own. A link across ACLs is skipped (its target is indexed in its own right), so a link can neither publish a private file nor show its own name to the readers of another folder.
+- Each run reads only files whose size, modification time or ACL changed, and ends by removing files that are gone. A large folder is read over several batches from one walk; each batch reads the `.quarry-acl` files again, so one changed mid-run applies to the files sent after it.
 
 ### GitHub
 
