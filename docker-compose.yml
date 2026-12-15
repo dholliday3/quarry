@@ -30,7 +30,8 @@ services:
     environment:
       QUARRY_DATABASE_URL: postgres://quarry:quarry@db:5432/quarry?sslmode=disable
       QUARRY_ADDR: 0.0.0.0:7700
-      # For local trials only; use a long random value anywhere else.
+      # For local trials only; use a long random value anywhere else. Quarry
+      # warns at start while it is this published default.
       QUARRY_ADMIN_TOKEN: ${QUARRY_ADMIN_TOKEN:-qry_local_admin_token_change_me}
       QUARRY_EMBEDDINGS_URL: ${QUARRY_EMBEDDINGS_URL:-}
       QUARRY_EMBEDDINGS_KEY: ${QUARRY_EMBEDDINGS_KEY:-}

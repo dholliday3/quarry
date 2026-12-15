@@ -61,6 +61,17 @@ func TestMemoryRecallFollowsPartitionBindings(t *testing.T) {
 	if status, _ := en.memory(en.service, huge); status != 200 {
 		t.Errorf("huge maxBytes: %d", status)
 	}
+	// A long message is cut to the 4 KB search limit at a character
+	// boundary rather than refused: words past it are not searched, and a
+	// cut inside a character still searches.
+	long := "abc " + strings.Repeat("éé ", 1000) + "payroll"
+	status, body = en.memory(en.service, recall("ocmem_v1_abc", long))
+	if status != 200 || strings.Contains(body["text"].(string), "Onboarding") {
+		t.Errorf("a recall past the query limit: %d %v", status, body)
+	}
+	if status, body = en.memory(en.service, recall("ocmem_v1_abc", "payroll "+strings.Repeat("éé ", 2000))); status != 200 || !strings.Contains(body["text"].(string), "Onboarding") {
+		t.Errorf("a long recall: %d %v", status, body)
+	}
 	// Empty input recalls nothing.
 	_, body = en.memory(en.service, recall("ocmem_v1_abc", " "))
 	if body["text"] != "" || len(body["sources"].([]any)) != 0 {

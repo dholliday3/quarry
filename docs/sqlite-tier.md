@@ -22,6 +22,7 @@ search index; anything else is Postgres.
 ```sh
 QUARRY_DATABASE_URL=sqlite:///var/lib/quarry/quarry.db quarry serve   # absolute
 QUARRY_DATABASE_URL=sqlite:quarry.db quarry serve                     # relative to the working directory
+QUARRY_DATABASE_URL=sqlite:///data/quarry.db                          # in the Docker image, on a volume at /data
 ```
 
 Hosts other than `localhost` and query options (`?mode=memory`) are
@@ -68,7 +69,7 @@ people, and a restart on the same file.
 | Page cache | 64 MB cache, 1 GB memory map, lookups by primary key | The defaults (2 MB cache, no map) made fetching a document cost 20 ms at 10,000 documents; now 0.2 ms. |
 | Vector search | Scan over every vector in memory the caller may see, permissions checked before scoring; candidates then re-checked against the file | Filtering first means a restricted user never loses recall, which approximate indexes that filter afterwards can. The re-check covers the moment between a commit and the in-memory update, so an unshared document is never found by vector even then. |
 | Vector precision | 8-bit in memory, top candidates rescored from the stored float32 vectors | A quarter of the memory and about 1.5 times faster, with the same results in every benchmark. `Options.FullPrecision` keeps float32. |
-| Hybrid | Keyword and vector run side by side, fused by reciprocal rank fusion | Same fusion as the Postgres index. |
+| Hybrid | Keyword and vector run side by side, merged by score: each list's scores scaled to 0..1 and added, the vector list weighted by `QUARRY_HYBRID_ALPHA` (reciprocal rank fusion with `QUARRY_FUSION=rrf`) | Same fusion as the Postgres index. |
 | One process | `Open` takes an exclusive lock on `<file>.lock` (Unix and Windows; Plan 9 and WebAssembly have none) | The in-memory vectors would go stale if another process wrote the file. |
 | Query words | Split on anything but letters, digits and combining marks, each word quoted; up to 128 distinct words | FTS5 syntax in a query is read as words, and decomposed accents (common from macOS and PDFs) still match. |
 
