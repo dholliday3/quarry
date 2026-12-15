@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/dholliday3/quarry/internal/testdb"
+	"github.com/dholliday3/quarry/model"
 	"github.com/dholliday3/quarry/store"
 )
 
@@ -52,5 +53,40 @@ func TestOpenReadsSizesFromIndexesAndDropsTheUnusedKeywordIndex(t *testing.T) {
 	}
 	if !ix.BM25 && (!indexExists(t, st, "passages_fts") || indexExists(t, st, "passages_bm25")) {
 		t.Error("without pg_search the full-text index is the keyword index")
+	}
+}
+
+// A database whose vector indexes are gone (restored without them, say)
+// gets them back at start, rather than searching every vector exactly.
+func TestOpenRebuildsMissingVectorIndexes(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, testdb.URL(t), 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.EnsureTenant(ctx, "t", "T"); err != nil {
+		t.Fatal(err)
+	}
+	src, err := st.CreateSource(ctx, model.Source{TenantID: "t", Kind: "push", Name: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(ctx, st.Pool, false); err != nil {
+		t.Fatal(err)
+	}
+	d := model.Document{ID: model.DocumentID(src.ID, "1"), TenantID: "t", SourceID: src.ID, ExternalID: "1", Title: "One", ContentHash: "h", ACL: []string{"public"}}
+	if err := st.PutDocument(ctx, store.Fence{}, d, []model.Passage{{Text: "one", Embedding: make([]float32, 8)}}, "m"); err != nil {
+		t.Fatal(err)
+	}
+	if indexExists(t, st, "passages_hnsw_8") {
+		t.Fatal("a write made the index; the test means to start without it")
+	}
+	ix, err := Open(ctx, st.Pool, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ix.dims[8] || !indexExists(t, st, "passages_hnsw_8") {
+		t.Errorf("indexed sizes %v; the index for the stored size is missing", ix.dims)
 	}
 }

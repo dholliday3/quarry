@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/pgvector/pgvector-go"
@@ -99,6 +100,10 @@ func (s *Store) PutDocuments(ctx context.Context, f Fence, docs []DocumentWrite,
 	if len(docs) == 0 {
 		return nil
 	}
+	// Every writer locks documents in id order (see lockOrder), so two
+	// transactions over the same documents wait for each other instead of
+	// deadlocking.
+	docs = slices.SortedFunc(slices.Values(docs), func(a, b DocumentWrite) int { return strings.Compare(a.Doc.ID, b.Doc.ID) })
 	return s.Tx(ctx, func(tx pgx.Tx) error {
 		if err := checkFence(ctx, tx, f); err != nil {
 			return err
@@ -106,7 +111,7 @@ func (s *Store) PutDocuments(ctx context.Context, f Fence, docs []DocumentWrite,
 		if ids := ExpectedIDs(docs); len(ids) > 0 {
 			// Lock the rows so a sync's write, delete or permission change
 			// waits for this one, or this one sees it.
-			rows, err := tx.Query(ctx, `SELECT id, content_hash, acl FROM documents WHERE id = ANY($1) ORDER BY id FOR UPDATE`, ids)
+			rows, err := tx.Query(ctx, `SELECT id, content_hash, acl FROM documents WHERE id = ANY($1) ORDER BY `+lockOrder+` FOR UPDATE`, ids)
 			if err != nil {
 				return err
 			}
@@ -213,6 +218,11 @@ func (s *Store) SetACLs(ctx context.Context, f Fence, tenantID string, acls map[
 	return n, err
 }
 
+// lockOrder is the order every write locks documents in: byte order of
+// their ids, as Go sorts them. Writers that lock the same rows in different
+// orders deadlock, and Postgres then aborts one of them.
+const lockOrder = `id COLLATE "C"`
+
 // DeleteDocuments removes documents of a source by their ids at the source.
 func (s *Store) DeleteDocuments(ctx context.Context, f Fence, tenantID, sourceID string, externalIDs []string) (int64, error) {
 	ids := make([]string, len(externalIDs))
@@ -225,7 +235,7 @@ func (s *Store) DeleteDocuments(ctx context.Context, f Fence, tenantID, sourceID
 			return err
 		}
 		var err error
-		n, err = deleted(ctx, tx, `DELETE FROM documents WHERE tenant_id = $1 AND id = ANY($2)`, tenantID, ids)
+		n, err = deleteLocked(ctx, tx, `tenant_id = $1 AND id = ANY($2)`, tenantID, ids)
 		return err
 	})
 	return n, err
@@ -243,13 +253,20 @@ func (s *Store) Retain(ctx context.Context, f Fence, tenantID, sourceID string, 
 			return err
 		}
 		var err error
-		n, err = deleted(ctx, tx, `
-			DELETE FROM documents WHERE tenant_id = $1 AND source_id = $2
+		n, err = deleteLocked(ctx, tx, `tenant_id = $1 AND source_id = $2
 			  AND external_id COLLATE "C" >= $3 AND ($4 = '' OR external_id COLLATE "C" < $4)
 			  AND NOT (external_id = ANY($5))`, tenantID, sourceID, from, to, keep)
 		return err
 	})
 	return n, err
+}
+
+// deleteLocked deletes the documents that match where, locking them first
+// in lockOrder rather than in whatever order the scan finds them. A delete
+// cascades to the document's passages.
+func deleteLocked(ctx context.Context, tx pgx.Tx, where string, args ...any) (int64, error) {
+	return deleted(ctx, tx, `WITH doomed AS (SELECT id FROM documents WHERE `+where+` ORDER BY `+lockOrder+` FOR UPDATE)
+		DELETE FROM documents WHERE id = ANY(ARRAY(SELECT id FROM doomed))`, args...)
 }
 
 // deleted runs a DELETE and reports how many rows it removed.

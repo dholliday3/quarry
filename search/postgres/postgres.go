@@ -125,6 +125,30 @@ func Open(ctx context.Context, pool *pgxpool.Pool, requireBM25 bool) (*Index, er
 				ix.dims[d] = true
 			}
 		}
+		if len(names) > 0 {
+			return nil
+		}
+		// No vector index but vectors stored, as in a database restored
+		// without its indexes: every vector search would be an exact scan
+		// of the table. Index the sizes stored, which takes reading them.
+		var stored bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM passages WHERE dims > 0)`).Scan(&stored); err != nil || !stored {
+			return err
+		}
+		rows, err = tx.Query(ctx, `SELECT DISTINCT dims FROM passages WHERE dims > 0`)
+		if err != nil {
+			return err
+		}
+		dims, err := pgx.CollectRows(rows, pgx.RowTo[int])
+		if err != nil {
+			return err
+		}
+		for _, d := range dims {
+			if err := createVectorIndex(ctx, tx, d, ix.halfvec); err != nil {
+				return err
+			}
+			ix.dims[d] = true
+		}
 		return nil
 	})
 	return ix, err

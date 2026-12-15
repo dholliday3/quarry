@@ -75,29 +75,29 @@ func (s *Store) ListSources(ctx context.Context, tenantID string) ([]model.Sourc
 	return out, rows.Err()
 }
 
-// deleteChunk is how many passages or documents one transaction of
-// DeleteSource removes.
-var deleteChunk = 5000
+// deleteChunk is how many documents one transaction of DeleteSource
+// removes, with their passages.
+var deleteChunk = 1000
 
-// DeleteSource removes a source and everything it brought in. Its passages
-// and documents go first, in chunks of short transactions, so a large
-// source neither holds locks nor builds one huge transaction while searches
-// and other syncs run; the source row goes last, with anything written
-// meanwhile.
+// DeleteSource removes a source and everything it brought in. Its documents
+// go first, in chunks of short transactions, so a large source neither
+// holds locks nor builds one huge transaction while searches and other
+// syncs run; each takes its passages with it (ON DELETE CASCADE), so a
+// delete stopped part way never leaves a document without its passages,
+// which a later sync would take to be unchanged. The source row goes last,
+// with anything written meanwhile.
 func (s *Store) DeleteSource(ctx context.Context, tenantID, id string) error {
-	for _, sql := range []string{
-		`DELETE FROM passages WHERE id IN (SELECT p.id FROM documents d JOIN passages p ON p.document_id = d.id
-			WHERE d.tenant_id = $1 AND d.source_id = $2 LIMIT $3)`,
-		`DELETE FROM documents WHERE id IN (SELECT id FROM documents WHERE tenant_id = $1 AND source_id = $2 LIMIT $3)`,
-	} {
-		for {
-			tag, err := s.Pool.Exec(ctx, sql, tenantID, id, deleteChunk)
-			if err != nil {
-				return err
-			}
-			if tag.RowsAffected() < int64(deleteChunk) {
-				break
-			}
+	for {
+		// The ids are looked up through documents_source and the rows
+		// deleted by primary key; IN (subquery) can plan as a scan of the
+		// whole table for every chunk.
+		tag, err := s.Pool.Exec(ctx, `DELETE FROM documents WHERE id = ANY(ARRAY(
+			SELECT id FROM documents WHERE tenant_id = $1 AND source_id = $2 LIMIT $3))`, tenantID, id, deleteChunk)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() < int64(deleteChunk) {
+			break
 		}
 	}
 	return s.Tx(ctx, func(tx pgx.Tx) error {

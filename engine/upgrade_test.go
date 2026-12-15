@@ -127,6 +127,26 @@ func TestUpgradeAcceptsTheOlderMarker(t *testing.T) {
 	}
 }
 
+// The older marker does not name the model, but the passages do: if the
+// model changed since they were embedded, they are rebuilt all the same.
+func TestTheOlderMarkerDoesNotHideAModelChange(t *testing.T) {
+	e := testenv.Engine(t)
+	ctx := context.Background()
+	src := testenv.Source(t, e, "push", "wiki")
+	apply(t, e, src.ID, doc("1", "Parking", "north garage", acl.Public))
+	m := e.Store.(store.Meta)
+	if err := m.SetMeta(ctx, "passage_format:"+testenv.Tenant, engine.PassageFormat()); err != nil {
+		t.Fatal(err)
+	}
+	e.Embedder = renamed{e.Embedder, "hash-next"}
+	if err := e.Upgrade(ctx, testenv.Tenant); err != nil {
+		t.Fatal(err)
+	}
+	if rs := vectorFind(t, e, "north garage"); titles(rs) != "Parking" {
+		t.Fatalf("after the upgrade vector search finds %q", titles(rs))
+	}
+}
+
 func vectorFind(t *testing.T, e *engine.Engine, q string) []engine.Result {
 	t.Helper()
 	rs, err := e.Search(context.Background(), testenv.Tenant, acl.Anonymous(), engine.Request{Query: q, Mode: search.Vector})

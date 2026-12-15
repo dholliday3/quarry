@@ -170,9 +170,9 @@ func (e *Engine) Apply(ctx context.Context, f store.Fence, tenantID, sourceID st
 		case connector.Delete:
 			n, err = e.Store.DeleteDocuments(ctx, f, tenantID, sourceID, []string{ev.ExternalID})
 		case connector.Retain:
-			n, err = e.Store.Retain(ctx, f, tenantID, sourceID, ev.Keep, "", "")
+			n, err = e.Store.Retain(ctx, f, tenantID, sourceID, storable(ev.Keep), "", "")
 		case connector.RetainRange:
-			n, err = e.Store.Retain(ctx, f, tenantID, sourceID, ev.Keep, ev.From, ev.To)
+			n, err = e.Store.Retain(ctx, f, tenantID, sourceID, storable(ev.Keep), ev.From, ev.To)
 		case connector.Group:
 			if !acl.IsGroup(ev.Group) {
 				return st, fmt.Errorf("group event names %q, which is not a group token", ev.Group)
@@ -294,9 +294,17 @@ func (e *Engine) upsertExpecting(ctx context.Context, f store.Fence, src model.S
 	tenantID, sourceID := src.TenantID, src.ID
 	preps := make([]prepared, 0, len(docs))
 	ids := make([]string, 0, len(docs))
+	var refused []string
 	for _, d := range docs {
 		if strings.TrimSpace(d.ExternalID) == "" {
 			return upserted, unchanged, failed, errors.New("document has no external_id")
+		}
+		// A rewrite's documents are already stored, whatever their ids.
+		if why := badExternalID(d.ExternalID); why != "" && expect == nil {
+			e.Log.Warn("could not store a document; removing any older copy", "source", sourceID,
+				"external_id", truncateUTF8(cleanText(d.ExternalID), 200), "error", why)
+			refused = append(refused, d.ExternalID)
+			continue
 		}
 		text := d.Text
 		if text == "" && d.File != nil {
@@ -328,6 +336,18 @@ func (e *Engine) upsertExpecting(ctx context.Context, f store.Fence, src model.S
 		doc.ContentHash = e.contentHash(d, text)
 		preps = append(preps, prepared{doc: doc})
 		ids = append(ids, doc.ID)
+	}
+	if len(refused) > 0 {
+		// As for any document that cannot be written (see write): an older
+		// copy, stored before ids were checked, must not keep stale text or
+		// permissions. Deleting goes by the hash of the id, which any id has.
+		if _, err := e.Store.DeleteDocuments(ctx, f, tenantID, sourceID, refused); err != nil {
+			return 0, 0, 0, err
+		}
+		failed += len(refused)
+		if len(preps) == 0 {
+			return 0, 0, failed, nil
+		}
 	}
 	states := expect
 	if states == nil {
@@ -396,8 +416,8 @@ func (e *Engine) upsertExpecting(ctx context.Context, f store.Fence, src model.S
 	if err != nil {
 		return upserted, unchanged, failed, err
 	}
-	written, failed, err := e.write(ctx, f, src, writes)
-	return upserted + written, unchanged, failed, err
+	written, notWritten, err := e.write(ctx, f, src, writes)
+	return upserted + written, unchanged, failed + notWritten, err
 }
 
 // embedPassages embeds texts and checks that the embedder kept its side of
@@ -458,7 +478,7 @@ func (e *Engine) write(ctx context.Context, f store.Fence, src model.Source, wri
 	}
 	bw, batches := e.Store.(store.BatchWriter)
 	if batches {
-		err := bw.PutDocuments(ctx, f, writes, e.Embedder.Model())
+		err := e.putDocuments(ctx, bw, f, writes)
 		if err == nil {
 			return len(writes), 0, nil
 		}
@@ -470,7 +490,7 @@ func (e *Engine) write(ctx context.Context, f store.Fence, src model.Source, wri
 	for _, w := range writes {
 		var err error
 		if batches {
-			err = bw.PutDocuments(ctx, f, []store.DocumentWrite{w}, e.Embedder.Model())
+			err = e.putDocuments(ctx, bw, f, []store.DocumentWrite{w})
 		} else if w.Expect == nil {
 			err = e.Store.PutDocument(ctx, f, w.Doc, w.Passages, e.Embedder.Model())
 		} else {
@@ -494,6 +514,66 @@ func (e *Engine) write(ctx context.Context, f store.Fence, src model.Source, wri
 		}
 	}
 	return written, failed, nil
+}
+
+// maxExternalIDBytes caps a document's id at its source. Postgres indexes
+// (source_id, external_id) and refuses a key past about 2.7 KB, which would
+// fail the whole batch it is in; no real source needs ids nearly this long.
+const maxExternalIDBytes = 1024
+
+// badExternalID says why a document's id at its source cannot be stored,
+// or returns "" if it can.
+func badExternalID(id string) string {
+	switch {
+	case len(id) > maxExternalIDBytes:
+		return fmt.Sprintf("external_id is %d bytes; the most is %d", len(id), maxExternalIDBytes)
+	case unstorable(id):
+		return "external_id is not valid UTF-8 or contains a NUL byte"
+	}
+	return ""
+}
+
+// storable drops the ids no document can be stored under: Postgres refuses
+// invalid UTF-8 and NUL even in a list to compare with, which would fail
+// the run every time. No stored document has such an id, so keeping it
+// keeps nothing.
+func storable(ids []string) []string {
+	if !slices.ContainsFunc(ids, unstorable) {
+		return ids
+	}
+	return slices.DeleteFunc(slices.Clone(ids), unstorable)
+}
+
+func unstorable(id string) bool { return !utf8.ValidString(id) || strings.ContainsRune(id, 0) }
+
+// conflictRetries is how many times a rewrite that lost to a concurrent
+// write (a deadlock or serialization failure) is tried again, after
+// conflictBackoff, then twice that, and so on.
+const (
+	conflictRetries = 4
+	conflictBackoff = 50 * time.Millisecond
+)
+
+// putDocuments writes a batch. A rewrite (the upgrade's re-embedding)
+// that loses to a concurrent sync is tried again a few times rather than
+// failing the whole upgrade until the next start; a sync's own write is
+// not, since its run is retried as a whole. Being conditional, a retried
+// rewrite still leaves alone whatever the sync changed.
+func (e *Engine) putDocuments(ctx context.Context, bw store.BatchWriter, f store.Fence, writes []store.DocumentWrite) error {
+	wait := conflictBackoff
+	for try := 0; ; try++ {
+		err := bw.PutDocuments(ctx, f, writes, e.Embedder.Model())
+		if err == nil || writes[0].Expect == nil || try == conflictRetries || !store.IsConflict(err) {
+			return err
+		}
+		e.Log.Info("a rewrite met a concurrent write; trying again", "error", err)
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(wait):
+		}
+		wait *= 2
+	}
 }
 
 // perDocument reports whether a failed write is the document's own fault,

@@ -44,10 +44,16 @@ func (e *Engine) Upgrade(ctx context.Context, tenantID string) error {
 	case want:
 		return nil
 	case passageFormat:
-		// Recorded before the marker named the model. Nothing tells which
-		// model built the passages, so take it to be this one rather than
-		// rebuild every install once.
-		return m.SetMeta(ctx, key, want)
+		// Recorded before the marker named the model. The passages say
+		// which model embedded them: if it is this one, nothing needs
+		// rebuilding.
+		other, err := m.OtherModels(ctx, tenantID, e.Embedder.Model())
+		if err != nil {
+			return err
+		}
+		if !other {
+			return m.SetMeta(ctx, key, want)
+		}
 	}
 	counts, err := e.Store.DocumentCounts(ctx, tenantID)
 	if err != nil {

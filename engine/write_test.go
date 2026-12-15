@@ -188,3 +188,43 @@ func TestEmbedderMistakesAreErrors(t *testing.T) {
 		}
 	}
 }
+
+// conflictingRewrites is a store whose conditional writes first lose to a
+// concurrent write, as a deadlock with a sync would, the given number of
+// times.
+type conflictingRewrites struct {
+	*store.Store
+	left *int
+}
+
+func (c conflictingRewrites) PutDocuments(ctx context.Context, f store.Fence, docs []store.DocumentWrite, embedModel string) error {
+	if len(docs) > 0 && docs[0].Expect != nil && *c.left > 0 {
+		*c.left--
+		return fmt.Errorf("write passages: %w", &pgconn.PgError{Code: "40P01"})
+	}
+	return c.Store.PutDocuments(ctx, f, docs, embedModel)
+}
+
+// A rewrite that deadlocks with a sync is tried again, so the upgrade
+// finishes instead of stopping until the next start.
+func TestUpgradeRetriesARewriteThatLostToASync(t *testing.T) {
+	e := testenv.Engine(t)
+	ctx := context.Background()
+	src := testenv.Source(t, e, "push", "wiki")
+	apply(t, e, src.ID, doc("1", "Parking", "north garage", acl.Public))
+	if err := e.Upgrade(ctx, testenv.Tenant); err != nil {
+		t.Fatal(err)
+	}
+	left := 2
+	e.Store = conflictingRewrites{e.Store.(*store.Store), &left}
+	e.Embedder = renamed{e.Embedder, "hash-next"}
+	if err := e.Upgrade(ctx, testenv.Tenant); err != nil {
+		t.Fatalf("the upgrade gave up: %v", err)
+	}
+	if left != 0 {
+		t.Fatalf("%d conflicts left", left)
+	}
+	if rs := vectorFind(t, e, "north garage"); titles(rs) != "Parking" {
+		t.Fatalf("after the upgrade vector search finds %q", titles(rs))
+	}
+}

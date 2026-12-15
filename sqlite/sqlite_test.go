@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -397,5 +398,36 @@ func TestConstraintFailuresAreDataErrors(t *testing.T) {
 	err := db.PutDocument(context.Background(), store.Fence{}, d, nil, emb.Model())
 	if err == nil || !store.IsDataError(err) {
 		t.Fatalf("got %v, want a data error", err)
+	}
+}
+
+// A value longer than SQLite will store (SQLITE_TOOBIG) is the document's
+// fault too, as Postgres's program limits are.
+func TestTooBigIsADataError(t *testing.T) {
+	db := open(t)
+	src := source(t, db, "s")
+	db.LimitLength(t, 4096)
+	d := model.Document{ID: model.DocumentID(src.ID, "x"), TenantID: tenant, SourceID: src.ID, ExternalID: "x", Title: "X",
+		ACL: []string{acl.Public}, Body: strings.Repeat("x", 8192)}
+	err := db.PutDocument(context.Background(), store.Fence{}, d, nil, emb.Model())
+	if err == nil || !store.IsDataError(err) {
+		t.Fatalf("got %v, want a data error", err)
+	}
+}
+
+// OtherModels tells the upgrade whether passages of another embedding
+// model are stored, when its marker does not say.
+func TestOtherModels(t *testing.T) {
+	db := open(t)
+	ctx := context.Background()
+	src := source(t, db, "s")
+	put(t, db, store.Fence{}, src.ID, "1", "One", "text", acl.Public)
+	for model, want := range map[string]bool{emb.Model(): false, "another-model": true} {
+		if other, err := db.OtherModels(ctx, tenant, model); err != nil || other != want {
+			t.Errorf("OtherModels(%q) = %v, %v; want %v", model, other, err, want)
+		}
+	}
+	if other, err := db.OtherModels(ctx, "another-tenant", "another-model"); err != nil || other {
+		t.Errorf("another tenant: %v, %v", other, err)
 	}
 }

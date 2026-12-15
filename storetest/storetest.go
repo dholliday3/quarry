@@ -6,6 +6,8 @@ package storetest
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
@@ -61,6 +63,7 @@ func Run(t *testing.T, f Factory) {
 		{"ConcurrentSearchAndWrites", concurrentSearchAndWrites},
 		{"UpgradeYieldsToConcurrentChanges", upgradeYields},
 		{"ZeroMinSimilarityKeepsEveryMatch", zeroMinSimilarity},
+		{"UnstorableIDsAreSkipped", unstorableIDs},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) { tc.fn(t, f(t)) })
@@ -873,5 +876,52 @@ func zeroMinSimilarity(t *testing.T, e *engine.Engine) {
 	q.MinSimilarity = 0.5
 	if hits, err = e.Index.Search(ctx, q); err != nil || len(hits) != 1 {
 		t.Fatalf("with a threshold: %v %v", hits, err)
+	}
+}
+
+// randomID is n characters that do not compress, as a key Postgres would
+// otherwise shrink to fit its index.
+func randomID(n int) string {
+	b := make([]byte, (n+1)/2)
+	rand.Read(b)
+	return hex.EncodeToString(b)[:n]
+}
+
+// A document whose id at its source cannot be stored (too long for
+// Postgres's index, or not UTF-8) is skipped and counted, and any older
+// copy removed; the rest of its batch is written and the run succeeds,
+// rather than failing every retry.
+func unstorableIDs(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src := source(t, e, "s")
+	long, older, invalid := randomID(6000), randomID(1500), "bad\xff\xfeid"
+	// An id that fit before ids were checked.
+	d := model.Document{ID: model.DocumentID(src.ID, older), TenantID: Tenant, SourceID: src.ID, ExternalID: older,
+		Title: "Older", ContentHash: "h", ACL: []string{acl.Public}}
+	if err := e.Store.PutDocument(ctx, store.Fence{}, d, []model.Passage{{Text: "zebra older"}}, e.Embedder.Model()); err != nil {
+		t.Fatal(err)
+	}
+	st, err := e.Apply(ctx, store.Fence{}, Tenant, src.ID, []connector.Event{
+		doc("a", "Alpha", "zebra alpha", acl.Public),
+		doc(long, "Long", "zebra long", acl.Public),
+		doc(older, "Older", "zebra older again", acl.Public),
+		doc(invalid, "Invalid", "zebra invalid", acl.Public),
+		doc("b", "Beta", "zebra beta", acl.Public),
+		connector.Retain{Keep: []string{"a", "b", long, invalid}},
+	})
+	if err != nil {
+		t.Fatalf("the run failed: %v", err)
+	}
+	if st.Upserted != 2 || st.Failed != 3 {
+		t.Errorf("stats %+v, want 2 upserted and 3 failed", st)
+	}
+	ids, err := e.Store.ExternalIDs(ctx, src.ID)
+	if err != nil || !slices.Equal(ids, []string{"a", "b"}) {
+		t.Errorf("stored %d ids (%v), want a and b", len(ids), err)
+	}
+	for _, mode := range modes {
+		if got := indexTitles(t, e, mode, "zebra", []string{acl.Public}); !slices.Equal(got, []string{"Alpha", "Beta"}) {
+			t.Errorf("%s: %v", mode, got)
+		}
 	}
 }
