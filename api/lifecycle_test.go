@@ -2,13 +2,16 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/dholliday3/quarry/internal/testenv"
+	"github.com/dholliday3/quarry/model"
 	"github.com/dholliday3/quarry/store"
 )
 
@@ -104,6 +107,25 @@ func TestCloseStopsSyncs(t *testing.T) {
 	}
 }
 
+// A sync asked for once Close has begun is refused with 503, not accepted
+// with a 202 for a run that never starts.
+func TestSyncAfterCloseIsRefused(t *testing.T) {
+	en := newEnv(t)
+	var src struct{ ID string }
+	en.must(en.do("POST", "/v1/sources", en.admin, nil, map[string]any{"kind": "block", "name": "slow"}), 201, &src)
+	// The request is already past the server's own gate when Close starts,
+	// so call the handler directly.
+	en.api.Close()
+	req := httptest.NewRequest("POST", "/v1/sources/"+src.ID+"/sync", nil)
+	req.SetPathValue("id", src.ID)
+	rec := httptest.NewRecorder()
+	err := en.api.s.syncSource(rec, req, &caller{tenant: testenv.Tenant, kind: model.Admin})
+	var apiErr *apiError
+	if !errors.As(err, &apiErr) || apiErr.status != http.StatusServiceUnavailable || apiErr.code != "shutting_down" {
+		t.Fatalf("a sync after Close: %v, wrote %d %s", err, rec.Code, rec.Body)
+	}
+}
+
 // Closing the search log writes what it holds, however long until the
 // next flush.
 func TestSearchLogFlushesOnClose(t *testing.T) {
@@ -115,5 +137,26 @@ func TestSearchLogFlushesOnClose(t *testing.T) {
 	got, err := a.SearchLog(context.Background(), testenv.Tenant, time.Now().Add(-time.Hour), 10)
 	if err != nil || len(got) != 1 || got[0].Query != "kept" {
 		t.Fatalf("search log after close: %+v %v", got, err)
+	}
+}
+
+// stuckActivity is a database that never finishes writing the search log.
+type stuckActivity struct{ store.Activity }
+
+func (stuckActivity) LogSearches(ctx context.Context, _ string, _ []store.SearchEntry) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// Closing the search log waits on a stuck database only for its grace, so
+// shutdown still fits in Docker's stop timeout.
+func TestSearchLogCloseIsBounded(t *testing.T) {
+	l := newSearchLogger(stuckActivity{}, 24*time.Hour, time.Hour, testenv.Logger())
+	l.closeGrace = 100 * time.Millisecond
+	l.add(testenv.Tenant, store.SearchEntry{At: time.Now().UTC(), Query: "stuck", Mode: "hybrid", Via: "api"})
+	start := time.Now()
+	l.close()
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("closing the search log took %s", took)
 	}
 }

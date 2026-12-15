@@ -126,9 +126,12 @@ func openDB(ctx context.Context, cfg config.Config, log *slog.Logger, create boo
 	return st, index, st.Close, nil
 }
 
-// open opens the database and builds the engine; create says whether a
-// missing SQLite file may be created (only serve does).
-func open(ctx context.Context, create bool) (*app, error) {
+// open opens the database and builds the engine. serving says whether
+// this is quarry serve: only serve creates a missing SQLite file, and only
+// serve imports QUARRY_ADMIN_TOKEN, because importing it revokes any other
+// admin token it made. A CLI command run from a shell with a stale or
+// different value must not revoke the running server's admin token.
+func open(ctx context.Context, serving bool) (*app, error) {
 	cfg, err := config.FromEnv()
 	if err != nil {
 		return nil, err
@@ -138,10 +141,10 @@ func open(ctx context.Context, create bool) (*app, error) {
 		return nil, fmt.Errorf("QUARRY_LOG_LEVEL: %w", err)
 	}
 	log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
-	if cfg.AdminToken == composeAdminToken {
+	if serving && cfg.AdminToken == composeAdminToken {
 		warnComposeToken(log, cfg.Addr)
 	}
-	st, index, closeDB, err := openDB(ctx, cfg, log, create)
+	st, index, closeDB, err := openDB(ctx, cfg, log, serving)
 	if err != nil {
 		return nil, err
 	}
@@ -205,7 +208,7 @@ func open(ctx context.Context, create bool) (*app, error) {
 			AllowCustomEndpoints: cfg.AllowCustomEndpts, FilesRoot: cfg.FilesRoot},
 	}
 	a.engine.LiveFetch = a.runner.Fetcher
-	if cfg.AdminToken != "" {
+	if serving && cfg.AdminToken != "" {
 		// Importing under this label revokes the token a previous
 		// QUARRY_ADMIN_TOKEN made, so changing the variable rotates it.
 		if _, err := st.ImportToken(ctx, model.Token{TenantID: cfg.Tenant, Kind: model.Admin, Label: "QUARRY_ADMIN_TOKEN"}, cfg.AdminToken); err != nil {
@@ -341,20 +344,13 @@ func healthcheck(ctx context.Context) error {
 	if addr == "" {
 		addr = config.DefaultAddr
 	}
-	host, port, err := net.SplitHostPort(addr)
+	url, err := readyURL(addr)
 	if err != nil {
-		return fmt.Errorf("QUARRY_ADDR %q: %w", addr, err)
-	}
-	// A server listening on every interface answers on loopback.
-	if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
-		host = "127.0.0.1"
-		if ip != nil && ip.To4() == nil {
-			host = "::1"
-		}
+		return err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+net.JoinHostPort(host, port)+"/readyz", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return err
 	}
@@ -367,6 +363,21 @@ func healthcheck(ctx context.Context) error {
 		return fmt.Errorf("not ready: %s", resp.Status)
 	}
 	return nil
+}
+
+// readyURL is the address healthcheck asks for a server listening on addr.
+func readyURL(addr string) (string, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", fmt.Errorf("QUARRY_ADDR %q: %w", addr, err)
+	}
+	// A server listening on every interface answers on loopback. Use IPv4
+	// loopback even for [::]: Go listens there on both families, and a
+	// container often has no IPv6, so ::1 would fail a healthy server.
+	if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
+		host = "127.0.0.1"
+	}
+	return "http://" + net.JoinHostPort(host, port) + "/readyz", nil
 }
 
 func token(ctx context.Context, args []string) error {

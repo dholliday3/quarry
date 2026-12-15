@@ -61,6 +61,15 @@ func (s *Store) insertToken(ctx context.Context, t model.Token, secret string, r
 	t.ID = randomID("tok_", 8)
 	t.Principal = strings.ToLower(strings.TrimSpace(t.Principal))
 	err := s.Tx(ctx, func(tx pgx.Tx) error {
+		if replace && t.Label != "" {
+			// Under READ COMMITTED two imports with different secrets
+			// cannot see each other's new row, so each would revoke only
+			// older tokens and both would stay valid. Taking this lock
+			// first makes the second wait and then revoke the first.
+			if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1::text || ':' || $2::text))`, t.TenantID, t.Label); err != nil {
+				return err
+			}
+		}
 		var tenant, kind string
 		var revoked bool
 		if err := tx.QueryRow(ctx, `

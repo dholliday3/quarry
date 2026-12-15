@@ -132,7 +132,7 @@ and another only engineering.
 | `PUT /v1/principals/{email}`, `PUT /v1/partitions/{partition}` | Names; memory partition to person bindings. |
 | `POST /v1/webhooks/slack/{source_id}` | Slack Events API, signature checked. An unknown source, or one without a usable signing secret, gets the same 401 as a bad signature. |
 | `POST /mcp` | MCP (streamable HTTP): tools `search` and `fetch`. |
-| `POST /oc/memory` | OpenComputer httpMemory v1: `recall` and tools. |
+| `POST /oc/memory` | OpenComputer httpMemory v1: `recall` and tools. `recall` searches the first 4 KB of the input text, cut at a character boundary, rather than refusing a longer message; the memory search tool refuses a query over 4 KB, as `/v1/search` does. |
 
 ## Configuration
 
@@ -140,7 +140,7 @@ and another only engineering.
 | --- | --- | --- |
 | `QUARRY_DATABASE_URL` | (required) | Postgres with pgvector, or a SQLite file: `sqlite:///absolute/path.db` or `sqlite:relative/path.db`. |
 | `QUARRY_ADDR` | `127.0.0.1:7700` | Listen address. The Docker image sets `0.0.0.0:7700`. |
-| `QUARRY_ADMIN_TOKEN` | | Imported as an admin token on start (24+ characters); changing it revokes the previous one. See [Admin token](#admin-token). |
+| `QUARRY_ADMIN_TOKEN` | | Imported as an admin token when the server starts (24+ characters); changing it revokes the previous one. Every server on one database must share the value. See [Admin token](#admin-token). |
 | `QUARRY_MASTER_KEY` | | 64 hex characters; enables stored secrets. |
 | `QUARRY_FILES_ROOT` | | Folder that `files` sources must live under; unset disables them. |
 | `QUARRY_EMBEDDINGS_URL`, `_MODEL`, `_KEY` | | Any OpenAI-compatible embeddings endpoint (OpenAI, Text Embeddings Inference, Ollama, vLLM): an http(s) URL and a model name, both or neither; a key needs the URL. |
@@ -176,18 +176,30 @@ image's `HEALTHCHECK`), `quarry version` (also `--version`, `-v`).
 
 On SIGTERM or Ctrl-C the server stops scheduled and requested syncs
 (each releases its lease and records its run), gives requests under way
-5 seconds to finish, cancels the rest, writes the search log and closes
-the database. A second Ctrl-C ends it at once.
+5 seconds to finish, cancels the rest, writes the search log (waiting at
+most 3 seconds on the database) and closes the database. A second Ctrl-C ends it at once.
 
 ### Admin token
 
 `QUARRY_ADMIN_TOKEN` is imported as an admin token, labelled
-`QUARRY_ADMIN_TOKEN`, each time the server starts. To rotate it, set a new
+`QUARRY_ADMIN_TOKEN`, each time `quarry serve` starts; other commands,
+such as `quarry token create`, do not read it. To rotate it, set a new
 value and restart: the import revokes the tenant's other admin tokens with
-that label, so the old value stops working. A value that was revoked
-cannot be brought back (the server refuses to start with it), and one
-already used by another token is refused too. Admin tokens made over the
-API keep working unless they carry the same label. The compose file's
+that label, so the old value stops working as soon as a server starts
+with the new one. Every server on one Postgres database must therefore
+share one value: a replica started with another revokes the others' token,
+and they then refuse to restart with it. Change it on all of them at once.
+A value that was revoked cannot be brought back (the server refuses to
+start with it), and one already used by another token is refused too.
+Admin tokens made over the API keep working unless they carry the same
+label.
+
+Upgrading from a build before rotation: if you revoked the token
+`QUARRY_ADMIN_TOKEN` made over the API but left the variable set, the
+server now refuses to start rather than run with an admin token that does
+not work. Unset the variable or set a new value.
+
+The compose file's
 `qry_local_admin_token_change_me` is public: Quarry warns at start while it
 is in use, and logs an error if it also listens beyond loopback.
 

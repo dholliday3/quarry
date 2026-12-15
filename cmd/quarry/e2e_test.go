@@ -79,6 +79,7 @@ func TestEndToEndSQLite(t *testing.T) {
 const (
 	admin  = "qry_e2e_admin_token_0123456789abcdef"
 	admin2 = "qry_e2e_rotated_admin_token_0123456789"
+	admin3 = "qry_e2e_stale_shell_admin_token_012345"
 )
 
 // rotateAdmin restarts the server with a new QUARRY_ADMIN_TOKEN: the new
@@ -90,6 +91,17 @@ func rotateAdmin(t *testing.T, s *server, bin, dbURL string) {
 	s = start(t, bin, dbURL, root, "QUARRY_ADMIN_TOKEN="+admin2)
 	s.call("GET", "/v1/status", admin2, "", nil, 200)
 	s.call("GET", "/v1/status", admin, "", nil, 401)
+	s.stop()
+	// A CLI command run with another value must not rotate the token: only
+	// serve imports QUARRY_ADMIN_TOKEN, so the server's token still works.
+	tok := exec.Command(bin, "token", "create", "-kind", "service")
+	tok.Env = append(os.Environ(), "QUARRY_DATABASE_URL="+dbURL, "QUARRY_ADMIN_TOKEN="+admin3)
+	if out, err := tok.CombinedOutput(); err != nil {
+		t.Fatalf("token create with a different admin token: %v\n%s", err, out)
+	}
+	s = start(t, bin, dbURL, root, "QUARRY_ADMIN_TOKEN="+admin2)
+	s.call("GET", "/v1/status", admin2, "", nil, 200)
+	s.call("GET", "/v1/status", admin3, "", nil, 401)
 	s.stop()
 	cmd := exec.Command(bin, "serve")
 	cmd.Env = append(os.Environ(), "QUARRY_DATABASE_URL="+dbURL, "QUARRY_ADDR=127.0.0.1:0", "QUARRY_HASH_DIMS=64", "QUARRY_ADMIN_TOKEN="+admin)

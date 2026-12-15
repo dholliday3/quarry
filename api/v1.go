@@ -442,20 +442,24 @@ func (s *server) syncSource(w http.ResponseWriter, r *http.Request, c *caller) e
 	if src.Kind == "push" {
 		return badRequest("push sources receive events; there is nothing to sync")
 	}
+	// The sync outlives this request but not the server: Close cancels it
+	// and waits. Once Close has begun no sync can start here, so say so
+	// rather than accept the request; the client retries on another
+	// server.
+	if !s.work.start() {
+		return newError(http.StatusServiceUnavailable, "shutting_down", "the server is shutting down")
+	}
 	if err := s.Engine.Store.RequestSync(r.Context(), c.tenant, src.ID); err != nil {
+		s.work.done()
 		if errors.Is(err, store.ErrNotFound) {
 			return notFound("source")
 		}
 		return err
 	}
-	// The sync outlives this request but not the server: Close cancels it
-	// and waits.
-	if s.work.start() {
-		go func() {
-			defer s.work.done()
-			s.runSync(src)
-		}()
-	}
+	go func() {
+		defer s.work.done()
+		s.runSync(src)
+	}()
 	writeJSON(w, http.StatusAccepted, map[string]bool{"requested": true})
 	return nil
 }
