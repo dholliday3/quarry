@@ -113,6 +113,10 @@ type Env struct {
 	AllowCustomEndpoints bool
 	// FilesRoot confines the files connector; empty disables it.
 	FilesRoot string
+	// FilesDefaultACL is the acl of files sources that set none
+	// (connectors.files.default_acl). Empty means such a source is
+	// refused: who may read a folder is never assumed.
+	FilesDefaultACL []string
 	// GitHubReconcileHours and IntercomReconcileHours are the server's
 	// defaults for those sources' reconcile_hours (connectors.* settings);
 	// a source's own config wins, and nil means the connector's own default.

@@ -8,8 +8,10 @@
 //	  - path: the folder. A relative path is taken inside Env.FilesRoot; any
 //	    path must resolve, after symlinks, inside Env.FilesRoot. An empty
 //	    FilesRoot disables the connector.
-//	  - acl: the ACL of files no .quarry-acl covers (default ["public"]);
-//	    default_acl is accepted as an older name.
+//	  - acl: the ACL of files no .quarry-acl covers; default_acl is
+//	    accepted as an older name. Required unless the server sets
+//	    connectors.files.default_acl (Env.FilesDefaultACL): a folder is
+//	    never shared with everyone by default.
 //	  - url_prefix: optional; a document's URL is the prefix and its path.
 //
 // Permissions also come from .quarry-acl files: one token per line (# starts
@@ -118,7 +120,10 @@ func New(config json.RawMessage, env connector.Env) (connector.Connector, error)
 		tokens = cfg.DefaultACL
 	}
 	if tokens == nil {
-		tokens = []string{acl.Public}
+		tokens = env.FilesDefaultACL
+	}
+	if tokens == nil {
+		return nil, errors.New(`files source config: acl is required: list who may read the files no .quarry-acl covers, such as ["public"] or ["group:files:staff"] (or set connectors.files.default_acl, QUARRY_FILES_DEFAULT_ACL, for every files source)`)
 	}
 	def := acl.Normalize(tokens)
 	if len(def) == 0 {

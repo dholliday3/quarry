@@ -265,7 +265,7 @@ func open(ctx context.Context, path string, serving bool) (*app, error) {
 		Engine: a.engine, Registry: reg, Secrets: a.secrets, Interval: secs(cfg.Sync.IntervalSecs), Workers: cfg.Sync.Workers,
 		FetchTTL: secs(cfg.Fetch.ReaderTTLSecs),
 		Env: connector.Env{HTTP: &http.Client{Timeout: secs(conns.HTTPTimeoutSecs)}, Log: log,
-			AllowCustomEndpoints: conns.AllowCustomEndpoints, FilesRoot: conns.Files.Root,
+			AllowCustomEndpoints: conns.AllowCustomEndpoints, FilesRoot: conns.Files.Root, FilesDefaultACL: conns.Files.DefaultACL,
 			GitHubReconcileHours: &conns.GitHub.ReconcileHours, IntercomReconcileHours: &conns.Intercom.ReconcileHours},
 	}
 	a.engine.LiveFetch = a.runner.Fetcher

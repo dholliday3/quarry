@@ -128,7 +128,8 @@ type Connectors struct {
 }
 
 type Files struct {
-	Root string `yaml:"root" env:"QUARRY_FILES_ROOT" default:""`
+	Root       string   `yaml:"root" env:"QUARRY_FILES_ROOT" default:""`
+	DefaultACL []string `yaml:"default_acl" env:"QUARRY_FILES_DEFAULT_ACL" default:""`
 }
 
 type GitHub struct {

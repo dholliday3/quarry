@@ -70,7 +70,8 @@ def wait_for_sync(source_id):
 def main():
     wait_for_quarry()
 
-    folder = source("files", "handbook", {"path": DOCS})
+    # acl is who may read files no .quarry-acl covers; it is required.
+    folder = source("files", "handbook", {"path": DOCS, "acl": ["public"]})
     call("POST", f"/v1/sources/{folder['id']}/sync")
 
     # The wiki also reports who is in the folder's groups, so it is granted

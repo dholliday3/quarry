@@ -197,8 +197,20 @@ func TestSecurityOptIns(t *testing.T) {
 		t.Errorf("the defaults loosen %v", got)
 	}
 	c.Connectors.AllowCustomEndpoints = true
-	got := c.SecurityOptIns()
-	if len(got) != 1 || got[0].Key != "connectors.allow_custom_endpoints" || !strings.Contains(got[0].Message, "QUARRY_ALLOW_CUSTOM_ENDPOINTS") {
+	c.Connectors.Files.DefaultACL = []string{"public"}
+	got := map[string]string{}
+	for _, o := range c.SecurityOptIns() {
+		got[o.Key] = o.Message
+	}
+	for key, env := range map[string]string{
+		"connectors.allow_custom_endpoints": "QUARRY_ALLOW_CUSTOM_ENDPOINTS",
+		"connectors.files.default_acl":      "QUARRY_FILES_DEFAULT_ACL",
+	} {
+		if !strings.Contains(got[key], env) {
+			t.Errorf("no opt-in warning naming %s: %v", env, got)
+		}
+	}
+	if len(got) != 2 {
 		t.Errorf("opt-ins %v", got)
 	}
 }

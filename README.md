@@ -160,6 +160,24 @@ it, so a typo cannot leave a wider default in force. Security-relevant
 settings default to the safe side; loosening one is an opt-in that Quarry
 logs a warning about at every start.
 
+## Upgrading
+
+Settings that were environment variables still are, with the same
+meaning; a settings file is optional. A few defaults changed to the safe
+side, and an existing install may notice them:
+
+- **Files sources need an `acl`.** A `files` source that set no `acl`
+  used to share every file no `.quarry-acl` covered with everyone. Now
+  creating one without `acl` is refused, and one already stored without
+  it stops syncing: its runs fail with "acl is required" in
+  `GET /v1/status` and its run history. The documents it indexed before
+  stay searchable with the access they had (public) until you fix the
+  source or delete it, so check `GET /v1/status` for files sources failing
+  this way after upgrading. Give it an `acl` (such as
+  `["public"]`, to keep sharing it with everyone), or set
+  `connectors.files.default_acl` for every files source, a security
+  opt-in that Quarry warns about at start.
+
 A database written by a pre-release build needs no manual steps: the
 server upgrades it on start. It may first rebuild the BM25 index (searches
 wait while it builds on a large index), then, in the background while it

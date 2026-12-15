@@ -218,8 +218,11 @@ func endToEnd(t *testing.T, bin, dbURL string) *server {
 	}
 	s.call("GET", "/readyz", "", "", nil, 200)
 
+	// A folder must say who may read it.
+	s.call("POST", "/v1/sources", admin, "", map[string]any{"kind": "files", "name": "handbook",
+		"config": map[string]any{"path": filepath.Join(root, "handbook")}}, 400)
 	folder := s.call("POST", "/v1/sources", admin, "", map[string]any{"kind": "files", "name": "handbook",
-		"config": map[string]any{"path": filepath.Join(root, "handbook")}}, 201)
+		"config": map[string]any{"path": filepath.Join(root, "handbook"), "acl": []string{"public"}}}, 201)
 	push := s.call("POST", "/v1/sources", admin, "", map[string]any{"kind": "push", "name": "wiki"}, 201)
 	s.call("POST", "/v1/sources/"+folder["id"].(string)+"/sync", admin, "", nil, 202)
 	s.call("POST", "/v1/sources/"+push["id"].(string)+"/documents", admin, "", map[string]any{"events": []any{

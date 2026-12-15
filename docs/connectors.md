@@ -194,7 +194,7 @@ read.
 {"path": "handbook", "acl": ["public"], "url_prefix": "https://git.example/docs"}
 ```
 
-- `path` is a folder inside `QUARRY_FILES_ROOT`; after symlinks it must still be inside it. `acl` (default `["public"]`) applies where no `.quarry-acl` does.
+- `path` is a folder inside `QUARRY_FILES_ROOT`; after symlinks it must still be inside it. `acl` applies where no `.quarry-acl` does, and is required: a source without one is refused, unless the server sets `connectors.files.default_acl` (`QUARRY_FILES_DEFAULT_ACL`), a security opt-in. Write `["public"]` to share a folder with everyone.
 - A `.quarry-acl` holds one token per line and applies to its folder and everything below, until a deeper one replaces it. One that names nobody, or that can't be read, hides its folder: nothing in it is indexed.
 - Hidden files and folders (a name starting with a dot) and files over the size cap are skipped. Symlinked folders are not walked.
 - A symlink to a file is read as its target, and followed only when the target is inside the folder, not hidden, a kind Quarry reads, and in a folder with the same ACL as the link's own. A link across ACLs is skipped (its target is indexed in its own right), so a link can neither publish a private file nor show its own name to the readers of another folder.

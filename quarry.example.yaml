@@ -92,6 +92,9 @@ connectors:
   files:
     # Unset: files sources are disabled.
     # root: ""
+    # Security opt-in: who may read files sources that set no acl.
+    # Unset, such a source is refused.
+    # default_acl: []
   github:
     # reconcile_hours: 6
   intercom:

@@ -169,6 +169,7 @@ setting (such as `reconcile_hours`), the source's own value wins.
 | `connectors.allow_custom_endpoints` | `QUARRY_ALLOW_CUSTOM_ENDPOINTS` | `false` | Let source configs point API base URLs elsewhere (`api_url`), for tests and proxies. A source's credentials then go wherever its config says. | **opt-in** |
 | `connectors.http_timeout_secs` | `QUARRY_CONNECTORS_HTTP_TIMEOUT_SECS` | `120` | Time allowed for one request to a source's API. | |
 | `connectors.files.root` | `QUARRY_FILES_ROOT` | (none) | Folder that `files` sources must live under; unset disables them. | |
+| `connectors.files.default_acl` | `QUARRY_FILES_DEFAULT_ACL` | (none) | Who may read the files of a `files` source that sets no `acl` (a list in the file; comma-separated in the variable). Unset, such a source is refused: each must say who may read its folder. Setting it, for example to `["public"]`, shares every such folder that widely. | **opt-in** |
 | `connectors.github.reconcile_hours` | `QUARRY_GITHUB_RECONCILE_HOURS` | `6` | How often a GitHub source lists every issue and pull request to remove deleted ones (0: every run). A source's `reconcile_hours` overrides it. | |
 | `connectors.intercom.reconcile_hours` | `QUARRY_INTERCOM_RECONCILE_HOURS` | `24` | How often an Intercom source lists every conversation to remove deleted ones (0: every run, at most 8760). A source's `reconcile_hours` overrides it. | |
 
