@@ -125,6 +125,9 @@ type fakeGoogle struct {
 	// failFiles, when set, answers a files.list as who with the status it
 	// returns, if not 0.
 	failFiles func(who string, r *http.Request) int
+	// failDirectory, when set, answers a Directory API request with the
+	// status it returns, if not 0.
+	failDirectory func(r *http.Request) int
 }
 
 // pruneListing says whether a files.list is a prune's: it asks for no
@@ -359,6 +362,8 @@ func (f *fakeGoogle) serve(w http.ResponseWriter, r *http.Request) {
 		default:
 			apiError(w, http.StatusNotFound)
 		}
+	case strings.HasPrefix(p, "admin/directory/v1/") && f.failDirectory != nil && f.failDirectory(r) != 0:
+		apiError(w, f.failDirectory(r))
 	case p == "admin/directory/v1/users":
 		if who != wd.Admin {
 			apiError(w, http.StatusForbidden)

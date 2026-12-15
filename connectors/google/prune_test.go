@@ -265,3 +265,56 @@ func TestDrivePruneSchedule(t *testing.T) {
 		t.Error("a negative prune_hours is refused")
 	}
 }
+
+// Groups are read in full every run; a listing that fails on any page,
+// of the groups or of one group's members, changes no membership.
+func TestGroupsListingErrorChangesNothing(t *testing.T) {
+	w := driveWorld()
+	w.Groups = append(w.Groups, "sales@acme.com", "ops@acme.com")
+	w.Members["sales@acme.com"] = []gMember{{Email: "sam@acme.com", Type: "USER"}}
+	w.Members["ops@acme.com"] = []gMember{{Email: "olu@acme.com", Type: "USER"}}
+	fake := newFakeGoogle(t, func() *gWorld { return w })
+	g := fake.groups(t, map[string]any{"admin": "admin@acme.com"})
+	s := conformance.NewSink()
+	_, cur, _ := s.Run(t, g, "groups", "")
+	if len(s.Groups["groups"]) != 4 {
+		t.Fatalf("groups: %v", s.Groups["groups"])
+	}
+	if p, ok := connector.PruneStatus(cur); !ok || p.Last == 0 {
+		t.Errorf("prune state %+v", p)
+	}
+	fake.mu.Lock()
+	w.Groups = w.Groups[:3]         // ops@acme.com deleted
+	w.Members["eng@acme.com"] = nil // eng emptied
+	fake.mu.Unlock()
+	for name, fail := range map[string]func(r *http.Request) int{
+		"groups page 2": func(r *http.Request) int {
+			if r.URL.Path == "/admin/directory/v1/groups" && r.URL.Query().Get("pageToken") != "" {
+				return http.StatusInternalServerError
+			}
+			return 0
+		},
+		"one group's members": func(r *http.Request) int {
+			if strings.Contains(r.URL.Path, "sales@acme.com") {
+				return http.StatusForbidden
+			}
+			return 0
+		},
+	} {
+		fake.failDirectory = fail
+		if _, err := g.NextBatch(context.Background(), cur); err == nil {
+			t.Errorf("%s: a failed listing must fail the run", name)
+		}
+	}
+	fake.failDirectory = nil
+	if len(s.Groups["groups"]) != 4 {
+		t.Errorf("a failed listing changed memberships: %v", s.Groups["groups"])
+	}
+	s.Run(t, g, "groups", cur)
+	if _, ok := s.Groups["groups"]["group:google:ops@acme.com"]; ok {
+		t.Error("a deleted group keeps its members after a whole listing")
+	}
+	if _, ok := s.Groups["groups"]["group:google:eng@acme.com"]; ok {
+		t.Error("an emptied group keeps its members after a whole listing")
+	}
+}
