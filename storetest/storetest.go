@@ -62,7 +62,7 @@ func Run(t *testing.T, f Factory) {
 		{"FailedSourcesBackOff", failedSourcesBackOff},
 		{"ConcurrentSearchAndWrites", concurrentSearchAndWrites},
 		{"UpgradeYieldsToConcurrentChanges", upgradeYields},
-		{"ZeroMinSimilarityKeepsEveryMatch", zeroMinSimilarity},
+		{"ZeroMinSimilarityDropsOppositeMatches", zeroMinSimilarity},
 		{"UnstorableIDsAreSkipped", unstorableIDs},
 	}
 	for _, tc := range tests {
@@ -861,8 +861,8 @@ func (compass) one(text string) []float32 {
 	return v
 }
 
-// A zero MinSimilarity sets no threshold: even a vector pointing away from
-// the query is a match, ranked last. A threshold drops it.
+// A zero MinSimilarity drops only vectors pointing away from the query; a
+// higher threshold drops weaker matches too.
 func zeroMinSimilarity(t *testing.T, e *engine.Engine) {
 	ctx := context.Background()
 	e.Embedder = compass{}
@@ -870,8 +870,8 @@ func zeroMinSimilarity(t *testing.T, e *engine.Engine) {
 	apply(t, e, src.ID, doc("1", "East", "east", acl.Public), doc("2", "West", "west", acl.Public), doc("3", "North", "north", acl.Public))
 	q := search.Query{TenantID: Tenant, Text: "east", Vector: compass{}.one("east"), Model: "compass", Tokens: []string{acl.Public}, Limit: 10, Mode: search.Vector}
 	hits, err := e.Index.Search(ctx, q)
-	if err != nil || len(hits) != 3 {
-		t.Fatalf("with no threshold: %v %v", hits, err)
+	if err != nil || len(hits) != 2 {
+		t.Fatalf("with the zero threshold: %v %v", hits, err)
 	}
 	q.MinSimilarity = 0.5
 	if hits, err = e.Index.Search(ctx, q); err != nil || len(hits) != 1 {
