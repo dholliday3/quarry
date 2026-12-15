@@ -84,6 +84,9 @@ type OptIn struct {
 func (c *Config) SecurityOptIns() []OptIn {
 	var out []OptIn
 	add := func(key, msg string) { out = append(out, OptIn{Key: key, Message: name(key) + " " + msg}) }
+	if c.Access.ListAllSources {
+		add("access.list_all_sources", "is on: every token lists, and may name in search filters, every source in its scope, including sources whose documents its person cannot read")
+	}
 	if len(c.Connectors.Files.DefaultACL) > 0 {
 		add("connectors.files.default_acl", fmt.Sprintf("is %s: files sources that set no acl share their files with these readers", strings.Join(c.Connectors.Files.DefaultACL, ",")))
 	}

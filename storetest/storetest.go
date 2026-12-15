@@ -56,6 +56,7 @@ func Run(t *testing.T, f Factory) {
 		{"FetchHidesWhatYouCannotSee", fetchHides},
 		{"StaleFenceIsRefused", staleFence},
 		{"UpdatingASourceStartsItOver", updatingASource},
+		{"ReadableSources", readableSources},
 		{"WriteAfterEndSyncIsFenced", writeAfterEndSync},
 		{"SetACLStaysInTenant", setACLStaysInTenant},
 		{"Records", records},
@@ -621,6 +622,52 @@ func updatingASource(t *testing.T, e *engine.Engine) {
 	}
 	if _, err := e.Store.UpdateSource(ctx, "elsewhere", src.ID, "x", src.Config, true); !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("another tenant's source: %v", err)
+	}
+}
+
+// readableSources lists the sources holding a document a set of tokens
+// may read, and no others.
+func readableSources(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	open, private, empty := source(t, e, "open"), source(t, e, "private"), source(t, e, "empty")
+	apply(t, e, open.ID, doc("1", "Handbook", "x", acl.Public))
+	apply(t, e, private.ID, doc("1", "Salaries", "x", acl.User("cfo@acme.com")), doc("2", "Board", "x", "group:wiki:board"))
+	if err := e.Store.EnsureTenant(ctx, "elsewhere", "Elsewhere"); err != nil {
+		t.Fatal(err)
+	}
+	theirs, err := e.Store.CreateSource(ctx, model.Source{TenantID: "elsewhere", Kind: "push", Name: "theirs"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Apply(ctx, store.Fence{}, "elsewhere", theirs.ID, []connector.Event{doc("1", "Theirs", "x", acl.Public)}); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		tokens, among []string
+		want          []string
+	}{
+		{[]string{acl.Public}, nil, []string{open.ID}},
+		{[]string{acl.Public, acl.User("cfo@acme.com")}, nil, []string{open.ID, private.ID}},
+		{[]string{"group:wiki:board"}, nil, []string{private.ID}},
+		{[]string{acl.Public}, []string{private.ID, empty.ID}, nil},
+		{[]string{acl.Public, "group:wiki:board"}, []string{private.ID, theirs.ID}, []string{private.ID}},
+		{[]string{acl.Public}, []string{}, nil},
+		{nil, nil, nil},
+	} {
+		got, err := e.Store.ReadableSources(ctx, Tenant, c.tokens, c.among)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for id := range got {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		want := slices.Clone(c.want)
+		sort.Strings(want)
+		if !slices.Equal(ids, want) {
+			t.Errorf("tokens %v among %v: %v, want %v", c.tokens, c.among, ids, want)
+		}
 	}
 }
 

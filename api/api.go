@@ -74,6 +74,11 @@ type Deps struct {
 	// requests_per_minute), and AssistRequestsPerMinute its assisted
 	// searches (assist.requests_per_minute); 0 means no limit.
 	RequestsPerMinute, AssistRequestsPerMinute int
+	// ListAllSources lets every token list, and name in a search filter,
+	// every source in its scope (access.list_all_sources). Otherwise a
+	// service or user token sees only sources holding a document its
+	// person may read: a source's name can itself say too much.
+	ListAllSources bool
 	// SearchLogDays keeps a log of searches this many days, when the store
 	// keeps one; 0 keeps none.
 	SearchLogDays int

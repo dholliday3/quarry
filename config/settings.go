@@ -20,6 +20,7 @@ type Config struct {
 	Limits     Limits     `yaml:"limits"`
 	Fetch      Fetch      `yaml:"fetch"`
 	Parse      Parse      `yaml:"parse"`
+	Access     Access     `yaml:"access"`
 	Connectors Connectors `yaml:"connectors"`
 
 	// SQLitePath is the database file when Database.URL is a sqlite: or
@@ -119,6 +120,10 @@ type Parse struct {
 	MaxTextBytes   int `yaml:"max_text_bytes" env:"QUARRY_PARSE_MAX_TEXT_BYTES" default:"4194304"`
 	PDFMemoryBytes int `yaml:"pdf_memory_bytes" env:"QUARRY_PARSE_PDF_MEMORY_BYTES" default:"1073741824"`
 	PDFTimeoutSecs int `yaml:"pdf_timeout_secs" env:"QUARRY_PARSE_PDF_TIMEOUT_SECS" default:"60"`
+}
+
+type Access struct {
+	ListAllSources bool `yaml:"list_all_sources" env:"QUARRY_LIST_ALL_SOURCES" default:"false"`
 }
 
 type Connectors struct {

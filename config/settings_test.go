@@ -199,6 +199,7 @@ func TestSecurityOptIns(t *testing.T) {
 	c.Connectors.AllowCustomEndpoints = true
 	c.Connectors.Files.DefaultACL = []string{"public"}
 	c.Connectors.Intercom.ConversationAccess = "workspace"
+	c.Access.ListAllSources = true
 	got := map[string]string{}
 	for _, o := range c.SecurityOptIns() {
 		got[o.Key] = o.Message
@@ -207,12 +208,13 @@ func TestSecurityOptIns(t *testing.T) {
 		"connectors.allow_custom_endpoints":       "QUARRY_ALLOW_CUSTOM_ENDPOINTS",
 		"connectors.files.default_acl":            "QUARRY_FILES_DEFAULT_ACL",
 		"connectors.intercom.conversation_access": "QUARRY_INTERCOM_CONVERSATION_ACCESS",
+		"access.list_all_sources":                 "QUARRY_LIST_ALL_SOURCES",
 	} {
 		if !strings.Contains(got[key], env) {
 			t.Errorf("no opt-in warning naming %s: %v", env, got)
 		}
 	}
-	if len(got) != 3 {
+	if len(got) != 4 {
 		t.Errorf("opt-ins %v", got)
 	}
 }

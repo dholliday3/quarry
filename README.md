@@ -124,7 +124,7 @@ and another only engineering.
 | `GET /healthz`, `GET /readyz` | Liveness (the process answers) and readiness (it also reaches its database within 2 seconds; 503 otherwise, and while shutting down). No token. |
 | `POST /v1/search` | `{query, limit, mode: hybrid\|keyword\|vector, sources, updated_after, updated_before, authors, recency_boost, assist}`. By default the query is up to 4 KB, `sources` and `authors` up to 50 values each, the body up to 64 KB (the same limits apply to the MCP and memory search tool; see `limits.*` in [docs/settings.md](docs/settings.md)). Sources by id, name or kind (`slack`); dates as RFC 3339 or `2026-12-01`; `recency_boost` 0 (default) to 1 ranks newer documents higher. `assist: true` asks the configured language model to rephrase the question and pick the results; the response then carries `assist` with the model, milliseconds, model calls and tokens, and returns at most 20 documents (`assist.max_candidates`). If a model step fails or runs out of time, it returns plain results and names the step in `assist.error`. Not offered on `/oc/memory`, whose deadline is too short. |
 | `GET /v1/documents/{id}` | Full text, if the person may see it. |
-| `GET, POST /v1/sources`, `DELETE /v1/sources/{id}`, `POST /v1/sources/{id}/sync` | Sources. |
+| `GET, POST /v1/sources`, `DELETE /v1/sources/{id}`, `POST /v1/sources/{id}/sync` | Sources. A service or user token lists only the sources in its scope holding a document its person may read (see `access.list_all_sources`). |
 | `PATCH /v1/sources/{id}` | `{name, config}`, either or both: rename a source, or replace its config whole. A config is checked as strictly as a new source's (unknown keys refused, secrets only as `secret:` or `env:` references). A changed config starts the source over: its cursor is cleared, a run under way is stopped, and a new run reads everything again, so a permission change reaches every document as it is read again. Push sources keep no cursor; their config change applies at once. Content mode and kind cannot change. |
 | `POST /v1/sources/{id}/documents` | Push events to a push source. |
 | `GET /v1/status` | Each source's state (ok, syncing, failing, stale, never), lag, documents, last error and last run; the search index; the last day's searches. |
@@ -190,6 +190,13 @@ side, and an existing install may notice them:
   `"conversation_access": "workspace"` on the source, or
   `connectors.intercom.conversation_access: workspace` for every source;
   both are security opt-ins that Quarry warns about.
+- **Source listings show only sources a person can read in.** A service
+  or user token's `GET /v1/sources` used to list every source in its
+  scope; now it lists those holding at least one document its person may
+  read, and a search's `sources` filter naming any other is refused as if
+  it did not exist. Admin tokens are unchanged.
+  `access.list_all_sources: true` restores the old listing (a security
+  opt-in).
 
 A database written by a pre-release build needs no manual steps: the
 server upgrades it on start. It may first rebuild the BM25 index (searches

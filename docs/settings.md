@@ -161,6 +161,12 @@ reads it live from the source.
 | `parse.pdf_memory_bytes` | `QUARRY_PARSE_PDF_MEMORY_BYTES` | `1073741824` | Memory limit of the child process that reads each PDF (at least 64 MiB). A crafted PDF can make the parser allocate far more than its size; the child then fails alone. | |
 | `parse.pdf_timeout_secs` | `QUARRY_PARSE_PDF_TIMEOUT_SECS` | `60` | Time limit of that child process. | |
 
+## access
+
+| Key | Variable | Default | What it does | Security |
+| --- | --- | --- | --- | --- |
+| `access.list_all_sources` | `QUARRY_LIST_ALL_SOURCES` | `false` | Off, a service or user token lists (`GET /v1/sources`), and may name in a search's `sources` filter, only the sources holding a document its person may read; naming any other gets the same error as naming one that does not exist. A source's name alone (say, `layoffs-2027`) can say too much. On, it sees every source in its scope, as before. Admin tokens always see every source. | **opt-in** |
+
 ## connectors
 
 Settings for all sources of a kind. Where a source's config has the same

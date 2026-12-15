@@ -350,6 +350,37 @@ func (db *DB) DocumentCounts(ctx context.Context, tenantID string) (map[string]i
 	return out, rows.Err()
 }
 
+// ReadableSources returns the sources, among those listed (all when among
+// is nil), in which some document has one of tokens in its ACL. Each
+// source's check stops at its first such document.
+func (db *DB) ReadableSources(ctx context.Context, tenantID string, tokens, among []string) (map[string]bool, error) {
+	out := map[string]bool{}
+	if len(tokens) == 0 || (among != nil && len(among) == 0) {
+		return out, nil
+	}
+	all := 0
+	if among == nil {
+		all = 1
+	}
+	rows, err := db.r.QueryContext(ctx, `SELECT s.id FROM sources s
+		WHERE s.tenant_id = ?1 AND (?4 OR s.id IN (SELECT value FROM json_each(?3)))
+		  AND EXISTS (SELECT 1 FROM documents d JOIN document_acl a ON a.document_id = d.id
+		    WHERE d.source_id = s.id AND d.tenant_id = ?1 AND a.token IN (SELECT value FROM json_each(?2)))`,
+		tenantID, list(tokens), list(among), all)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
+}
+
 // RequestSync asks for a run as soon as the server is free.
 func (db *DB) RequestSync(ctx context.Context, tenantID, id string) error {
 	return affected(db.plain(ctx, `UPDATE sources SET sync_requested_at = COALESCE(sync_requested_at, ?) WHERE tenant_id = ? AND id = ?`, nowMS(), tenantID, id))

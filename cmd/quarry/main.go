@@ -396,7 +396,8 @@ func serve(ctx context.Context, stop context.CancelFunc, args []string) error {
 	h := api.New(api.Deps{Engine: a.engine, Runner: a.runner, Secrets: a.secrets, Log: a.log, Tenant: a.cfg.Server.Tenant,
 		SearchLogDays: a.cfg.Search.LogDays, Context: bg, MaxBody: int64(lim.MaxBodyBytes),
 		RequestsPerMinute: lim.RequestsPerMinute, AssistRequestsPerMinute: a.cfg.Assist.RequestsPerMinute,
-		Limits: api.Limits{MaxQueryBytes: lim.MaxQueryBytes, MaxFilterValues: lim.MaxFilterValues, SearchBodyBytes: int64(lim.SearchBodyBytes)}})
+		ListAllSources: a.cfg.Access.ListAllSources,
+		Limits:         api.Limits{MaxQueryBytes: lim.MaxQueryBytes, MaxFilterValues: lim.MaxFilterValues, SearchBodyBytes: int64(lim.SearchBodyBytes)}})
 	defer h.Close()
 	srv := &http.Server{
 		Addr:              a.cfg.Server.Addr,

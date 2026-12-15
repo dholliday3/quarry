@@ -88,6 +88,10 @@ parse:
   # pdf_memory_bytes: 1073741824
   # pdf_timeout_secs: 60
 
+access:
+  # Security opt-in: list every source, not only those a person can read in.
+  # list_all_sources: false
+
 connectors:
   # Security opt-in: lets source configs send credentials to any API URL.
   # allow_custom_endpoints: false

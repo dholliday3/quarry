@@ -94,29 +94,57 @@ func (s *server) request(b searchBody) (engine.Request, error) {
 }
 
 // resolveSources turns source ids, names and kinds into ids, among the
-// sources the caller may read. A value that names none is an error, so a
-// typo (or a source outside a token's scope) does not quietly search
-// everything or nothing.
+// sources the caller may see (visibleSources). A value that names none is
+// an error, so a typo (or a source outside a token's scope) does not
+// quietly search everything or nothing; the error is the same for a
+// source that does not exist and one the caller may not see, so it
+// reveals neither.
 func (s *server) resolveSources(ctx context.Context, c *caller, values []string) ([]string, error) {
-	tenantID := c.tenant
 	if len(values) == 0 {
 		return nil, nil
 	}
-	all, err := s.Engine.Store.ListSources(ctx, tenantID)
+	visible, err := s.visibleSources(ctx, c)
 	if err != nil {
 		return nil, err
-	}
-	var visible []model.Source
-	for _, src := range all {
-		if c.principal.InScope(src.ID) {
-			visible = append(visible, src)
-		}
 	}
 	ids, unmatched := model.MatchSources(visible, values)
 	if unmatched != "" {
 		return nil, badRequest("no source with the id, name or kind %q", unmatched)
 	}
 	return ids, nil
+}
+
+// visibleSources lists the sources a caller may know of. Admins know
+// every source; another token, those in its scope, and of those, unless
+// access.list_all_sources is on, only the ones holding a document its
+// person may read.
+func (s *server) visibleSources(ctx context.Context, c *caller) ([]model.Source, error) {
+	all, err := s.Engine.Store.ListSources(ctx, c.tenant)
+	if err != nil {
+		return nil, err
+	}
+	var scoped []model.Source
+	ids := []string{}
+	for _, src := range all {
+		if c.principal.InScope(src.ID) {
+			scoped = append(scoped, src)
+			ids = append(ids, src.ID)
+		}
+	}
+	if c.kind == model.Admin || s.ListAllSources {
+		return scoped, nil
+	}
+	readable, err := s.Engine.Store.ReadableSources(ctx, c.tenant, c.principal.Tokens, ids)
+	if err != nil {
+		return nil, err
+	}
+	var out []model.Source
+	for _, src := range scoped {
+		if readable[src.ID] {
+			out = append(out, src)
+		}
+	}
+	return out, nil
 }
 
 func (s *server) search(w http.ResponseWriter, r *http.Request, c *caller) error {
@@ -219,15 +247,9 @@ func viewSource(src model.Source, admin bool, count int64) sourceView {
 }
 
 func (s *server) listSources(w http.ResponseWriter, r *http.Request, c *caller) error {
-	all, err := s.Engine.Store.ListSources(r.Context(), c.tenant)
+	srcs, err := s.visibleSources(r.Context(), c)
 	if err != nil {
 		return err
-	}
-	var srcs []model.Source
-	for _, src := range all {
-		if c.principal.InScope(src.ID) {
-			srcs = append(srcs, src)
-		}
 	}
 	admin := c.kind == model.Admin
 	var counts map[string]int64

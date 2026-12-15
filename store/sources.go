@@ -155,6 +155,32 @@ func (s *Store) DocumentCounts(ctx context.Context, tenantID string) (map[string
 	return out, rows.Err()
 }
 
+// ReadableSources returns the sources, among those listed (all when among
+// is nil), in which some document has one of tokens in its ACL. Each
+// source's check stops at its first such document.
+func (s *Store) ReadableSources(ctx context.Context, tenantID string, tokens, among []string) (map[string]bool, error) {
+	out := map[string]bool{}
+	if len(tokens) == 0 || (among != nil && len(among) == 0) {
+		return out, nil
+	}
+	rows, err := s.Pool.Query(ctx, `SELECT s.id FROM sources s
+		WHERE s.tenant_id = $1 AND ($3::text[] IS NULL OR s.id = ANY($3))
+		  AND EXISTS (SELECT 1 FROM documents d WHERE d.source_id = s.id AND d.tenant_id = $1 AND d.acl && $2::text[])`,
+		tenantID, tokens, among)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
+}
+
 // RequestSync asks for a run as soon as any server is free.
 func (s *Store) RequestSync(ctx context.Context, tenantID, id string) error {
 	tag, err := s.Pool.Exec(ctx, `UPDATE sources SET sync_requested_at = COALESCE(sync_requested_at, now()) WHERE tenant_id = $1 AND id = $2`, tenantID, id)

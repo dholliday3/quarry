@@ -223,7 +223,8 @@ func TestSourceListingByKind(t *testing.T) {
 	for _, tok := range []string{en.service, en.user} {
 		var out struct{ Sources []map[string]any }
 		en.must(en.do("GET", "/v1/sources", tok, nil, nil), 200, &out)
-		if len(out.Sources) != 2 {
+		// The slack source holds nothing yet, so only admins see it.
+		if len(out.Sources) != 1 || out.Sources[0]["name"] != "wiki" {
 			t.Fatalf("sources: %v", out.Sources)
 		}
 		for _, s := range out.Sources {
@@ -836,5 +837,71 @@ func TestUpdateSource(t *testing.T) {
 	en.must(en.do("PATCH", "/v1/sources/"+en.wiki, en.admin, nil, map[string]any{"config": map[string]any{"group_namespaces": []string{"hr"}}}), 200, nil)
 	if s, _ := en.e.Store.GetSource(ctx, testenv.Tenant, en.wiki); s.SyncRequested || !strings.Contains(string(s.Config), "hr") {
 		t.Errorf("push source after a config change: %+v", s)
+	}
+}
+
+// A service or user token lists, and may filter on, only the sources
+// holding a document its person may read: a source's name alone, such as
+// "layoffs-2027", can say too much. access.list_all_sources restores
+// listing every source in scope.
+func TestSourceListingHidesUnreadableSources(t *testing.T) {
+	for _, listAll := range []bool{false, true} {
+		en := newEnv(t, func(d *Deps) { d.ListAllSources = listAll })
+		var src struct{ ID string }
+		en.must(en.do("POST", "/v1/sources", en.admin, nil, map[string]any{"kind": "push", "name": "layoffs-2027"}), 201, &src)
+		en.must(en.do("POST", "/v1/sources/"+src.ID+"/documents", en.admin, nil, map[string]any{"events": []any{
+			map[string]any{"type": "upsert", "document": map[string]any{"external_id": "plan", "title": "Plan",
+				"text": "The plan.", "acl": []string{"user:ceo@acme.com"}}},
+		}}), 200, nil)
+		names := func(tok string, header map[string]string) []string {
+			var out struct{ Sources []struct{ Name string } }
+			en.must(en.do("GET", "/v1/sources", tok, header, nil), 200, &out)
+			var n []string
+			for _, s := range out.Sources {
+				n = append(n, s.Name)
+			}
+			slices.Sort(n)
+			return n
+		}
+		hidden := "wiki"
+		if listAll {
+			hidden = "layoffs-2027,wiki"
+		}
+		for name, got := range map[string][]string{
+			"service as nobody": names(en.service, nil),
+			"user dev":          names(en.user, nil),
+			"service as dev":    names(en.service, map[string]string{PrincipalHeader: "dev@acme.com"}),
+		} {
+			if strings.Join(got, ",") != hidden {
+				t.Errorf("list_all_sources %v, %s: %v, want %s", listAll, name, got, hidden)
+			}
+		}
+		ceo := map[string]string{PrincipalHeader: "ceo@acme.com"}
+		if got := strings.Join(names(en.service, ceo), ","); got != "layoffs-2027,wiki" {
+			t.Errorf("service as the CEO: %v", got)
+		}
+		if got := strings.Join(names(en.admin, nil), ","); got != "layoffs-2027,wiki" {
+			t.Errorf("admin: %v", got)
+		}
+		if listAll {
+			continue
+		}
+		// Naming it in a search filter gets the same answer as naming a
+		// source that does not exist.
+		missing := en.do("POST", "/v1/search", en.user, nil, map[string]any{"query": "plan", "sources": []string{"no-such"}})
+		hiddenSrc := en.do("POST", "/v1/search", en.user, nil, map[string]any{"query": "plan", "sources": []string{"layoffs-2027"}})
+		byID := en.do("POST", "/v1/search", en.user, nil, map[string]any{"query": "plan", "sources": []string{src.ID}})
+		for _, r := range []response{missing, hiddenSrc, byID} {
+			if r.status != 400 {
+				t.Errorf("filter: %d %s", r.status, r.body)
+			}
+		}
+		if strings.Replace(string(hiddenSrc.body), "layoffs-2027", "no-such", 1) != string(missing.body) {
+			t.Errorf("an unreadable source answers differently from a missing one: %s vs %s", hiddenSrc.body, missing.body)
+		}
+		if res := en.call(en.user, "", "search", map[string]any{"query": "plan", "sources": []string{"layoffs-2027"}}); res["isError"] != true {
+			t.Errorf("MCP filter on an unreadable source: %v", res)
+		}
+		en.must(en.do("POST", "/v1/search", en.service, ceo, map[string]any{"query": "plan", "sources": []string{"layoffs-2027"}}), 200, nil)
 	}
 }
