@@ -118,6 +118,22 @@ func TestPushEventOrder(t *testing.T) {
 		t.Errorf("retain_range kept c: %v", got)
 	}
 
+	// An ACL change alone: the document's text stays, its readers change;
+	// an id not stored is passed over.
+	stats = push(map[string]any{"events": []any{
+		map[string]any{"type": "acl", "external_id": "d", "acl": []string{"user:Fay@acme.com"}},
+		map[string]any{"type": "acl", "external_id": "nope", "acl": []string{"public"}},
+	}})
+	if stats["upserted"] != 1 {
+		t.Errorf("acl change stats: %v", stats)
+	}
+	if got := en.titles(en.service, "eve@acme.com", "dingo"); has(got, "Dingo runbook") {
+		t.Errorf("eve still reads the runbook after its acl changed: %v", got)
+	}
+	if got := en.titles(en.service, "fay@acme.com", "dingo"); !has(got, "Dingo runbook") {
+		t.Errorf("fay cannot read the runbook: %v", got)
+	}
+
 	// A file, base64 in JSON.
 	file := map[string]any{"name": "notes.md", "content_base64": base64.StdEncoding.EncodeToString([]byte("# Emu\n\nEmus cannot fly."))}
 	push(map[string]any{"upsert": []any{map[string]any{"external_id": "e", "title": "Emu notes", "file": file, "acl": []string{"public"}}}})
@@ -135,6 +151,8 @@ func TestPushEventOrder(t *testing.T) {
 		map[string]any{"events": []any{map[string]any{"type": "group", "group": "wiki:ops"}}},
 		map[string]any{"events": []any{map[string]any{"type": "retain"}}},
 		map[string]any{"events": []any{map[string]any{"type": "delete"}}},
+		map[string]any{"events": []any{map[string]any{"type": "acl", "external_id": "b"}}},
+		map[string]any{"events": []any{map[string]any{"type": "acl", "acl": []string{"public"}}}},
 		map[string]any{"upserts": []any{doc("f", "Fox", "fox")}},
 		map[string]any{"upsert": []any{map[string]any{"external_id": "f", "file": map[string]any{"name": "a.md", "content_base64": "%%%"}}}},
 		map[string]any{"groups": []any{map[string]any{"group": "ops", "members": []string{}}}},

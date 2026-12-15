@@ -197,6 +197,18 @@ side, and an existing install may notice them:
   it did not exist. Admin tokens are unchanged.
   `access.list_all_sources: true` restores the old listing (a security
   opt-in).
+- **Slack and Google Drive sources prune.** Every `prune_hours` they list
+  everything at the source to remove what was deleted there and, for
+  Drive, to refresh every file's permissions
+  ([Deletions and pruning](docs/connectors.md#deletions-and-pruning)).
+  The first run after upgrading prunes each of them: Drive lists every
+  crawled user's files once more (ids and permissions only), and Slack
+  lists each channel's history back to `max_history_days`, dropping older
+  threads, and reads again every old thread that has replies, since when
+  each was last read is not known. On a large workspace that first Slack
+  prune takes a while against Slack's rate limits; later ones re-read only
+  threads changed since. `reconcile_hours` (GitHub, Intercom) is now
+  called `prune_hours`; the old name keeps working.
 
 A database written by a pre-release build needs no manual steps: the
 server upgrades it on start. It may first rebuild the BM25 index (searches
