@@ -170,9 +170,9 @@ func (e *Engine) Apply(ctx context.Context, f store.Fence, tenantID, sourceID st
 		case connector.Delete:
 			n, err = e.Store.DeleteDocuments(ctx, f, tenantID, sourceID, []string{ev.ExternalID})
 		case connector.Retain:
-			n, err = e.Store.Retain(ctx, f, tenantID, sourceID, ev.Keep, "", "")
+			n, err = e.Store.Retain(ctx, f, tenantID, sourceID, storable(ev.Keep), "", "")
 		case connector.RetainRange:
-			n, err = e.Store.Retain(ctx, f, tenantID, sourceID, ev.Keep, ev.From, ev.To)
+			n, err = e.Store.Retain(ctx, f, tenantID, sourceID, storable(ev.Keep), ev.From, ev.To)
 		case connector.Group:
 			if !acl.IsGroup(ev.Group) {
 				return st, fmt.Errorf("group event names %q, which is not a group token", ev.Group)
@@ -213,12 +213,12 @@ var sourceLabels = map[string]string{
 	"intercom":     "Intercom",
 }
 
-// passagesFor splits a document into passages, and returns with them the
+// Passages splits a document into passages, and returns with them the
 // text each passage's vector is made from. Every vector carries the
 // document's title and source, so a passage deep in a long document still
 // matches a query about that document; the stored text repeats the title
 // only in the first passage, where keyword search and snippets expect it.
-func passagesFor(src model.Source, title, body string) (texts, inputs []string) {
+func Passages(src model.Source, title, body string) (texts, inputs []string) {
 	title = strings.Join(strings.Fields(title), " ")
 	context := truncateUTF8(title, maxContextBytes)
 	if label := sourceLabels[src.Kind]; label != "" {
@@ -282,12 +282,29 @@ func sameStrings(a, b []string) bool {
 }
 
 func (e *Engine) upsert(ctx context.Context, f store.Fence, src model.Source, docs []connector.Document) (upserted, unchanged, failed int, err error) {
+	return e.upsertExpecting(ctx, f, src, docs, nil)
+}
+
+// upsertExpecting writes docs. With expect (the state each document was
+// read in), it rewrites stored documents rather than applying a source's
+// events: change detection compares with expect instead of reading the
+// store again, and each write happens only if the document is still stored
+// that way (store.DocumentWrite.Expect).
+func (e *Engine) upsertExpecting(ctx context.Context, f store.Fence, src model.Source, docs []connector.Document, expect map[string]store.DocState) (upserted, unchanged, failed int, err error) {
 	tenantID, sourceID := src.TenantID, src.ID
 	preps := make([]prepared, 0, len(docs))
 	ids := make([]string, 0, len(docs))
+	var refused []string
 	for _, d := range docs {
 		if strings.TrimSpace(d.ExternalID) == "" {
 			return upserted, unchanged, failed, errors.New("document has no external_id")
+		}
+		// A rewrite's documents are already stored, whatever their ids.
+		if why := badExternalID(d.ExternalID); why != "" && expect == nil {
+			e.Log.Warn("could not store a document; removing any older copy", "source", sourceID,
+				"external_id", truncateUTF8(cleanText(d.ExternalID), 200), "error", why)
+			refused = append(refused, d.ExternalID)
+			continue
 		}
 		text := d.Text
 		if text == "" && d.File != nil {
@@ -300,7 +317,13 @@ func (e *Engine) upsert(ctx context.Context, f store.Fence, src model.Source, do
 		} else {
 			text = parse.Normalize(text)
 		}
-		d.Title, d.URL, d.Author = noNUL(d.Title), noNUL(d.URL), noNUL(d.Author)
+		// Postgres refuses NUL and invalid UTF-8 in text; one such field
+		// would otherwise fail the document's write.
+		d.Title, d.URL, d.Author = cleanText(d.Title), cleanText(d.URL), cleanText(d.Author)
+		tokens := make([]string, len(d.ACL))
+		for i, t := range d.ACL {
+			tokens[i] = cleanText(t)
+		}
 		title := strings.TrimSpace(d.Title)
 		if title == "" {
 			title = d.ExternalID
@@ -308,38 +331,53 @@ func (e *Engine) upsert(ctx context.Context, f store.Fence, src model.Source, do
 		doc := model.Document{
 			ID: model.DocumentID(sourceID, d.ExternalID), TenantID: tenantID, SourceID: sourceID,
 			ExternalID: d.ExternalID, Title: title, URL: d.URL, Author: d.Author, UpdatedAt: d.UpdatedAt,
-			ACL: acl.Normalize(d.ACL), Body: text,
+			ACL: acl.Normalize(tokens), Body: text,
 		}
 		doc.ContentHash = e.contentHash(d, text)
 		preps = append(preps, prepared{doc: doc})
 		ids = append(ids, doc.ID)
 	}
-	states, err := e.Store.DocStates(ctx, ids)
-	if err != nil {
-		return 0, 0, 0, err
+	if len(refused) > 0 {
+		// As for any document that cannot be written (see write): an older
+		// copy, stored before ids were checked, must not keep stale text or
+		// permissions. Deleting goes by the hash of the id, which any id has.
+		if _, err := e.Store.DeleteDocuments(ctx, f, tenantID, sourceID, refused); err != nil {
+			return 0, 0, 0, err
+		}
+		failed += len(refused)
+		if len(preps) == 0 {
+			return 0, 0, failed, nil
+		}
+	}
+	states := expect
+	if states == nil {
+		if states, err = e.Store.DocStates(ctx, ids); err != nil {
+			return 0, 0, 0, err
+		}
 	}
 	var texts []string
 	for i := range preps {
 		p := &preps[i]
 		old, ok := states[p.doc.ID]
 		switch {
-		case ok && old.ContentHash == p.doc.ContentHash && sameStrings(old.ACL, p.doc.ACL):
+		case ok && old.ContentHash == p.doc.ContentHash && (expect != nil || sameStrings(old.ACL, p.doc.ACL)):
+			// A rewrite carries the ACL it read; it never changes one.
 			p.state = "same"
 		case ok && old.ContentHash == p.doc.ContentHash:
 			p.state = "acl"
 		default:
 			p.state = "new"
 			var inputs []string
-			p.chunks, inputs = passagesFor(src, p.doc.Title, p.doc.Body)
+			p.chunks, inputs = Passages(src, p.doc.Title, p.doc.Body)
 			texts = append(texts, inputs...)
 		}
 	}
 	var vectors [][]float32
 	if len(texts) > 0 {
-		if vectors, err = e.Embedder.EmbedPassages(ctx, texts); err != nil {
-			return 0, 0, 0, fmt.Errorf("embed: %w", err)
+		if vectors, err = e.embedPassages(ctx, texts); err != nil {
+			return 0, 0, 0, err
 		}
-		if d, ok := e.Index.(dimsEnsurer); ok && len(vectors) > 0 {
+		if d, ok := e.Index.(dimsEnsurer); ok {
 			if err := d.EnsureDims(ctx, len(vectors[0])); err != nil {
 				return 0, 0, 0, err
 			}
@@ -347,15 +385,13 @@ func (e *Engine) upsert(ctx context.Context, f store.Fence, src model.Source, do
 	}
 	next := 0
 	var writes []store.DocumentWrite
+	acls := map[string][]string{}
 	for _, p := range preps {
 		switch p.state {
 		case "same":
 			unchanged++
 		case "acl":
-			if err := e.Store.SetACL(ctx, f, tenantID, p.doc.ID, p.doc.ACL); err != nil {
-				return upserted, unchanged, failed, err
-			}
-			upserted++
+			acls[p.doc.ID] = p.doc.ACL
 		case "new":
 			if src.ContentMode == model.IndexOnly {
 				// Passages keep the text search needs; the whole document is
@@ -367,41 +403,111 @@ func (e *Engine) upsert(ctx context.Context, f store.Fence, src model.Source, do
 				passages[i] = model.Passage{Text: c, Embedding: vectors[next]}
 				next++
 			}
-			writes = append(writes, store.DocumentWrite{Doc: p.doc, Passages: passages})
+			w := store.DocumentWrite{Doc: p.doc, Passages: passages}
+			if expect != nil {
+				st := expect[p.doc.ID]
+				w.Expect = &st
+			}
+			writes = append(writes, w)
 		}
 	}
-	written, failed, err := e.write(ctx, f, src, writes)
-	return upserted + written, unchanged, failed, err
+	changed, err := e.setACLs(ctx, f, tenantID, acls)
+	upserted += changed
+	if err != nil {
+		return upserted, unchanged, failed, err
+	}
+	written, notWritten, err := e.write(ctx, f, src, writes)
+	return upserted + written, unchanged, failed + notWritten, err
+}
+
+// embedPassages embeds texts and checks that the embedder kept its side of
+// the bargain: one vector per text, all of one size. A misbehaving
+// endpoint would otherwise pair passages with the wrong vectors, or panic.
+func (e *Engine) embedPassages(ctx context.Context, texts []string) ([][]float32, error) {
+	vectors, err := e.Embedder.EmbedPassages(ctx, texts)
+	if err != nil {
+		return nil, fmt.Errorf("embed: %w", err)
+	}
+	if len(vectors) != len(texts) {
+		return nil, fmt.Errorf("embed: %d vectors for %d passages", len(vectors), len(texts))
+	}
+	for _, v := range vectors {
+		if len(v) == 0 || len(v) != len(vectors[0]) {
+			return nil, fmt.Errorf("embed: vectors of %d and %d dimensions in one batch", len(vectors[0]), len(v))
+		}
+	}
+	return vectors, nil
+}
+
+// setACLs changes the ACLs of documents whose text is unchanged, in one
+// transaction when the backend can. A document deleted since its state was
+// read is skipped: the delete is newer than the change.
+func (e *Engine) setACLs(ctx context.Context, f store.Fence, tenantID string, acls map[string][]string) (int, error) {
+	if len(acls) == 0 {
+		return 0, nil
+	}
+	if bw, ok := e.Store.(store.BatchWriter); ok {
+		return bw.SetACLs(ctx, f, tenantID, acls)
+	}
+	n := 0
+	for id, a := range acls {
+		err := e.Store.SetACL(ctx, f, tenantID, id, a)
+		switch {
+		case err == nil:
+			n++
+		case !errors.Is(err, store.ErrNotFound):
+			return n, err
+		}
+	}
+	return n, nil
 }
 
 // write stores documents, in one transaction when the backend can. If that
-// fails, each document is written alone, and a document that still fails is
-// removed and counted, so one bad item cannot stall a source's sync (and its
-// deletions and permission changes) forever.
+// fails because of what a document holds, each document is written alone,
+// and a document that still fails is removed and counted, so one bad item
+// cannot stall a source's sync (and its deletions and permission changes)
+// forever. Any other failure, such as a deadlock or a timeout, is returned
+// so the run is retried with nothing removed.
+//
+// A conditional write (a rewrite, see DocumentWrite.Expect) that fails
+// keeps the stored copy: it was written by the source, and only the
+// source's own events remove it.
 func (e *Engine) write(ctx context.Context, f store.Fence, src model.Source, writes []store.DocumentWrite) (int, int, error) {
 	if len(writes) == 0 {
 		return 0, 0, nil
 	}
-	if bw, ok := e.Store.(store.BatchWriter); ok {
-		err := bw.PutDocuments(ctx, f, writes, e.Embedder.Model())
+	bw, batches := e.Store.(store.BatchWriter)
+	if batches {
+		err := e.putDocuments(ctx, bw, f, writes)
 		if err == nil {
 			return len(writes), 0, nil
 		}
-		if fatal(ctx, err) {
+		if !perDocument(ctx, err) {
 			return 0, 0, err
 		}
 	}
 	written, failed := 0, 0
 	for _, w := range writes {
-		err := e.Store.PutDocument(ctx, f, w.Doc, w.Passages, e.Embedder.Model())
+		var err error
+		if batches {
+			err = e.putDocuments(ctx, bw, f, []store.DocumentWrite{w})
+		} else if w.Expect == nil {
+			err = e.Store.PutDocument(ctx, f, w.Doc, w.Passages, e.Embedder.Model())
+		} else {
+			return written, failed, errors.New("this backend cannot write conditionally")
+		}
 		if err == nil {
 			written++
 			continue
 		}
-		if fatal(ctx, err) {
+		if !perDocument(ctx, err) {
 			return written, failed, err
 		}
 		failed++
+		if w.Expect != nil {
+			e.Log.Warn("could not rewrite a document; keeping its stored copy", "source", src.ID, "external_id", w.Doc.ExternalID, "error", err)
+			continue
+		}
 		e.Log.Warn("could not store a document; removing any older copy", "source", src.ID, "external_id", w.Doc.ExternalID, "error", err)
 		if _, err := e.Store.DeleteDocuments(ctx, f, src.TenantID, src.ID, []string{w.Doc.ExternalID}); err != nil {
 			return written, failed, err
@@ -410,9 +516,75 @@ func (e *Engine) write(ctx context.Context, f store.Fence, src model.Source, wri
 	return written, failed, nil
 }
 
-// fatal errors stop a sync rather than skipping a document.
-func fatal(ctx context.Context, err error) bool {
-	return ctx.Err() != nil || errors.Is(err, store.ErrFenced) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+// maxExternalIDBytes caps a document's id at its source. Postgres indexes
+// (source_id, external_id) and refuses a key past about 2.7 KB, which would
+// fail the whole batch it is in; no real source needs ids nearly this long.
+const maxExternalIDBytes = 1024
+
+// badExternalID says why a document's id at its source cannot be stored,
+// or returns "" if it can.
+func badExternalID(id string) string {
+	switch {
+	case len(id) > maxExternalIDBytes:
+		return fmt.Sprintf("external_id is %d bytes; the most is %d", len(id), maxExternalIDBytes)
+	case unstorable(id):
+		return "external_id is not valid UTF-8 or contains a NUL byte"
+	}
+	return ""
+}
+
+// storable drops the ids no document can be stored under: Postgres refuses
+// invalid UTF-8 and NUL even in a list to compare with, which would fail
+// the run every time. No stored document has such an id, so keeping it
+// keeps nothing.
+func storable(ids []string) []string {
+	if !slices.ContainsFunc(ids, unstorable) {
+		return ids
+	}
+	return slices.DeleteFunc(slices.Clone(ids), unstorable)
+}
+
+func unstorable(id string) bool { return !utf8.ValidString(id) || strings.ContainsRune(id, 0) }
+
+// conflictRetries is how many times a rewrite that lost to a concurrent
+// write (a deadlock or serialization failure) is tried again, after
+// conflictBackoff, then twice that, and so on.
+const (
+	conflictRetries = 4
+	conflictBackoff = 50 * time.Millisecond
+)
+
+// putDocuments writes a batch. A rewrite (the upgrade's re-embedding)
+// that loses to a concurrent sync is tried again a few times rather than
+// failing the whole upgrade until the next start; a sync's own write is
+// not, since its run is retried as a whole. Being conditional, a retried
+// rewrite still leaves alone whatever the sync changed.
+func (e *Engine) putDocuments(ctx context.Context, bw store.BatchWriter, f store.Fence, writes []store.DocumentWrite) error {
+	wait := conflictBackoff
+	for try := 0; ; try++ {
+		err := bw.PutDocuments(ctx, f, writes, e.Embedder.Model())
+		if err == nil || writes[0].Expect == nil || try == conflictRetries || !store.IsConflict(err) {
+			return err
+		}
+		e.Log.Info("a rewrite met a concurrent write; trying again", "error", err)
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(wait):
+		}
+		wait *= 2
+	}
+}
+
+// perDocument reports whether a failed write is the document's own fault,
+// to be skipped, rather than a failure of the run, to be retried.
+func perDocument(ctx context.Context, err error) bool {
+	return ctx.Err() == nil && store.IsDataError(err)
+}
+
+// cleanText makes s storable: valid UTF-8 with no NUL.
+func cleanText(s string) string {
+	return strings.ReplaceAll(strings.ToValidUTF8(s, "\uFFFD"), "\x00", "")
 }
 
 func noNUL(s string) string { return strings.ReplaceAll(s, "\x00", "") }
@@ -503,6 +675,7 @@ func (e *Engine) Search(ctx context.Context, tenantID string, p acl.Principal, r
 		r.Limit = 10
 	}
 	r.Limit = min(r.Limit, MaxLimit)
+	ctx = embed.WithTenant(ctx, tenantID)
 	if r.Mode == "" {
 		r.Mode = search.Hybrid
 	}

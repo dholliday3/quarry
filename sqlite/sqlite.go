@@ -216,6 +216,27 @@ func checkFence(ctx context.Context, tx *sql.Tx, f store.Fence) error {
 	return err
 }
 
+// dataError marks a constraint failure, or a value too big to store, as
+// store.ErrInvalidData: the document itself cannot be stored, as opposed to
+// the database being busy or gone, so the engine skips it rather than
+// retrying the whole run.
+func dataError(err error) error {
+	var c interface{ Code() int }
+	if errors.As(err, &c) {
+		if code := c.Code() & 0xff; code == sqliteConstraint || code == sqliteTooBig {
+			return fmt.Errorf("%w: %w", store.ErrInvalidData, err)
+		}
+	}
+	return err
+}
+
+// SQLite's primary result codes for a broken constraint (every kind of
+// one) and for a string or blob longer than the database allows.
+const (
+	sqliteTooBig     = 18
+	sqliteConstraint = 19
+)
+
 func notFound(err error) error {
 	if errors.Is(err, sql.ErrNoRows) {
 		return store.ErrNotFound

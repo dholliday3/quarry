@@ -108,19 +108,6 @@ func DocumentID(sourceID, externalID string) string {
 	return "doc_" + hex.EncodeToString(sum[:])[:24]
 }
 
-// Allows reports whether the token may read a source's documents.
-func (t Token) Allows(sourceID string) bool {
-	if len(t.Sources) == 0 {
-		return true
-	}
-	for _, id := range t.Sources {
-		if id == sourceID {
-			return true
-		}
-	}
-	return false
-}
-
 // MatchSources turns source ids, names and kinds (such as slack) into the
 // ids of the sources among all they name. A value that names none is
 // returned as unmatched.

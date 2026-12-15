@@ -29,3 +29,9 @@ func (db *DB) ResetCursor(ctx context.Context, tenantID, sourceID string) error 
 	return affected(db.plain(ctx, `UPDATE sources SET cursor = '', sync_requested_at = COALESCE(sync_requested_at, ?)
 		WHERE tenant_id = ? AND id = ?`, nowMS(), tenantID, sourceID))
 }
+
+func (db *DB) OtherModels(ctx context.Context, tenantID, embedModel string) (bool, error) {
+	var other bool
+	err := db.r.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM passages WHERE tenant_id = ? AND model <> ?)`, tenantID, embedModel).Scan(&other)
+	return other, err
+}

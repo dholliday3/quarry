@@ -17,6 +17,9 @@ type Meta interface {
 	// ResetCursor makes the source's next sync start from scratch, and asks
 	// for that sync now.
 	ResetCursor(ctx context.Context, tenantID, sourceID string) error
+	// OtherModels reports whether any of the tenant's passages were
+	// embedded by a model other than embedModel.
+	OtherModels(ctx context.Context, tenantID, embedModel string) (bool, error)
 }
 
 var _ Meta = (*Store)(nil)
@@ -43,6 +46,12 @@ func (s *Store) ResetCursor(ctx context.Context, tenantID, sourceID string) erro
 		return ErrNotFound
 	}
 	return err
+}
+
+func (s *Store) OtherModels(ctx context.Context, tenantID, embedModel string) (bool, error) {
+	var other bool
+	err := s.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM passages WHERE tenant_id = $1 AND model <> $2)`, tenantID, embedModel).Scan(&other)
+	return other, err
 }
 
 const metaPassageMeta = "passages.updated_at_author"

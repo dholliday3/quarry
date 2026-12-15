@@ -157,3 +157,24 @@ func TestBatchesTheEndpointRefusesAreSplit(t *testing.T) {
 		t.Fatalf("got %d vectors, %d calls, %v", len(v), calls, err)
 	}
 }
+
+// An endpoint that repeats, skips or invents an index is refused, rather
+// than pairing a text with another text's vector.
+func TestResponseIndexesMustCoverTheInputs(t *testing.T) {
+	for name, indexes := range map[string][]int{"repeated": {0, 0}, "out of range": {0, 2}, "negative": {-1, 1}} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var data []map[string]any
+				for _, i := range indexes {
+					data = append(data, map[string]any{"index": i, "embedding": []float32{1, 0}})
+				}
+				json.NewEncoder(w).Encode(map[string]any{"data": data})
+			}))
+			defer srv.Close()
+			o := &OpenAI{BaseURL: srv.URL, Name: "m"}
+			if v, err := o.EmbedPassages(context.Background(), []string{"a", "b"}); err == nil {
+				t.Fatalf("accepted %v", v)
+			}
+		})
+	}
+}

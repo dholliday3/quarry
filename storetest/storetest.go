@@ -6,6 +6,8 @@ package storetest
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
@@ -17,6 +19,7 @@ import (
 
 	"github.com/dholliday3/quarry/acl"
 	"github.com/dholliday3/quarry/connector"
+	"github.com/dholliday3/quarry/embed"
 	"github.com/dholliday3/quarry/engine"
 	"github.com/dholliday3/quarry/model"
 	"github.com/dholliday3/quarry/search"
@@ -58,6 +61,9 @@ func Run(t *testing.T, f Factory) {
 		{"ContentModeIsKept", contentModeIsKept},
 		{"FailedSourcesBackOff", failedSourcesBackOff},
 		{"ConcurrentSearchAndWrites", concurrentSearchAndWrites},
+		{"UpgradeYieldsToConcurrentChanges", upgradeYields},
+		{"ZeroMinSimilarityKeepsEveryMatch", zeroMinSimilarity},
+		{"UnstorableIDsAreSkipped", unstorableIDs},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) { tc.fn(t, f(t)) })
@@ -766,5 +772,156 @@ func setACLStaysInTenant(t *testing.T, e *engine.Engine) {
 	}
 	if got := indexTitles(t, e, search.Keyword, "merger", []string{acl.Public}); len(got) != 0 {
 		t.Fatalf("another tenant's SetACL opened the document: %v", got)
+	}
+}
+
+// hookedEmbedder is another model, as after a change of embedding model,
+// and runs hook once, the first time it embeds passages: between the
+// moment a rewrite reads documents and the moment it writes them.
+type hookedEmbedder struct {
+	embed.Embedder
+	model string
+	hook  func()
+}
+
+func (h *hookedEmbedder) Model() string { return h.model }
+
+func (h *hookedEmbedder) EmbedPassages(ctx context.Context, texts []string) ([][]float32, error) {
+	if hook := h.hook; hook != nil {
+		h.hook = nil
+		hook()
+	}
+	return h.Embedder.EmbedPassages(ctx, texts)
+}
+
+// upgradeYields changes the embedding model, so the upgrade rebuilds every
+// passage, and while it embeds, a sync narrows one document's ACL and
+// deletes another. The sync's changes must survive the rebuild.
+func upgradeYields(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src := source(t, e, "wiki")
+	apply(t, e, src.ID, doc("a", "Alpha", "zebra alpha", acl.Public), doc("b", "Beta", "zebra beta", acl.Public),
+		doc("c", "Gamma", "zebra gamma", acl.Public))
+	if err := e.Upgrade(ctx, Tenant); err != nil {
+		t.Fatal(err)
+	}
+	e.Embedder = &hookedEmbedder{Embedder: e.Embedder, model: e.Embedder.Model() + "-next", hook: func() {
+		apply(t, e, src.ID, doc("a", "Alpha", "zebra alpha", "user:ana@example.com"), connector.Delete{ExternalID: "b"})
+	}}
+	if err := e.Upgrade(ctx, Tenant); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range modes {
+		if got := titles(t, e, "bob@example.com", engine.Request{Query: "zebra", Mode: mode}); !slices.Equal(got, []string{"Gamma"}) {
+			t.Errorf("%s: bob sees %v after the upgrade, want only Gamma", mode, got)
+		}
+		if got := indexTitles(t, e, mode, "zebra", tokensOf(t, e, "bob@example.com")); slices.Contains(got, "Alpha") || slices.Contains(got, "Beta") {
+			t.Errorf("%s: the index shows bob %v after the upgrade", mode, got)
+		}
+		// Vector search compares vectors of the new model only, so finding
+		// Gamma and Alpha shows they were rebuilt with it.
+		if got := titles(t, e, "ana@example.com", engine.Request{Query: "zebra", Mode: mode}); !slices.Equal(got, []string{"Alpha", "Gamma"}) {
+			t.Errorf("%s: ana sees %v after the upgrade, want Alpha and Gamma", mode, got)
+		}
+	}
+	// The rebuilt documents are current: syncing them again changes nothing.
+	if st := apply(t, e, src.ID, doc("a", "Alpha", "zebra alpha", "user:ana@example.com"), doc("c", "Gamma", "zebra gamma", acl.Public)); st.Unchanged != 2 {
+		t.Errorf("after the upgrade: %+v", st)
+	}
+}
+
+// compass embeds east, west and north as unit vectors: west points away
+// from east (cosine -1), north across it (cosine 0).
+type compass struct{}
+
+func (compass) Model() string { return "compass" }
+
+func (c compass) EmbedPassages(_ context.Context, texts []string) ([][]float32, error) {
+	out := make([][]float32, len(texts))
+	for i, t := range texts {
+		out[i] = c.one(t)
+	}
+	return out, nil
+}
+
+func (c compass) EmbedQuery(_ context.Context, text string) ([]float32, error) {
+	return c.one(text), nil
+}
+
+func (compass) one(text string) []float32 {
+	v := make([]float32, 8)
+	switch t := strings.ToLower(text); {
+	case strings.Contains(t, "east"):
+		v[0] = 1
+	case strings.Contains(t, "west"):
+		v[0] = -1
+	default:
+		v[1] = 1
+	}
+	return v
+}
+
+// A zero MinSimilarity sets no threshold: even a vector pointing away from
+// the query is a match, ranked last. A threshold drops it.
+func zeroMinSimilarity(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	e.Embedder = compass{}
+	src := source(t, e, "s")
+	apply(t, e, src.ID, doc("1", "East", "east", acl.Public), doc("2", "West", "west", acl.Public), doc("3", "North", "north", acl.Public))
+	q := search.Query{TenantID: Tenant, Text: "east", Vector: compass{}.one("east"), Model: "compass", Tokens: []string{acl.Public}, Limit: 10, Mode: search.Vector}
+	hits, err := e.Index.Search(ctx, q)
+	if err != nil || len(hits) != 3 {
+		t.Fatalf("with no threshold: %v %v", hits, err)
+	}
+	q.MinSimilarity = 0.5
+	if hits, err = e.Index.Search(ctx, q); err != nil || len(hits) != 1 {
+		t.Fatalf("with a threshold: %v %v", hits, err)
+	}
+}
+
+// randomID is n characters that do not compress, as a key Postgres would
+// otherwise shrink to fit its index.
+func randomID(n int) string {
+	b := make([]byte, (n+1)/2)
+	rand.Read(b)
+	return hex.EncodeToString(b)[:n]
+}
+
+// A document whose id at its source cannot be stored (too long for
+// Postgres's index, or not UTF-8) is skipped and counted, and any older
+// copy removed; the rest of its batch is written and the run succeeds,
+// rather than failing every retry.
+func unstorableIDs(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src := source(t, e, "s")
+	long, older, invalid := randomID(6000), randomID(1500), "bad\xff\xfeid"
+	// An id that fit before ids were checked.
+	d := model.Document{ID: model.DocumentID(src.ID, older), TenantID: Tenant, SourceID: src.ID, ExternalID: older,
+		Title: "Older", ContentHash: "h", ACL: []string{acl.Public}}
+	if err := e.Store.PutDocument(ctx, store.Fence{}, d, []model.Passage{{Text: "zebra older"}}, e.Embedder.Model()); err != nil {
+		t.Fatal(err)
+	}
+	st, err := e.Apply(ctx, store.Fence{}, Tenant, src.ID, []connector.Event{
+		doc("a", "Alpha", "zebra alpha", acl.Public),
+		doc(long, "Long", "zebra long", acl.Public),
+		doc(older, "Older", "zebra older again", acl.Public),
+		doc(invalid, "Invalid", "zebra invalid", acl.Public),
+		doc("b", "Beta", "zebra beta", acl.Public),
+		connector.Retain{Keep: []string{"a", "b", long, invalid}},
+	})
+	if err != nil {
+		t.Fatalf("the run failed: %v", err)
+	}
+	if st.Upserted != 2 || st.Failed != 3 {
+		t.Errorf("stats %+v, want 2 upserted and 3 failed", st)
+	}
+	ids, err := e.Store.ExternalIDs(ctx, src.ID)
+	if err != nil || !slices.Equal(ids, []string{"a", "b"}) {
+		t.Errorf("stored %d ids (%v), want a and b", len(ids), err)
+	}
+	for _, mode := range modes {
+		if got := indexTitles(t, e, mode, "zebra", []string{acl.Public}); !slices.Equal(got, []string{"Alpha", "Beta"}) {
+			t.Errorf("%s: %v", mode, got)
+		}
 	}
 }

@@ -44,3 +44,20 @@ func TestQueryCache(t *testing.T) {
 		t.Error("size 0 should not cache")
 	}
 }
+
+// Tenants do not share entries, so one tenant's searches cannot be seen in
+// another's response times.
+func TestQueryCacheKeepsTenantsApart(t *testing.T) {
+	inner := &counting{Hash: Hash{Dims: 8}}
+	e := CacheQueries(inner, 10, time.Hour)
+	a, b := WithTenant(context.Background(), "a"), WithTenant(context.Background(), "b")
+	e.EmbedQuery(a, "merger plans")
+	e.EmbedQuery(b, "merger plans")
+	if n := inner.calls.Load(); n != 2 {
+		t.Fatalf("a second tenant's query was answered from the first's cache (%d model calls)", n)
+	}
+	e.EmbedQuery(a, "merger plans")
+	if n := inner.calls.Load(); n != 2 {
+		t.Fatalf("a tenant's repeated query missed the cache (%d model calls)", n)
+	}
+}
