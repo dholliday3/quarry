@@ -77,6 +77,18 @@ func (p *PruneState) Finish(now time.Time, failures []string) {
 	p.Error = joinFailures(failures)
 }
 
+// Scopes records a prune kept per scope, each on its own schedule (Slack's
+// channels): last is when the scope listed longest ago was last listed in
+// full (0 if one never was), and failures name those whose listing failed
+// in this run.
+func (p *PruneState) Scopes(now time.Time, last int64, failures []string) {
+	p.Tried, p.Aborted, p.Last = now.Unix(), false, last
+	p.Error = ""
+	if len(failures) > 0 {
+		p.Error = joinFailures(failures)
+	}
+}
+
 // Abort records a prune that gave up before the end and removed nothing
 // in what it had not finished.
 func (p *PruneState) Abort(now time.Time, err error) {
