@@ -495,13 +495,33 @@ func (c *Config) validate() error {
 		{"fetch.reader_ttl_secs", tenYears, "10 years"},
 		{"sync.interval_secs", tenYears, "10 years"},
 		{"search.log_days", 10 * 365, "10 years"},
+		{"connectors.github.prune_hours", 24 * 365, "a year"},
 		{"connectors.github.reconcile_hours", 24 * 365, "a year"},
+		{"connectors.google_drive.prune_hours", 24 * 365, "a year"},
+		{"connectors.intercom.prune_hours", 24 * 365, "a year"},
 		{"connectors.intercom.reconcile_hours", 24 * 365, "a year"},
+		{"connectors.slack.prune_hours", 24 * 365, "a year"},
 	} {
 		s, _ := Lookup(b.key)
 		if s.Value(c).Int() > int64(b.max) {
 			return fmt.Errorf("%s must be at most %d (%s)", s.Name(), b.max, b.what)
 		}
+	}
+	// reconcile_hours is prune_hours's older name.
+	for _, kind := range []string{"github", "intercom"} {
+		older, newer := "connectors."+kind+".reconcile_hours", "connectors."+kind+".prune_hours"
+		if !c.IsSet(older) {
+			continue
+		}
+		o, _ := Lookup(older)
+		n, _ := Lookup(newer)
+		if c.IsSet(newer) {
+			c.Notes = append(c.Notes, fmt.Sprintf("both %s and %s are set; %s is the older name of %s, which wins: remove one",
+				o.Name(), n.Name(), o.Key, n.Key))
+			continue
+		}
+		n.Value(c).SetInt(o.Value(c).Int())
+		c.Sources[newer] = "via " + o.Key
 	}
 	if c.Search.MaxLimit > MaxSearchLimit {
 		return fmt.Errorf("%s must be at most %d", name("search.max_limit"), MaxSearchLimit)

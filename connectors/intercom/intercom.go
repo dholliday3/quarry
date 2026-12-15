@@ -25,7 +25,7 @@
 //
 //	{"token": "secret:intercom_token", "region": "us",
 //	 "conversations": true, "articles": true,
-//	 "conversation_access": "assigned", "reconcile_hours": 24,
+//	 "conversation_access": "assigned", "prune_hours": 24,
 //	 "api_url": "https://intercom.example.com/"}
 //
 // region is us (default), eu or au. api_url is for tests and proxies and
@@ -34,8 +34,11 @@
 // A run starts with one batch for the teammates and teams. Then it reads
 // conversations updated since the last run, in windows of update time, one
 // page per batch, fetching each changed conversation in full. Every
-// reconcile_hours (24 by default; 0 means every run) it lists every
-// conversation by creation time and removes those Intercom no longer has.
+// prune_hours (24 by default; 0 means every run; reconcile_hours is its
+// older name) it prunes: it lists every conversation by creation time and
+// removes those Intercom no longer has, one page's range at a time, so a
+// listing that fails part way has removed only from ranges it read in full;
+// the run fails and the next run goes on from the page that failed.
 // Last, it lists the articles (all of them, every run; they are few), reads
 // those that changed and removes those that are gone.
 package intercom
@@ -65,6 +68,10 @@ import (
 // Kind is the source kind this package registers.
 const Kind = "intercom"
 
+// DefaultPruneHours is how often a source prunes its conversations when
+// neither it nor the server says (connectors.intercom.prune_hours).
+const DefaultPruneHours = 24
+
 // APIVersion is the Intercom-Version header sent with every request.
 const APIVersion = "2.11"
 
@@ -81,8 +88,10 @@ type Config struct {
 	Conversations      *bool  `json:"conversations"`
 	Articles           *bool  `json:"articles"`
 	ConversationAccess string `json:"conversation_access"`
-	ReconcileHours     *int   `json:"reconcile_hours"`
-	APIURL             string `json:"api_url"`
+	PruneHours         *int   `json:"prune_hours"`
+	// ReconcileHours is prune_hours's older name; prune_hours wins.
+	ReconcileHours *int   `json:"reconcile_hours"`
+	APIURL         string `json:"api_url"`
 }
 
 // Connector reads one Intercom workspace.
@@ -91,12 +100,14 @@ type Connector struct {
 	api, app                string // base URLs, ending in /
 	conversations, articles bool
 	assigned                bool
-	reconcile               time.Duration
-	http                    *http.Client
-	log                     *slog.Logger
-	now                     func() time.Time
-	sleep                   func(context.Context, time.Duration) error
-	perPage                 int
+	// prune is how often a run lists every conversation to remove deleted
+	// ones.
+	prune   time.Duration
+	http    *http.Client
+	log     *slog.Logger
+	now     func() time.Time
+	sleep   func(context.Context, time.Duration) error
+	perPage int
 	// The workspace's teammates and teams, read once per run and kept for
 	// Fetch. The server may share one connector between concurrent Fetches.
 	teamMu sync.Mutex
@@ -139,7 +150,7 @@ func New(config json.RawMessage, env connector.Env) (connector.Connector, error)
 		return nil, fmt.Errorf("intercom source config: region is us, eu or au, not %q", cfg.Region)
 	}
 	c := &Connector{token: strings.TrimSpace(cfg.Token), app: r.app, conversations: true, articles: true,
-		reconcile: 24 * time.Hour, log: env.Log, now: time.Now, sleep: connutil.Sleep, perPage: defaultPerPage}
+		log: env.Log, now: time.Now, sleep: connutil.Sleep, perPage: defaultPerPage}
 	if cfg.Conversations != nil {
 		c.conversations = *cfg.Conversations
 	}
@@ -166,20 +177,14 @@ func New(config json.RawMessage, env connector.Env) (connector.Connector, error)
 	default:
 		return nil, fmt.Errorf("intercom source config: conversation_access is assigned or workspace, not %q", cfg.ConversationAccess)
 	}
-	if cfg.ReconcileHours == nil {
-		cfg.ReconcileHours = env.IntercomReconcileHours
-	}
-	if cfg.ReconcileHours != nil {
-		if *cfg.ReconcileHours < 0 || *cfg.ReconcileHours > 24*365 {
-			return nil, errors.New("intercom source config: reconcile_hours must be from 0 to 8760")
-		}
-		c.reconcile = time.Duration(*cfg.ReconcileHours) * time.Hour
+	var err error
+	if c.prune, err = env.PruneEvery(Kind, cfg.PruneHours, cfg.ReconcileHours, DefaultPruneHours); err != nil {
+		return nil, fmt.Errorf("intercom source config: %w", err)
 	}
 	base := cfg.APIURL
 	if base != "" && !strings.HasSuffix(base, "/") {
 		base += "/"
 	}
-	var err error
 	if c.api, err = env.Endpoint(base, r.api); err != nil {
 		return nil, fmt.Errorf("intercom source config: %w", err)
 	}
@@ -233,8 +238,14 @@ type cursorState struct {
 	// ArticlesSince the newest article update.
 	Since         int64 `json:"since,omitempty"`
 	ArticlesSince int64 `json:"articles_since,omitempty"`
-	// LastFull is when the last reconciling run ended (Unix).
+	// Prune is when the last prune of conversations ran and what it left
+	// out.
+	Prune connector.PruneState `json:"prune"`
+	// LastFull is Prune.Last as cursors before prune_hours kept it; it is
+	// read once and moved there.
 	LastFull int64 `json:"last_full,omitempty"`
+	// PruneFailed says what this prune left out.
+	PruneFailed []string `json:"prune_failed,omitempty"`
 	// Indexed says conversations were read before, so an empty listing is
 	// suspicious rather than a reason to remove them all.
 	Indexed bool `json:"indexed,omitempty"`
@@ -425,7 +436,12 @@ func (c *Connector) start(ctx context.Context, st *cursorState) ([]connector.Eve
 		}
 	}
 	st.Started = c.now().Unix()
-	st.Full = st.LastFull == 0 || c.now().Sub(time.Unix(st.LastFull, 0)) >= c.reconcile
+	if st.LastFull != 0 && st.Prune.Last == 0 && st.Prune.Tried == 0 {
+		st.Prune.Last, st.Prune.Tried = st.LastFull, st.LastFull
+	}
+	st.LastFull = 0
+	st.Full = st.Prune.Due(c.now(), c.prune)
+	st.PruneFailed = nil
 	st.Next, st.Newest, st.Window = "", 0, 0
 	st.From, st.Carry, st.SkipSec, st.Page, st.Keep = convPrefix, nil, 0, 1, nil
 	st.Fresh = st.Since == 0
@@ -466,7 +482,8 @@ func (c *Connector) advance(st *cursorState, from string) {
 		return
 	}
 	if st.Full {
-		st.LastFull = c.now().Unix()
+		st.Prune.Finish(c.now(), st.PruneFailed)
+		st.PruneFailed = nil
 	}
 	st.Phase, st.Started, st.Full, st.Fresh, st.Next, st.Window, st.Newest = "", 0, false, false, "", 0, 0
 	st.From, st.Carry, st.SkipSec, st.Page, st.Keep = "", nil, 0, 0, nil
@@ -628,6 +645,7 @@ func (c *Connector) reconcileStep(ctx context.Context, st *cursorState) ([]conne
 		// More likely a token that lost access than a workspace emptied:
 		// remove nothing, and go on with the rest of the run.
 		c.log.Warn("intercom: no conversations are listed; removing none this run (check the token's access)")
+		st.PruneFailed = append(st.PruneFailed, "no conversations were listed, though some were indexed; removed none (check the token's access)")
 		c.advance(st, "reconcile")
 		return nil, nil
 	}
@@ -666,6 +684,7 @@ func (c *Connector) reconcileStep(ctx context.Context, st *cursorState) ([]conne
 		// second out of this run: the next range starts after it, and its
 		// pages are passed over.
 		c.log.Warn("intercom: too many conversations created in one second to reconcile this run", "second", b)
+		st.PruneFailed = append(st.PruneFailed, fmt.Sprintf("too many conversations created in the second %d to prune them this run", b))
 		st.From, st.Carry, st.SkipSec = secondPrefix(b+1), nil, b
 		return events, nil
 	}

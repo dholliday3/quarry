@@ -30,7 +30,10 @@
 //
 // The cursor records each file's size, modification time and ACL, so an
 // unchanged file is not read again; a run ends with Retain, so deleted
-// files are removed. A large folder is read over several batches, from one
+// files are removed: every run is a prune. A walk that fails anywhere (a
+// folder that cannot be read, a file that cannot be looked at) fails the
+// run before any Retain, so a folder's files are never removed because it
+// could not be listed. A large folder is read over several batches, from one
 // walk kept between them; each batch works out the ACLs afresh, so a
 // .quarry-acl changed during the run applies to the files sent after it.
 package files
@@ -51,6 +54,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/dholliday3/quarry/acl"
 	"github.com/dholliday3/quarry/connector"
@@ -90,6 +94,8 @@ type Connector struct {
 	mu    sync.Mutex
 	run   *runWalk
 	walks int // walks done, for tests
+	// fsys is the folder as the walk reads it; tests replace it.
+	fsys func(*os.Root) fs.FS
 }
 
 // runWalk is a walk kept for the next batch of the same run.
@@ -205,6 +211,8 @@ type cursorState struct {
 	// config changes, every file is sent again.
 	ACL   []string             `json:"acl"`
 	Files map[string]fileState `json:"files"`
+	// Prune records the last run that ended in Retain, for the status page.
+	Prune connector.PruneState `json:"prune"`
 }
 
 // entry is one indexable file found by a walk.
@@ -361,8 +369,14 @@ func realDirs(root *os.Root, dir string) bool {
 func (c *Connector) walk(root *os.Root, base string, as *ACLs) ([]entry, error) {
 	c.walks++
 	var out []entry
-	err := fs.WalkDir(root.FS(), ".", func(p string, d fs.DirEntry, err error) error {
+	fsys := root.FS()
+	if c.fsys != nil {
+		fsys = c.fsys(root)
+	}
+	err := fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
+			// A folder that cannot be listed fails the walk: a Retain
+			// after it would remove the folder's files.
 			return err
 		}
 		if p == "." {
@@ -503,6 +517,7 @@ func (c *Connector) NextBatch(ctx context.Context, cursor string) (connector.Bat
 			}
 		}
 		events = append(events, connector.Retain{Keep: keep})
+		st.Prune.Finish(time.Now(), nil)
 	}
 	out, err := json.Marshal(st)
 	if err != nil {

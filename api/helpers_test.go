@@ -92,12 +92,21 @@ func (block) NextBatch(ctx context.Context, _ string) (connector.Batch, error) {
 	return connector.Batch{}, ctx.Err()
 }
 
+// pruner is a connector whose cursor records a prune, as the built-in
+// connectors' do.
+type pruner struct{}
+
+func (pruner) NextBatch(context.Context, string) (connector.Batch, error) {
+	return connector.Batch{Cursor: `{"since":5,"prune":{"last":1800000000,"tried":1800000600,"error":"channel C1 (#ops): ratelimited"}}`}, nil
+}
+
 func testRegistry() *connector.Registry {
 	reg := connector.NewRegistry()
 	all.Register(reg)
 	reg.Register("fake", func(json.RawMessage, connector.Env) (connector.Connector, error) { return fake{}, nil })
 	reg.Register("nofetch", func(json.RawMessage, connector.Env) (connector.Connector, error) { return noFetch{}, nil })
 	reg.Register("block", func(json.RawMessage, connector.Env) (connector.Connector, error) { return block{}, nil })
+	reg.Register("pruner", func(json.RawMessage, connector.Env) (connector.Connector, error) { return pruner{}, nil })
 	return reg
 }
 

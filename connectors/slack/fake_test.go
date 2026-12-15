@@ -29,7 +29,9 @@ type fakeChannel struct {
 
 type fakeMsg struct {
 	TS, User, Text, ThreadTS, Subtype string
-	Replies                           []fakeMsg
+	// Edited is when the message was last edited, if it was.
+	Edited  string
+	Replies []fakeMsg
 }
 
 type world struct {
@@ -48,7 +50,16 @@ type fakeSlack struct {
 	historyCalls          atomic.Int64
 	// calls counts requests by method; guarded by mu.
 	calls map[string]int
-	srv   *httptest.Server
+	// failHistory, when set, fails a history call with the Slack error it
+	// returns, if not ""; "ratelimited" answers 429 every time.
+	failHistory func(r *http.Request) string
+	// emptyHistory, when set and ok, answers a history call with no
+	// messages and next as its cursor to go on.
+	emptyHistory func(r *http.Request) (next string, ok bool)
+	// failReplies, when set, fails a replies call with the Slack error it
+	// returns, if not "".
+	failReplies func(r *http.Request) string
+	srv         *httptest.Server
 }
 
 func newFake(t *testing.T, w func() *world) *fakeSlack {
@@ -105,6 +116,10 @@ func msgJSON(m fakeMsg) map[string]any {
 	if len(m.Replies) > 0 {
 		v["thread_ts"] = m.TS
 		v["reply_count"] = len(m.Replies)
+		v["latest_reply"] = m.Replies[len(m.Replies)-1].TS
+	}
+	if m.Edited != "" {
+		v["edited"] = map[string]any{"user": m.User, "ts": m.Edited}
 	}
 	if m.Subtype != "" {
 		v["subtype"] = m.Subtype
@@ -127,6 +142,30 @@ func (f *fakeSlack) serve(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Retry-After", "0")
 		w.WriteHeader(http.StatusTooManyRequests)
 		return
+	}
+	if method == "conversations.history" && f.failHistory != nil {
+		switch code := f.failHistory(r); code {
+		case "":
+		case "ratelimited":
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		default:
+			fail(w, code)
+			return
+		}
+	}
+	if method == "conversations.history" && f.emptyHistory != nil {
+		if next, ok := f.emptyHistory(r); ok {
+			reply(w, map[string]any{"messages": []any{}, "has_more": next != "", "response_metadata": map[string]any{"next_cursor": next}})
+			return
+		}
+	}
+	if method == "conversations.replies" && f.failReplies != nil {
+		if code := f.failReplies(r); code != "" {
+			fail(w, code)
+			return
+		}
 	}
 	f.mu.Lock()
 	wd := f.world()
@@ -197,11 +236,18 @@ func (f *fakeSlack) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		oldest, _ := strconv.ParseFloat(r.FormValue("oldest"), 64)
+		latest := r.FormValue("latest")
 		var msgs []fakeMsg
 		for _, m := range wd.Messages[c.ID] {
-			if ts, _ := strconv.ParseFloat(m.TS, 64); ts >= oldest {
-				msgs = append(msgs, m)
+			ts, _ := strconv.ParseFloat(m.TS, 64)
+			if ts < oldest {
+				continue
 			}
+			// latest is exclusive unless inclusive is set, as in Slack.
+			if latest != "" && !tsLess(m.TS, latest) && (r.FormValue("inclusive") != "1" || tsLess(latest, m.TS)) {
+				continue
+			}
+			msgs = append(msgs, m)
 		}
 		// Newest first, as Slack does.
 		sort.Slice(msgs, func(i, j int) bool { return tsLess(msgs[j].TS, msgs[i].TS) })

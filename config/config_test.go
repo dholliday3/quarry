@@ -99,6 +99,12 @@ func TestValidate(t *testing.T) {
 		{name: "ten years of log", env: map[string]string{"QUARRY_SEARCH_LOG_DAYS": "3650"}},
 		{name: "huge github reconcile", env: map[string]string{"QUARRY_GITHUB_RECONCILE_HOURS": "9999999999999"}, bad: "QUARRY_GITHUB_RECONCILE_HOURS"},
 		{name: "huge intercom reconcile", env: map[string]string{"QUARRY_INTERCOM_RECONCILE_HOURS": "8761"}, bad: "QUARRY_INTERCOM_RECONCILE_HOURS"},
+		{name: "huge slack prune", env: map[string]string{"QUARRY_SLACK_PRUNE_HOURS": "8761"}, bad: "QUARRY_SLACK_PRUNE_HOURS (connectors.slack.prune_hours) must be at most 8760"},
+		{name: "huge drive prune", env: map[string]string{"QUARRY_GOOGLE_DRIVE_PRUNE_HOURS": "9999999999999"}, bad: "QUARRY_GOOGLE_DRIVE_PRUNE_HOURS"},
+		{name: "huge github prune", env: map[string]string{"QUARRY_GITHUB_PRUNE_HOURS": "8761"}, bad: "QUARRY_GITHUB_PRUNE_HOURS"},
+		{name: "huge intercom prune", env: map[string]string{"QUARRY_INTERCOM_PRUNE_HOURS": "8761"}, bad: "QUARRY_INTERCOM_PRUNE_HOURS"},
+		{name: "negative prune", env: map[string]string{"QUARRY_SLACK_PRUNE_HOURS": "-1"}, bad: "QUARRY_SLACK_PRUNE_HOURS"},
+		{name: "a year of prune", env: map[string]string{"QUARRY_SLACK_PRUNE_HOURS": "8760", "QUARRY_GOOGLE_DRIVE_PRUNE_HOURS": "0"}},
 		// 0 workers meant the default (2) before the settings file, and still does.
 		{name: "workers 0", env: map[string]string{"QUARRY_SYNC_WORKERS": "0"}},
 		{name: "assist url", env: map[string]string{"QUARRY_ASSIST_URL": "localhost:8080", "QUARRY_ASSIST_MODEL": "m"}, bad: "QUARRY_ASSIST_URL (assist.url) must be an http(s) URL"},
@@ -115,5 +121,57 @@ func TestValidate(t *testing.T) {
 				t.Fatalf("error %v, want one about %s", err, c.bad)
 			}
 		})
+	}
+}
+
+// reconcile_hours, prune_hours's older name, still sets how often GitHub
+// and Intercom sources prune; prune_hours wins when both are set, with a
+// note.
+func TestPruneHoursAlias(t *testing.T) {
+	t.Setenv("QUARRY_DATABASE_URL", "postgres://quarry@db/quarry")
+	for _, k := range []string{"QUARRY_GITHUB_PRUNE_HOURS", "QUARRY_GITHUB_RECONCILE_HOURS", "QUARRY_INTERCOM_PRUNE_HOURS",
+		"QUARRY_INTERCOM_RECONCILE_HOURS", "QUARRY_SLACK_PRUNE_HOURS", "QUARRY_GOOGLE_DRIVE_PRUNE_HOURS"} {
+		t.Setenv(k, "")
+	}
+	c, err := FromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cn := c.Connectors
+	if cn.GitHub.PruneHours != 6 || cn.Intercom.PruneHours != 24 || cn.Slack.PruneHours != 168 || cn.GoogleDrive.PruneHours != 24 {
+		t.Errorf("defaults: %+v", cn)
+	}
+	if len(c.Notes) != 0 {
+		t.Errorf("notes: %v", c.Notes)
+	}
+
+	// The older name alone applies, 0 included.
+	t.Setenv("QUARRY_GITHUB_RECONCILE_HOURS", "0")
+	t.Setenv("QUARRY_INTERCOM_RECONCILE_HOURS", "12")
+	if c, err = FromEnv(); err != nil {
+		t.Fatal(err)
+	}
+	if c.Connectors.GitHub.PruneHours != 0 || c.Connectors.Intercom.PruneHours != 12 || len(c.Notes) != 0 {
+		t.Errorf("reconcile_hours alone: %+v, notes %v", c.Connectors, c.Notes)
+	}
+	if got := c.Sources["connectors.github.prune_hours"]; got != "via connectors.github.reconcile_hours" {
+		t.Errorf("source of prune_hours: %q", got)
+	}
+
+	// Both: prune_hours wins, from a file or the environment, with a note.
+	path := writeFile(t, "connectors:\n  github:\n    prune_hours: 3\n", 0o600)
+	if c, err = Load(path); err != nil {
+		t.Fatal(err)
+	}
+	if c.Connectors.GitHub.PruneHours != 3 || c.Connectors.Intercom.PruneHours != 12 {
+		t.Errorf("both set: %+v", c.Connectors)
+	}
+	if len(c.Notes) != 1 || !strings.Contains(c.Notes[0], "QUARRY_GITHUB_RECONCILE_HOURS (connectors.github.reconcile_hours)") ||
+		!strings.Contains(c.Notes[0], "wins") {
+		t.Errorf("notes: %v", c.Notes)
+	}
+	t.Setenv("QUARRY_INTERCOM_PRUNE_HOURS", "48")
+	if c, err = FromEnv(); err != nil || c.Connectors.Intercom.PruneHours != 48 || len(c.Notes) != 1 {
+		t.Errorf("intercom both set: %d, %v, %v", c.Connectors.Intercom.PruneHours, c.Notes, err)
 	}
 }

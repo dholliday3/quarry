@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -60,8 +61,11 @@ func serviceAccount(t *testing.T, tokenURI string) map[string]any {
 
 type gFile struct {
 	ID, Name, Mime string
-	Owner          string // email
-	Perms          []map[string]any
+	Owner          string // email; none for a shared drive item
+	// Drive is the shared drive holding the file, if any: its members can
+	// open it, and it has no owner.
+	Drive string
+	Perms []map[string]any
 	// Unlisted perms are left out of files.list, as for shared drive items.
 	Unlisted  bool
 	VisibleTo []string
@@ -79,6 +83,40 @@ type gChange struct {
 
 type gMember struct{ Email, Type, Status string }
 
+// gDrive is a shared drive: its members can open its files, and its
+// permissions are what its files inherit.
+type gDrive struct {
+	ID       string
+	Members  []string
+	Managers []string
+	Perms    []map[string]any
+}
+
+// permID is a permission's id: as in Drive, it names who is granted, so
+// a shared drive's permission and the files inheriting it share it.
+func permID(p map[string]any) string {
+	switch p["type"] {
+	case "domain":
+		return "pid-domain-" + strings.ToLower(p["domain"].(string))
+	case "anyone":
+		return "anyoneWithLink"
+	}
+	email, _ := p["emailAddress"].(string)
+	return "pid-" + strings.ToLower(email)
+}
+
+func withIDs(perms []map[string]any) []map[string]any {
+	out := make([]map[string]any, len(perms))
+	for i, p := range perms {
+		q := map[string]any{"id": permID(p)}
+		for k, v := range p {
+			q[k] = v
+		}
+		out[i] = q
+	}
+	return out
+}
+
 type gWorld struct {
 	Files   []*gFile
 	Changes []gChange
@@ -87,6 +125,7 @@ type gWorld struct {
 	Members map[string][]gMember
 	Users   []map[string]any // directory users
 	Admin   string
+	Drives  []*gDrive
 	// OwnerOnlyPerms: only a file's owner sees its permissions, in a listing
 	// or from the permissions endpoint (others get 403).
 	OwnerOnlyPerms bool
@@ -101,16 +140,27 @@ func (w *gWorld) file(id string) *gFile {
 	return nil
 }
 
-func (f *gFile) visible(who string) bool {
-	if who == f.Owner {
-		return true
-	}
-	for _, v := range f.VisibleTo {
-		if v == who {
-			return true
+func (w *gWorld) drive(id string) *gDrive {
+	for _, d := range w.Drives {
+		if d.ID == id {
+			return d
 		}
 	}
-	return false
+	return nil
+}
+
+func (d *gDrive) member(who string) bool { return d != nil && slices.Contains(d.Members, who) }
+
+// shared says whether a file was shared with who, or is theirs: what a
+// listing of their own files (corpora=user) holds.
+func (f *gFile) shared(who string) bool {
+	return who == f.Owner || slices.Contains(f.VisibleTo, who)
+}
+
+// visible says whether who can open a file, as theirs, shared with them,
+// or in a shared drive they are a member of.
+func (w *gWorld) visible(f *gFile, who string) bool {
+	return f.shared(who) || (f.Drive != "" && w.drive(f.Drive).member(who))
 }
 
 type fakeGoogle struct {
@@ -122,6 +172,24 @@ type fakeGoogle struct {
 	staticUser  string
 	// calls counts API requests by path; guarded by mu.
 	calls map[string]int
+	// failFiles, when set, answers a files.list as who with the status it
+	// returns, if not 0.
+	failFiles func(who string, r *http.Request) int
+	// failDirectory, when set, answers a Directory API request with the
+	// status it returns, if not 0.
+	failDirectory func(r *http.Request) int
+	// failDrives, when set, answers a drives.list as who with the status
+	// it returns, if not 0.
+	failDrives func(who string) int
+	// incomplete, when set and true, answers a files.list with
+	// incompleteSearch, leaving out shared drive items as Drive does.
+	incomplete func(who string, r *http.Request) bool
+}
+
+// pruneListing says whether a files.list is a prune's: it asks for no
+// content links.
+func pruneListing(r *http.Request) bool {
+	return !strings.Contains(r.URL.Query().Get("fields"), "webViewLink")
 }
 
 func newFakeGoogle(t *testing.T, w func() *gWorld) *fakeGoogle {
@@ -198,20 +266,36 @@ func verifyJWT(assertion string) (map[string]any, error) {
 }
 
 func (f *fakeGoogle) meta(w *gWorld, file *gFile, who string, listing bool) map[string]any {
+	ids := []string{}
+	for _, p := range withIDs(file.Perms) {
+		ids = append(ids, p["id"].(string))
+	}
+	if file.Drive == "" {
+		// Those it is shared with hold a permission, as its owner does.
+		for _, u := range append([]string{file.Owner}, file.VisibleTo...) {
+			if id := "pid-" + u; !slices.Contains(ids, id) {
+				ids = append(ids, id)
+			}
+		}
+	}
 	v := map[string]any{
 		"id": file.ID, "name": file.Name, "mimeType": file.Mime, "modifiedTime": "2026-12-01T10:00:00Z",
 		"webViewLink": "https://drive.example/" + file.ID, "trashed": file.Trashed,
-		"owners": []map[string]any{{"emailAddress": file.Owner, "displayName": strings.ToUpper(file.Owner[:1]) + file.Owner[1:strings.IndexByte(file.Owner, '@')]}},
-		"size":   strconv.Itoa(len(file.Content)),
+		"size": strconv.Itoa(len(file.Content)), "permissionIds": ids,
+	}
+	if file.Drive != "" {
+		v["driveId"] = file.Drive
+	} else {
+		v["owners"] = []map[string]any{{"emailAddress": file.Owner, "displayName": strings.ToUpper(file.Owner[:1]) + file.Owner[1:strings.IndexByte(file.Owner, '@')]}}
 	}
 	show := true
 	if w.OwnerOnlyPerms {
 		show = who == file.Owner
-	} else if listing && file.Unlisted {
+	} else if listing && (file.Unlisted || file.Drive != "") {
 		show = false
 	}
 	if show {
-		v["permissions"] = file.Perms
+		v["permissions"] = withIDs(file.Perms)
 	}
 	return v
 }
@@ -267,7 +351,18 @@ func (f *fakeGoogle) serve(w http.ResponseWriter, r *http.Request) {
 	p := strings.TrimPrefix(r.URL.Path, "/")
 	switch {
 	case p == "drive/v3/about":
-		writeJSON(w, map[string]any{"user": map[string]any{"emailAddress": who}})
+		writeJSON(w, map[string]any{"user": map[string]any{"emailAddress": who, "permissionId": "pid-" + who}})
+	case p == "drive/v3/drives" && f.failDrives != nil && f.failDrives(who) != 0:
+		apiError(w, f.failDrives(who))
+	case p == "drive/v3/drives":
+		var out []map[string]any
+		for _, d := range wd.Drives {
+			if d.member(who) {
+				out = append(out, map[string]any{"id": d.ID, "capabilities": map[string]any{"canManageMembers": slices.Contains(d.Managers, who)}})
+			}
+		}
+		items, next := page(out, q.Get("pageToken"), 2)
+		writeJSON(w, map[string]any{"drives": items, "nextPageToken": next})
 	case p == "drive/v3/changes/startPageToken":
 		writeJSON(w, map[string]any{"startPageToken": strconv.FormatUint(wd.Seq, 10)})
 	case p == "drive/v3/changes":
@@ -287,7 +382,7 @@ func (f *fakeGoogle) serve(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			file := wd.file(c.FileID)
-			if file != nil && file.visible(who) {
+			if file != nil && wd.visible(file, who) {
 				out = append(out, map[string]any{"changeType": "file", "fileId": c.FileID, "removed": false, "file": f.meta(wd, file, who, true)})
 			} else {
 				out = append(out, map[string]any{"changeType": "file", "fileId": c.FileID, "removed": true})
@@ -302,19 +397,60 @@ func (f *fakeGoogle) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, resp)
 	case p == "drive/v3/files":
+		if f.failFiles != nil {
+			if code := f.failFiles(who, r); code != 0 {
+				apiError(w, code)
+				return
+			}
+		}
+		if pruneListing(r) {
+			f.calls["prune "+who]++
+		}
+		incomplete := f.incomplete != nil && f.incomplete(who, r)
+		corpora, driveID := q.Get("corpora"), q.Get("driveId")
+		if q.Get("pageToken") == "" {
+			// Listings begun, by corpus and user.
+			f.calls["files.list "+corpora+" "+driveID+" "+who]++
+		}
+		if corpora == "drive" && !wd.drive(driveID).member(who) {
+			apiError(w, http.StatusNotFound)
+			return
+		}
 		var out []map[string]any
 		for _, file := range wd.Files {
-			if !file.Trashed && file.visible(who) {
+			var in bool
+			switch corpora {
+			case "", "user":
+				in = file.shared(who)
+			case "drive":
+				in = file.Drive == driveID && wd.visible(file, who)
+			case "allDrives":
+				in = wd.visible(file, who) && !(incomplete && file.Drive != "")
+			}
+			if in && !file.Trashed {
 				out = append(out, f.meta(wd, file, who, true))
 			}
 		}
 		items, next := page(out, q.Get("pageToken"), 2)
-		writeJSON(w, map[string]any{"files": items, "nextPageToken": next})
+		resp := map[string]any{"files": items, "nextPageToken": next}
+		if incomplete {
+			resp["incompleteSearch"] = true
+		}
+		writeJSON(w, resp)
 	case strings.HasPrefix(p, "drive/v3/files/"):
 		rest := strings.TrimPrefix(p, "drive/v3/files/")
 		id, sub, _ := strings.Cut(rest, "/")
+		if d := wd.drive(id); d != nil && sub == "permissions" {
+			if !d.member(who) {
+				apiError(w, http.StatusNotFound)
+				return
+			}
+			items, next := page(withIDs(d.Perms), q.Get("pageToken"), 2)
+			writeJSON(w, map[string]any{"permissions": items, "nextPageToken": next})
+			return
+		}
 		file := wd.file(id)
-		if file == nil || !file.visible(who) {
+		if file == nil || !wd.visible(file, who) {
 			apiError(w, http.StatusNotFound)
 			return
 		}
@@ -336,11 +472,13 @@ func (f *fakeGoogle) serve(w http.ResponseWriter, r *http.Request) {
 				apiError(w, http.StatusForbidden)
 				return
 			}
-			items, next := page(file.Perms, q.Get("pageToken"), 1)
+			items, next := page(withIDs(file.Perms), q.Get("pageToken"), 1)
 			writeJSON(w, map[string]any{"permissions": items, "nextPageToken": next})
 		default:
 			apiError(w, http.StatusNotFound)
 		}
+	case strings.HasPrefix(p, "admin/directory/v1/") && f.failDirectory != nil && f.failDirectory(r) != 0:
+		apiError(w, f.failDirectory(r))
 	case p == "admin/directory/v1/users":
 		if who != wd.Admin {
 			apiError(w, http.StatusForbidden)

@@ -124,10 +124,10 @@ and another only engineering.
 | `GET /healthz`, `GET /readyz` | Liveness (the process answers) and readiness (it also reaches its database within 2 seconds; 503 otherwise, and while shutting down). No token. |
 | `POST /v1/search` | `{query, limit, mode: hybrid\|keyword\|vector, sources, updated_after, updated_before, authors, recency_boost, assist}`. By default the query is up to 4 KB, `sources` and `authors` up to 50 values each, the body up to 64 KB (the same limits apply to the MCP and memory search tool; see `limits.*` in [docs/settings.md](docs/settings.md)). Sources by id, name or kind (`slack`); dates as RFC 3339 or `2026-12-01`; `recency_boost` 0 (default) to 1 ranks newer documents higher. `assist: true` asks the configured language model to rephrase the question and pick the results; the response then carries `assist` with the model, milliseconds, model calls and tokens, and returns at most 20 documents (`assist.max_candidates`). If a model step fails or runs out of time, it returns plain results and names the step in `assist.error`. Not offered on `/oc/memory`, whose deadline is too short. |
 | `GET /v1/documents/{id}` | Full text, if the person may see it. |
-| `GET, POST /v1/sources`, `DELETE /v1/sources/{id}`, `POST /v1/sources/{id}/sync` | Sources. A service or user token lists only the sources in its scope holding a document its person may read (see `access.list_all_sources`). |
+| `GET, POST /v1/sources`, `DELETE /v1/sources/{id}`, `POST /v1/sources/{id}/sync` | Sources. A service or user token lists only the sources in its scope holding a document its person may read (see `access.list_all_sources`). Admins also see each source's config, documents, sync state and prunes (`last_prune_at`, `last_prune_error`). |
 | `PATCH /v1/sources/{id}` | `{name, config}`, either or both: rename a source, or replace its config whole. A config is checked as strictly as a new source's (unknown keys refused, secrets only as `secret:` or `env:` references). A changed config starts the source over: its cursor is cleared, a run under way is stopped, and a new run reads everything again, so a permission change reaches every document as it is read again. Push sources keep no cursor; their config change applies at once: group members a push source wrote in a namespace it may no longer define (one dropped from `group_namespaces`, or the one named like it after a rename) are removed, and a push under way gets 409 and is sent again under the new config. Content mode and kind cannot change. |
 | `POST /v1/sources/{id}/documents` | Push events to a push source. |
-| `GET /v1/status` | Each source's state (ok, syncing, failing, stale, never), lag, documents, last error and last run; the search index; the last day's searches. |
+| `GET /v1/status` | Each source's state (ok, syncing, failing, stale, never), lag, documents, last error and last run, and when it last pruned in full (`last_prune_at`) with what its last prune could not list (`last_prune_error`); the search index; the last day's searches. |
 | `GET /v1/sources/{id}/runs?limit=` | A source's last sync runs, newest first: 20 by default, `limit` up to 50 (the most kept). |
 | `GET /v1/search-log?since=&limit=` | Recent searches: who, what, filters, results, time taken. |
 | `GET, POST /v1/tokens`, `DELETE /v1/tokens/{id}` | Tokens. |
@@ -197,6 +197,20 @@ side, and an existing install may notice them:
   it did not exist. Admin tokens are unchanged.
   `access.list_all_sources: true` restores the old listing (a security
   opt-in).
+- **Slack and Google Drive sources prune.** Every `prune_hours` they list
+  everything at the source to remove what was deleted there and, for
+  Drive, to refresh every file's permissions
+  ([Deletions and pruning](docs/connectors.md#deletions-and-pruning)).
+  The first run after upgrading prunes Drive: it lists every crawled
+  user's own files and each shared drive once more (ids and permissions
+  only). Slack's channels each get their first prune at a point spread
+  over the following week, and a run spends at most 100 Slack calls on
+  prunes, so new messages keep coming in meanwhile; each first prune lists
+  the channel's history back to `max_history_days`, dropping older
+  threads, and reads again every old thread that has replies, since when
+  each was last read is not known. Later prunes re-read only threads
+  changed since. `reconcile_hours` (GitHub, Intercom) is now
+  called `prune_hours`; the old name keeps working.
 
 A database written by a pre-release build needs no manual steps: the
 server upgrades it on start. It may first rebuild the BM25 index (searches

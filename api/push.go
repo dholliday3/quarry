@@ -35,7 +35,7 @@ type pushBody struct {
 }
 
 // pushEvent is one event of the ordered form. type is upsert, delete,
-// retain, retain_range, group or person.
+// retain, retain_range, acl, group or person.
 type pushEvent struct {
 	Type       string              `json:"type"`
 	Document   *connector.Document `json:"document,omitempty"`
@@ -45,6 +45,7 @@ type pushEvent struct {
 	To         string              `json:"to,omitempty"`
 	Group      string              `json:"group,omitempty"`
 	Members    []string            `json:"members,omitempty"`
+	ACL        []string            `json:"acl,omitempty"`
 	Email      string              `json:"email,omitempty"`
 	Name       string              `json:"name,omitempty"`
 }
@@ -165,6 +166,14 @@ func (e pushEvent) event() (connector.Event, error) {
 			return nil, badRequest("a retain_range needs from < to")
 		}
 		return connector.RetainRange{From: e.From, To: e.To, Keep: *e.Keep}, nil
+	case "acl":
+		if strings.TrimSpace(e.ExternalID) == "" {
+			return nil, badRequest("an acl change needs external_id")
+		}
+		if len(acl.Normalize(e.ACL)) == 0 {
+			return nil, badRequest("an acl change needs acl, naming someone")
+		}
+		return connector.SetACL{ExternalID: e.ExternalID, ACL: e.ACL}, nil
 	case "group":
 		if !acl.IsGroup(e.Group) {
 			return nil, badRequest("group %q must be a group token, starting with \"group:\"", e.Group)
@@ -183,7 +192,7 @@ func (e pushEvent) event() (connector.Event, error) {
 		}
 		return connector.Person{Email: email, Name: strings.TrimSpace(e.Name)}, nil
 	}
-	return nil, badRequest("unknown event type %q; expected upsert, delete, retain, retain_range, group or person", e.Type)
+	return nil, badRequest("unknown event type %q; expected upsert, delete, retain, retain_range, acl, group or person", e.Type)
 }
 
 // onlyOwnGroups refuses membership of groups outside group:<source name>:.

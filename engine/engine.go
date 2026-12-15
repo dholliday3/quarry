@@ -111,7 +111,34 @@ func (e *Engine) Apply(ctx context.Context, f store.Fence, tenantID, sourceID st
 		clear(queued)
 		return err
 	}
+	// SetACL events in a row are compared with the store together.
+	aclQueue := map[string][]string{}
+	flushACLs := func() error {
+		if len(aclQueue) == 0 {
+			return nil
+		}
+		n, err := e.refreshACLs(ctx, f, src, aclQueue)
+		st.Upserted += n
+		clear(aclQueue)
+		return err
+	}
 	for _, ev := range events {
+		if a, ok := ev.(connector.SetACL); ok {
+			if err := flush(); err != nil {
+				return st, err
+			}
+			if strings.TrimSpace(a.ExternalID) == "" {
+				return st, errors.New("an ACL change names no external_id")
+			}
+			if badExternalID(a.ExternalID) != "" {
+				continue // no document is stored under such an id
+			}
+			aclQueue[a.ExternalID] = a.ACL
+			continue
+		}
+		if err := flushACLs(); err != nil {
+			return st, err
+		}
 		if u, ok := ev.(connector.Upsert); ok {
 			// A second version of a document must be compared with the first
 			// one stored, not with what was there before both.
@@ -161,7 +188,44 @@ func (e *Engine) Apply(ctx context.Context, f store.Fence, tenantID, sourceID st
 			return st, err
 		}
 	}
+	if err := flushACLs(); err != nil {
+		return st, err
+	}
 	return st, flush()
+}
+
+// refreshACLs applies SetACL events: each stored document of the source
+// named whose ACL differs is given the new one; ids not stored are
+// skipped. It returns how many changed.
+func (e *Engine) refreshACLs(ctx context.Context, f store.Fence, src model.Source, byExternal map[string][]string) (int, error) {
+	ids := make([]string, 0, len(byExternal))
+	next := make(map[string][]string, len(byExternal))
+	for ext, tokens := range byExternal {
+		clean := make([]string, len(tokens))
+		for i, t := range tokens {
+			clean[i] = cleanText(t)
+		}
+		norm := acl.Normalize(clean)
+		if len(norm) == 0 {
+			// Nobody could read it; an Upsert says that, not an ACL change.
+			return 0, fmt.Errorf("the ACL change of %q names nobody", truncateUTF8(cleanText(ext), 200))
+		}
+		id := model.DocumentID(src.ID, ext)
+		ids = append(ids, id)
+		next[id] = norm
+	}
+	sort.Strings(ids)
+	states, err := e.Store.DocStates(ctx, ids)
+	if err != nil {
+		return 0, err
+	}
+	changed := map[string][]string{}
+	for _, id := range ids {
+		if old, ok := states[id]; ok && !sameStrings(old.ACL, next[id]) {
+			changed[id] = next[id]
+		}
+	}
+	return e.setACLs(ctx, f, src.TenantID, changed)
 }
 
 // passageFormat names how passages and their vectors are built. Changing

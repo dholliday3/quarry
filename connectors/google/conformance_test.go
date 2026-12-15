@@ -74,3 +74,21 @@ func TestConformance(t *testing.T) {
 		},
 	})
 }
+
+// The scenario holds with a Drive prune on every run, permissions refreshed
+// from slim listings and Retain at the end of each.
+func TestConformancePruningEveryRun(t *testing.T) {
+	conformance.Run(t, conformance.Case{
+		Start: func(t *testing.T, m *conformance.Model) []connector.Connector {
+			fake := newFakeGoogle(t, func() *gWorld {
+				m.Lock()
+				defer m.Unlock()
+				return modelWorld(m)
+			})
+			return []connector.Connector{
+				fake.groups(t, map[string]any{"admin": owner}),
+				fake.drive(t, map[string]any{"users": conformance.People, "prune_hours": 0}),
+			}
+		},
+	})
+}

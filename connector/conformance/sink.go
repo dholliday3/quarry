@@ -124,6 +124,15 @@ func (s *Sink) Apply(source string, events []connector.Event) (Stats, error) {
 			st.Deleted += s.retain(source, ev.Keep, "", "")
 		case connector.RetainRange:
 			st.Deleted += s.retain(source, ev.Keep, ev.From, ev.To)
+		case connector.SetACL:
+			tokens := sortedACL(ev.ACL)
+			if len(tokens) == 0 {
+				return st, fmt.Errorf("the ACL change of %q names nobody", ev.ExternalID)
+			}
+			if d, ok := s.Docs[source][ev.ExternalID]; ok && !equal(d.ACL, tokens) {
+				d.ACL = tokens
+				st.Upserted++
+			}
 		case connector.Group:
 			if !acl.IsGroup(ev.Group) {
 				return st, fmt.Errorf("group event names %q, which is not a group token", ev.Group)
@@ -269,6 +278,13 @@ func CheckEvents(t testing.TB, source string, events []connector.Event) {
 			}
 			if err := CheckACL(d.ACL); err != nil {
 				t.Errorf("%s: document %q: %v", source, d.ExternalID, err)
+			}
+		case connector.SetACL:
+			if strings.TrimSpace(ev.ExternalID) == "" {
+				t.Errorf("%s: an ACL change has no external id", source)
+			}
+			if err := CheckACL(ev.ACL); err != nil {
+				t.Errorf("%s: ACL change of %q: %v", source, ev.ExternalID, err)
 			}
 		case connector.Group:
 			if !acl.IsGroup(ev.Group) || len(strings.SplitN(ev.Group, ":", 3)) < 3 {

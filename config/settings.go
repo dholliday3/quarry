@@ -30,7 +30,8 @@ type Config struct {
 	// File is the settings file read, if any.
 	File string `yaml:"-"`
 	// Sources says where each setting's value came from, by file key:
-	// SourceDefault, SourceFile or SourceEnv.
+	// SourceDefault, SourceFile or SourceEnv; for a value taken from a
+	// setting's older name, "via " and that name's key.
 	Sources map[string]string `yaml:"-"`
 	// Notes are things worth a warning at start that are not errors:
 	// unknown QUARRY_* variables, a readable file holding secrets.
@@ -127,11 +128,13 @@ type Access struct {
 }
 
 type Connectors struct {
-	AllowCustomEndpoints bool     `yaml:"allow_custom_endpoints" env:"QUARRY_ALLOW_CUSTOM_ENDPOINTS" default:"false"`
-	HTTPTimeoutSecs      int      `yaml:"http_timeout_secs" env:"QUARRY_CONNECTORS_HTTP_TIMEOUT_SECS" default:"120"`
-	Files                Files    `yaml:"files"`
-	GitHub               GitHub   `yaml:"github"`
-	Intercom             Intercom `yaml:"intercom"`
+	AllowCustomEndpoints bool        `yaml:"allow_custom_endpoints" env:"QUARRY_ALLOW_CUSTOM_ENDPOINTS" default:"false"`
+	HTTPTimeoutSecs      int         `yaml:"http_timeout_secs" env:"QUARRY_CONNECTORS_HTTP_TIMEOUT_SECS" default:"120"`
+	Files                Files       `yaml:"files"`
+	GitHub               GitHub      `yaml:"github"`
+	GoogleDrive          GoogleDrive `yaml:"google_drive"`
+	Intercom             Intercom    `yaml:"intercom"`
+	Slack                Slack       `yaml:"slack"`
 }
 
 type Files struct {
@@ -139,11 +142,27 @@ type Files struct {
 	DefaultACL []string `yaml:"default_acl" env:"QUARRY_FILES_DEFAULT_ACL" default:""`
 }
 
+// The prune_hours settings say how often sources of a kind list everything
+// at the source to remove what was deleted there (docs/connectors.md,
+// "Deletions and pruning"). reconcile_hours is the older name on GitHub and
+// Intercom: set alone it applies as prune_hours; prune_hours wins when both
+// are set.
+
 type GitHub struct {
-	ReconcileHours int `yaml:"reconcile_hours" env:"QUARRY_GITHUB_RECONCILE_HOURS" default:"6"`
+	PruneHours     int `yaml:"prune_hours" env:"QUARRY_GITHUB_PRUNE_HOURS" default:"6"`
+	ReconcileHours int `yaml:"reconcile_hours" env:"QUARRY_GITHUB_RECONCILE_HOURS" default:""`
+}
+
+type GoogleDrive struct {
+	PruneHours int `yaml:"prune_hours" env:"QUARRY_GOOGLE_DRIVE_PRUNE_HOURS" default:"24"`
 }
 
 type Intercom struct {
 	ConversationAccess string `yaml:"conversation_access" env:"QUARRY_INTERCOM_CONVERSATION_ACCESS" default:"assigned"`
-	ReconcileHours     int    `yaml:"reconcile_hours" env:"QUARRY_INTERCOM_RECONCILE_HOURS" default:"24"`
+	PruneHours         int    `yaml:"prune_hours" env:"QUARRY_INTERCOM_PRUNE_HOURS" default:"24"`
+	ReconcileHours     int    `yaml:"reconcile_hours" env:"QUARRY_INTERCOM_RECONCILE_HOURS" default:""`
+}
+
+type Slack struct {
+	PruneHours int `yaml:"prune_hours" env:"QUARRY_SLACK_PRUNE_HOURS" default:"168"`
 }

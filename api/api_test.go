@@ -1003,3 +1003,54 @@ func TestSourceChangesAreLogged(t *testing.T) {
 		t.Errorf("a config value was logged:\n%s", logs)
 	}
 }
+
+// The status page, and the admin's source listing, say when each source
+// last pruned in full and what its last prune could not list; other
+// callers and sources that do not prune show neither.
+func TestPruneStatus(t *testing.T) {
+	en := newEnv(t)
+	var src struct{ ID string }
+	en.must(en.do("POST", "/v1/sources", en.admin, nil, map[string]any{"kind": "pruner", "name": "chat"}), 201, &src)
+	got, err := en.e.Store.GetSource(context.Background(), testenv.Tenant, src.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := en.runner.SyncOnce(context.Background(), got); err != nil {
+		t.Fatal(err)
+	}
+	type view struct {
+		ID             string
+		LastPruneAt    *time.Time `json:"last_prune_at"`
+		LastPruneError *string    `json:"last_prune_error"`
+	}
+	check := func(name string, list []view, admin bool) {
+		t.Helper()
+		for _, v := range list {
+			switch v.ID {
+			case src.ID:
+				if !admin {
+					if v.LastPruneAt != nil || v.LastPruneError != nil {
+						t.Errorf("%s: a service token sees prunes: %+v", name, v)
+					}
+					continue
+				}
+				if v.LastPruneAt == nil || !v.LastPruneAt.Equal(time.Unix(1800000000, 0)) || v.LastPruneError == nil || *v.LastPruneError != "channel C1 (#ops): ratelimited" {
+					t.Errorf("%s: %+v", name, v)
+				}
+			case en.wiki:
+				if v.LastPruneAt != nil || (v.LastPruneError != nil && *v.LastPruneError != "") {
+					t.Errorf("%s: a push source has no prunes: %+v", name, v)
+				}
+			}
+		}
+	}
+	var status struct{ Sources []view }
+	en.must(en.do("GET", "/v1/status", en.admin, nil, nil), 200, &status)
+	check("status", status.Sources, true)
+	var sources struct{ Sources []view }
+	en.must(en.do("GET", "/v1/sources", en.admin, nil, nil), 200, &sources)
+	check("sources", sources.Sources, true)
+	var serviceSources struct{ Sources []view }
+	en.must(en.do("GET", "/v1/sources", en.service, nil, nil), 200, &serviceSources)
+	check("service sources", serviceSources.Sources, false)
+}

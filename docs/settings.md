@@ -36,7 +36,8 @@ Times have upper bounds too, far past any sensible value, so a huge number
 cannot overflow into a negative time: timeouts (`*_timeout_secs`) and
 `server.shutdown_grace_secs` at most 86400 (a day); cache and reader times
 (`*_ttl_secs`) and `sync.interval_secs` at most 315360000 (10 years);
-`search.log_days` at most 3650; `reconcile_hours` at most 8760 (a year).
+`search.log_days` at most 3650; `prune_hours` and `reconcile_hours` at
+most 8760 (a year).
 A setting outside its bounds stops the server with a message naming it.
 A file containing more than one YAML document (a `---` line between two)
 is refused too, as the second would be ignored. A file that is not valid
@@ -192,7 +193,56 @@ reads it live from the source.
 ## connectors
 
 Settings for all sources of a kind. Where a source's config has the same
-setting (such as `reconcile_hours`), the source's own value wins.
+setting (such as `prune_hours`), the source's own value wins.
+
+**Pruning.** A source whose system does not report every deletion lists
+everything it has, now and then, and removes what is gone: a *prune*
+([docs/connectors.md](connectors.md#deletions-and-pruning) says what each
+connector catches and when). `prune_hours` is how often, per kind; 0 prunes
+on every run. A prune that cannot list a part of the source in full (an
+error, a rate limit it gives up on, a channel or repository it may no
+longer read) removes nothing from that part and is tried again at the next
+prune, or within the hour when it gave up altogether. The defaults weigh
+how fast a deletion shows against what a listing costs:
+
+- **GitHub, 6 hours.** The listing reads only issue numbers and update
+  times page by page (100 to a page) and re-reads only what changed, so it
+  is cheap against GitHub's 5,000 requests an hour.
+- **Intercom, 24 hours.** Conversations are listed by creation time, 150 to
+  a page, with no bodies; a daily listing keeps well inside Intercom's rate
+  limit for large workspaces. Articles are few and are listed every run.
+- **Google Drive, 24 hours.** Its point is permissions (files a person
+  lost with a shared drive, or files only a removed user could see), which
+  should not stay stale long. The listing itself is slim: `files.list` for
+  ids and permissions only, up to 1,000 files a page, over each crawled
+  user's own files and each shared drive once, plus one `drives.list` per
+  user and one permissions read per shared drive. What it is not is cheap
+  per file in every domain: a file whose permissions the listing doesn't
+  show, because the user who listed it may not share it (a file shared
+  with them to view), costs one `permissions.list` call, read as its
+  owner; so does a shared drive item with a permission of its own. Items
+  that only inherit their shared drive's permissions cost nothing more. A
+  domain where most files are shared to view therefore spends about one
+  call per such file per prune, 100,000 calls for 100,000 files, which
+  takes minutes to the better part of an hour against Drive's quotas. The
+  prune runs to its end in one run (what it listed is held in memory, so a
+  restart starts it over), and the source's Changes wait until it ends.
+  Raise `prune_hours` for a large domain where that matters more than how
+  soon permissions lost with a shared drive are seen.
+- **Slack, 168 hours (a week, Onyx's default).** Slack has no slim listing:
+  `conversations.history` returns whole messages and is rate-limited
+  (Tier 3, about 50 calls a minute), and a prune reads every channel back
+  to `max_history_days`. Messages in the lookback window (7 days) are
+  checked on every run anyway, so only older deletions wait for the prune.
+  A run spends at most 100 calls on prunes and leaves the rest to the next
+  runs, and channels come due spread over the week, so a large workspace's
+  prune never holds up new messages.
+
+`reconcile_hours` is the older name of `prune_hours` on GitHub and Intercom
+(the settings and a source's config both still accept it). Set alone, it
+applies as `prune_hours`; when both are set, `prune_hours` wins and the
+server notes it at start. `files` and `google_groups` sources list
+everything on every run, so they have no setting.
 
 | Key | Variable | Default | What it does | Security |
 | --- | --- | --- | --- | --- |
@@ -200,9 +250,13 @@ setting (such as `reconcile_hours`), the source's own value wins.
 | `connectors.http_timeout_secs` | `QUARRY_CONNECTORS_HTTP_TIMEOUT_SECS` | `120` | Time allowed for one request to a source's API. | |
 | `connectors.files.root` | `QUARRY_FILES_ROOT` | (none) | Folder that `files` sources must live under; unset disables them. | |
 | `connectors.files.default_acl` | `QUARRY_FILES_DEFAULT_ACL` | (none) | Who may read the files of a `files` source that sets no `acl` (a list in the file; comma-separated in the variable). Unset, such a source is refused: each must say who may read its folder. Setting it, for example to `["public"]`, shares every such folder that widely. | **opt-in** |
-| `connectors.github.reconcile_hours` | `QUARRY_GITHUB_RECONCILE_HOURS` | `6` | How often a GitHub source lists every issue and pull request to remove deleted ones (0: every run, at most 8760). A source's `reconcile_hours` overrides it. | |
+| `connectors.github.prune_hours` | `QUARRY_GITHUB_PRUNE_HOURS` | `6` | How often a GitHub source lists every issue and pull request to remove deleted ones (0: every run, at most 8760). A source's `prune_hours` (or `reconcile_hours`) overrides it. | |
+| `connectors.github.reconcile_hours` | `QUARRY_GITHUB_RECONCILE_HOURS` | (none) | Older name of `connectors.github.prune_hours`, still read: set alone, it applies as `prune_hours`; `prune_hours` wins when both are set. | |
+| `connectors.google_drive.prune_hours` | `QUARRY_GOOGLE_DRIVE_PRUNE_HOURS` | `24` | How often a Google Drive source lists every file of every crawled user, refreshing each file's permissions and removing files no crawled user can open (0: every run, at most 8760). A source's `prune_hours` overrides it. | |
 | `connectors.intercom.conversation_access` | `QUARRY_INTERCOM_CONVERSATION_ACCESS` | `assigned` | Who may read an Intercom conversation, for sources that do not set `conversation_access`: `assigned` limits it to the team and teammate it is assigned to (unassigned ones stay with every teammate); `workspace` lets every teammate read every conversation. A source's own setting wins; a source that sets `workspace` is warned about whenever it is made, changed or synced. | **opt-in** (`workspace`) |
-| `connectors.intercom.reconcile_hours` | `QUARRY_INTERCOM_RECONCILE_HOURS` | `24` | How often an Intercom source lists every conversation to remove deleted ones (0: every run, at most 8760). A source's `reconcile_hours` overrides it. | |
+| `connectors.intercom.prune_hours` | `QUARRY_INTERCOM_PRUNE_HOURS` | `24` | How often an Intercom source lists every conversation to remove deleted ones (0: every run, at most 8760). A source's `prune_hours` (or `reconcile_hours`) overrides it. | |
+| `connectors.intercom.reconcile_hours` | `QUARRY_INTERCOM_RECONCILE_HOURS` | (none) | Older name of `connectors.intercom.prune_hours`, still read: set alone, it applies as `prune_hours`; `prune_hours` wins when both are set. | |
+| `connectors.slack.prune_hours` | `QUARRY_SLACK_PRUNE_HOURS` | `168` | How often a Slack source lists every message of every channel back to `max_history_days`, removing threads deleted at the source and threads older than `max_history_days`, and re-reading threads edited or replied to since they were last read (0: every run, at most 8760). A source's `prune_hours` overrides it. | |
 
 ## Fixed on purpose
 

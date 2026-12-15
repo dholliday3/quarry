@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	admin "google.golang.org/api/admin/directory/v1"
 
@@ -21,6 +22,11 @@ const GroupsKind = "google_groups"
 // (nested groups expanded by Google; active users only), so
 // group:google:<group email> tokens on Drive files resolve to people. A
 // group that no longer exists is reported with no members.
+//
+// Every run reads every group in full: every run is a prune. A listing that
+// fails anywhere (the groups, or one group's members, on any page) fails
+// the run with nothing applied, so no membership is emptied or cut short
+// because it could not be read.
 //
 // Config, besides the shared keys:
 //
@@ -66,6 +72,8 @@ type groupsCursor struct {
 	// Groups are the tokens reported by the last run, so a deleted group is
 	// emptied.
 	Groups []string `json:"groups,omitempty"`
+	// Prune records the last run, which read every group in full.
+	Prune connector.PruneState `json:"prune"`
 }
 
 // NextBatch reports every group's full membership in one batch.
@@ -135,7 +143,9 @@ func (g *Groups) NextBatch(ctx context.Context, cursor string) (connector.Batch,
 			events = append(events, connector.Group{Group: token})
 		}
 	}
-	out, err := json.Marshal(groupsCursor{Groups: tokens})
+	next := groupsCursor{Groups: tokens, Prune: st.Prune}
+	next.Prune.Finish(time.Now(), nil)
+	out, err := json.Marshal(next)
 	if err != nil {
 		return connector.Batch{}, err
 	}
