@@ -205,7 +205,11 @@ already answers, fills passage dates and authors and rebuilds passages in
 the current format: full-text sources from the text the database holds,
 index-only sources by crawling them again (an index-only push source keeps
 its older passages until its documents are pushed again). Stop older
-servers first, since they write passages in the old format.
+servers first, since they write passages in the old format. The first
+start after this release also builds an index of document ACLs
+(`documents_acl` in Postgres, `document_acl_token` in SQLite), which
+speeds up listing the sources a person can read in; on a large database
+writes wait while it builds.
 
 Commands: `quarry serve`, `quarry token create -kind ...`, `quarry
 settings` (also `quarry config show`), `quarry healthcheck` (exit 0 if

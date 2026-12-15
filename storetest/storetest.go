@@ -642,6 +642,15 @@ func readableSources(t *testing.T, e *engine.Engine) {
 	if _, err := e.Apply(ctx, store.Fence{}, "elsewhere", theirs.ID, []connector.Event{doc("1", "Theirs", "x", acl.Public)}); err != nil {
 		t.Fatal(err)
 	}
+	// A source whose only document the token reads comes after more than
+	// store.ReadableProbe others, in both external id and insertion order.
+	deep := source(t, e, "deep")
+	var evs []connector.Event
+	for i := range store.ReadableProbe + 50 {
+		evs = append(evs, doc(fmt.Sprintf("a%04d", i), "Filler", "x", "group:wiki:other"))
+	}
+	evs = append(evs, doc("z", "Late", "x", "group:wiki:late"))
+	apply(t, e, deep.ID, evs...)
 	for _, c := range []struct {
 		tokens, among []string
 		want          []string
@@ -653,6 +662,10 @@ func readableSources(t *testing.T, e *engine.Engine) {
 		{[]string{acl.Public, "group:wiki:board"}, []string{private.ID, theirs.ID}, []string{private.ID}},
 		{[]string{acl.Public}, []string{}, nil},
 		{nil, nil, nil},
+		// Past the first store.ReadableProbe documents, found by token.
+		{[]string{"group:wiki:late"}, nil, []string{deep.ID}},
+		{[]string{"group:wiki:late"}, []string{open.ID, deep.ID}, []string{deep.ID}},
+		{[]string{"group:wiki:nobody"}, nil, nil},
 	} {
 		got, err := e.Store.ReadableSources(ctx, Tenant, c.tokens, c.among)
 		if err != nil {

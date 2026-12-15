@@ -103,7 +103,26 @@ func (s *server) resolveSources(ctx context.Context, c *caller, values []string)
 	if len(values) == 0 {
 		return nil, nil
 	}
-	visible, err := s.visibleSources(ctx, c)
+	scoped, err := s.scopedSources(ctx, c)
+	if err != nil {
+		return nil, err
+	}
+	// Only the sources the values name are checked for a readable
+	// document: the check costs a lookup per source, and a search names
+	// few of the sources in scope.
+	var named []model.Source
+	for _, v := range values {
+		ids, unmatched := model.MatchSources(scoped, []string{v})
+		if unmatched != "" {
+			return nil, badRequest("no source with the id, name or kind %q", unmatched)
+		}
+		for _, src := range scoped {
+			if slices.Contains(ids, src.ID) && !slices.ContainsFunc(named, func(n model.Source) bool { return n.ID == src.ID }) {
+				named = append(named, src)
+			}
+		}
+	}
+	visible, err := s.readableOnly(ctx, c, named)
 	if err != nil {
 		return nil, err
 	}
@@ -119,27 +138,45 @@ func (s *server) resolveSources(ctx context.Context, c *caller, values []string)
 // access.list_all_sources is on, only the ones holding a document its
 // person may read.
 func (s *server) visibleSources(ctx context.Context, c *caller) ([]model.Source, error) {
+	scoped, err := s.scopedSources(ctx, c)
+	if err != nil {
+		return nil, err
+	}
+	return s.readableOnly(ctx, c, scoped)
+}
+
+// scopedSources lists the sources in the caller's token scope.
+func (s *server) scopedSources(ctx context.Context, c *caller) ([]model.Source, error) {
 	all, err := s.Engine.Store.ListSources(ctx, c.tenant)
 	if err != nil {
 		return nil, err
 	}
 	var scoped []model.Source
-	ids := []string{}
 	for _, src := range all {
 		if c.principal.InScope(src.ID) {
 			scoped = append(scoped, src)
-			ids = append(ids, src.ID)
 		}
 	}
+	return scoped, nil
+}
+
+// readableOnly keeps, of srcs, those the caller may know of: all of them
+// for an admin or with access.list_all_sources, else those holding a
+// document the caller's person may read.
+func (s *server) readableOnly(ctx context.Context, c *caller, srcs []model.Source) ([]model.Source, error) {
 	if c.kind == model.Admin || s.ListAllSources {
-		return scoped, nil
+		return srcs, nil
+	}
+	ids := make([]string, 0, len(srcs))
+	for _, src := range srcs {
+		ids = append(ids, src.ID)
 	}
 	readable, err := s.Engine.Store.ReadableSources(ctx, c.tenant, c.principal.Tokens, ids)
 	if err != nil {
 		return nil, err
 	}
 	var out []model.Source
-	for _, src := range scoped {
+	for _, src := range srcs {
 		if readable[src.ID] {
 			out = append(out, src)
 		}

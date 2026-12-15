@@ -155,30 +155,63 @@ func (s *Store) DocumentCounts(ctx context.Context, tenantID string) (map[string
 	return out, rows.Err()
 }
 
+// ReadableProbe is how many of a source's documents ReadableSources reads
+// in index order before it looks the source up by ACL token instead.
+const ReadableProbe = 200
+
 // ReadableSources returns the sources, among those listed (all when among
-// is nil), in which some document has one of tokens in its ACL. Each
-// source's check stops at its first such document.
+// is nil), in which some document has one of tokens in its ACL.
+//
+// It works in two steps, as neither alone is cheap for every source. Most
+// sources a person can read in have a readable document among their first
+// few, so the first step reads up to ReadableProbe documents of each. A
+// source with none there may still have one further on, but then readable
+// documents are rare in it, so the second step finds them through the ACL
+// index (documents_acl) rather than walking the whole source.
 func (s *Store) ReadableSources(ctx context.Context, tenantID string, tokens, among []string) (map[string]bool, error) {
 	out := map[string]bool{}
 	if len(tokens) == 0 || (among != nil && len(among) == 0) {
 		return out, nil
 	}
-	rows, err := s.Pool.Query(ctx, `SELECT s.id FROM sources s
-		WHERE s.tenant_id = $1 AND ($3::text[] IS NULL OR s.id = ANY($3))
-		  AND EXISTS (SELECT 1 FROM documents d WHERE d.source_id = s.id AND d.tenant_id = $1 AND d.acl && $2::text[])`,
-		tenantID, tokens, among)
+	collect := func(rows pgx.Rows, err error) error {
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			out[id] = true
+		}
+		return rows.Err()
+	}
+	var ids []string
+	err := s.Pool.QueryRow(ctx, `SELECT coalesce(array_agg(id), '{}') FROM sources
+		WHERE tenant_id = $1 AND ($2::text[] IS NULL OR id = ANY($2))`, tenantID, among).Scan(&ids)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		out[id] = true
+	// ids are this tenant's sources, so their documents are too.
+	if err := collect(s.Pool.Query(ctx, `SELECT s.id FROM unnest($1::text[]) AS s(id)
+		WHERE EXISTS (SELECT 1 FROM (SELECT d.acl FROM documents d WHERE d.source_id = s.id
+		    ORDER BY d.source_id, d.external_id LIMIT $3) f
+		  WHERE f.acl && $2::text[])`, ids, tokens, ReadableProbe)); err != nil {
+		return nil, err
 	}
-	return out, rows.Err()
+	var rest []string
+	for _, id := range ids {
+		if !out[id] {
+			rest = append(rest, id)
+		}
+	}
+	if len(rest) == 0 {
+		return out, nil
+	}
+	err = collect(s.Pool.Query(ctx, `SELECT DISTINCT d.source_id FROM documents d
+		WHERE d.acl && $1::text[] AND d.source_id = ANY($2)`, tokens, rest))
+	return out, err
 }
 
 // RequestSync asks for a run as soon as any server is free.

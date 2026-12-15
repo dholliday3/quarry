@@ -351,34 +351,75 @@ func (db *DB) DocumentCounts(ctx context.Context, tenantID string) (map[string]i
 }
 
 // ReadableSources returns the sources, among those listed (all when among
-// is nil), in which some document has one of tokens in its ACL. Each
-// source's check stops at its first such document.
+// is nil), in which some document has one of tokens in its ACL. It works
+// in two steps, as Postgres does (see store.ReadableProbe): up to
+// store.ReadableProbe documents of each source first, then the sources
+// left over through document_acl_token, by token.
 func (db *DB) ReadableSources(ctx context.Context, tenantID string, tokens, among []string) (map[string]bool, error) {
 	out := map[string]bool{}
 	if len(tokens) == 0 || (among != nil && len(among) == 0) {
 		return out, nil
 	}
+	collect := func(rows *sql.Rows, err error) error {
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			out[id] = true
+		}
+		return rows.Err()
+	}
 	all := 0
 	if among == nil {
 		all = 1
 	}
-	rows, err := db.r.QueryContext(ctx, `SELECT s.id FROM sources s
-		WHERE s.tenant_id = ?1 AND (?4 OR s.id IN (SELECT value FROM json_each(?3)))
-		  AND EXISTS (SELECT 1 FROM documents d JOIN document_acl a ON a.document_id = d.id
-		    WHERE d.source_id = s.id AND d.tenant_id = ?1 AND a.token IN (SELECT value FROM json_each(?2)))`,
-		tenantID, list(tokens), list(among), all)
+	rows, err := db.r.QueryContext(ctx, `SELECT id FROM sources
+		WHERE tenant_id = ?1 AND (?3 OR id IN (SELECT value FROM json_each(?2)))`, tenantID, list(among), all)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	var ids []string
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
+			rows.Close()
 			return nil, err
 		}
-		out[id] = true
+		ids = append(ids, id)
 	}
-	return out, rows.Err()
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// ids are this tenant's sources, so their documents are too.
+	if err := collect(db.r.QueryContext(ctx, `SELECT s.value FROM json_each(?1) s
+		WHERE EXISTS (SELECT 1 FROM (SELECT d.id FROM documents d WHERE d.source_id = s.value
+		    LIMIT ?3) f
+		  JOIN document_acl a ON a.document_id = f.id AND a.token IN (SELECT value FROM json_each(?2)))`,
+		list(ids), list(tokens), store.ReadableProbe)); err != nil {
+		return nil, err
+	}
+	var rest []string
+	for _, id := range ids {
+		if !out[id] {
+			rest = append(rest, id)
+		}
+	}
+	if len(rest) == 0 {
+		return out, nil
+	}
+	// CROSS JOIN keeps document_acl first: SQLite looks the tokens up in
+	// document_acl_token rather than walking each source's documents.
+	err = collect(db.r.QueryContext(ctx, `SELECT DISTINCT d.source_id
+		FROM document_acl a CROSS JOIN documents d
+		WHERE a.token IN (SELECT value FROM json_each(?1)) AND d.id = a.document_id
+		  AND d.source_id IN (SELECT value FROM json_each(?2))`, list(tokens), list(rest)))
+	return out, err
 }
 
 // RequestSync asks for a run as soon as the server is free.

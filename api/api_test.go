@@ -928,3 +928,36 @@ func TestAChangedSourceFoundRunningIsAskedToRunAgain(t *testing.T) {
 	}
 	en.e.Store.EndSync(ctx, f, nil)
 }
+
+// countingStore records which sources ReadableSources is asked about.
+type countingStore struct {
+	store.Backend
+	mu    sync.Mutex
+	among [][]string
+}
+
+func (c *countingStore) ReadableSources(ctx context.Context, tenantID string, tokens, among []string) (map[string]bool, error) {
+	c.mu.Lock()
+	c.among = append(c.among, slices.Clone(among))
+	c.mu.Unlock()
+	return c.Backend.ReadableSources(ctx, tenantID, tokens, among)
+}
+
+// A search filtered to some sources checks only those for a readable
+// document, not every source in the token's scope.
+func TestSourceFilterChecksOnlyTheNamedSources(t *testing.T) {
+	en := newEnv(t)
+	for _, name := range []string{"one", "two", "three"} {
+		en.must(en.do("POST", "/v1/sources", en.admin, nil, map[string]any{"kind": "push", "name": name}), 201, nil)
+	}
+	cs := &countingStore{Backend: en.e.Store}
+	en.e.Store = cs
+	en.must(en.do("POST", "/v1/search", en.user, nil, map[string]any{"query": "onboarding", "sources": []string{"wiki"}}), 200, nil)
+	if len(cs.among) != 1 || !slices.Equal(cs.among[0], []string{en.wiki}) {
+		t.Errorf("readability checked among %v; want only the wiki source", cs.among)
+	}
+	r := en.do("POST", "/v1/search", en.user, nil, map[string]any{"query": "x", "sources": []string{"two"}})
+	if r.status != 400 || !strings.Contains(string(r.body), `kind \"two\"`) {
+		t.Errorf("a named source the user cannot read in: %d %s", r.status, r.body)
+	}
+}
