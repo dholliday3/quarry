@@ -293,17 +293,19 @@ func showSettings(args []string) error {
 	if len(rest) > 0 {
 		return fmt.Errorf("usage: quarry settings [--config file]")
 	}
-	cfg, err := config.Read(path)
-	if err != nil {
-		return err
+	// Settings that do not work together are still shown, with what serve
+	// would say about them: the point is to see them.
+	cfg, invalid := config.Load(path)
+	if invalid != nil {
+		if cfg, err = config.Read(path); err != nil {
+			return err
+		}
 	}
 	if err := cfg.Show(os.Stdout); err != nil {
 		return err
 	}
-	// Show what serve would refuse or warn about, without stopping:
-	// the point is to see the settings, even ones that do not work yet.
-	if _, err := config.Load(path); err != nil {
-		fmt.Printf("\nquarry serve would refuse these settings: %v\n", err)
+	if invalid != nil {
+		fmt.Printf("\nquarry serve would refuse these settings: %v\n", invalid)
 	}
 	for _, n := range cfg.Notes {
 		fmt.Printf("\nwarning: %s\n", n)

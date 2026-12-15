@@ -45,6 +45,14 @@ Loosening one widens what someone can read or reach, so it is something
 you choose on purpose: Quarry then logs a warning at every start naming the
 setting.
 
+## Upgrading
+
+Three defaults moved to the safe side; the README's
+[Upgrading](../README.md#upgrading) section says what an existing install
+notices and how to keep the old behaviour: files sources need an `acl`,
+Intercom conversations default to `assigned`, and service and user tokens
+list only sources they can read in.
+
 ## server
 
 | Key | Variable | Default | What it does | Security |
