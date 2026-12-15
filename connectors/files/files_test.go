@@ -319,6 +319,11 @@ func TestBadConfig(t *testing.T) {
 			t.Errorf("config %s should be refused", cfg)
 		}
 	}
+	// A source stored before keys were checked still builds; the server
+	// logs the key.
+	if _, err := New(json.RawMessage(`{"path": ".", "acl": ["public"], "old_setting": 1}`), connector.Env{FilesRoot: root, StoredConfig: true}); err != nil {
+		t.Errorf("a stored config with an unknown key: %v", err)
+	}
 	c, err := New(json.RawMessage(`{"path": "not-yet"}`), connector.Env{FilesRoot: root})
 	if err != nil {
 		t.Fatalf("a folder that does not exist yet is accepted: %v", err)

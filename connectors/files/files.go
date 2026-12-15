@@ -104,7 +104,7 @@ type runWalk struct {
 // New is the files Factory.
 func New(config json.RawMessage, env connector.Env) (connector.Connector, error) {
 	var cfg Config
-	if err := connector.DecodeConfig(config, &cfg); err != nil {
+	if err := env.DecodeConfig(config, &cfg); err != nil {
 		return nil, fmt.Errorf("files source config: %w", err)
 	}
 	if env.FilesRoot == "" {

@@ -99,7 +99,7 @@ const workspaceTTL = 10 * time.Minute
 // New is the slack Factory.
 func New(config json.RawMessage, env connector.Env) (connector.Connector, error) {
 	var cfg Config
-	if err := connector.DecodeConfig(config, &cfg); err != nil {
+	if err := env.DecodeConfig(config, &cfg); err != nil {
 		return nil, fmt.Errorf("slack source config: %w", err)
 	}
 	if strings.TrimSpace(cfg.Token) == "" {

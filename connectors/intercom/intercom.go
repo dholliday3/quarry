@@ -51,6 +51,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dholliday3/quarry/acl"
@@ -94,8 +95,10 @@ type Connector struct {
 	now                     func() time.Time
 	sleep                   func(context.Context, time.Duration) error
 	perPage                 int
-	// The workspace's teammates and teams, read once per connector.
-	team *roster
+	// The workspace's teammates and teams, read once per run and kept for
+	// Fetch. The server may share one connector between concurrent Fetches.
+	teamMu sync.Mutex
+	team   *roster
 }
 
 type roster struct {
@@ -119,7 +122,7 @@ var maxCarry = 5000
 // New is the intercom Factory.
 func New(config json.RawMessage, env connector.Env) (connector.Connector, error) {
 	var cfg Config
-	if err := connector.DecodeConfig(config, &cfg); err != nil {
+	if err := env.DecodeConfig(config, &cfg); err != nil {
 		return nil, fmt.Errorf("intercom source config: %w", err)
 	}
 	if strings.TrimSpace(cfg.Token) == "" {
@@ -294,7 +297,9 @@ func (c *Connector) NextBatch(ctx context.Context, cursor string) (connector.Bat
 
 // start begins a run with the teammates and teams.
 func (c *Connector) start(ctx context.Context, st *cursorState) ([]connector.Event, error) {
+	c.teamMu.Lock()
 	c.team = nil
+	c.teamMu.Unlock()
 	r, err := c.roster(ctx)
 	if err != nil {
 		return nil, err
@@ -922,6 +927,8 @@ func (c *Connector) Fetch(ctx context.Context, externalID string) (connector.Doc
 
 // roster reads the workspace's id, teammates and teams, once per connector.
 func (c *Connector) roster(ctx context.Context) (*roster, error) {
+	c.teamMu.Lock()
+	defer c.teamMu.Unlock()
 	if c.team != nil {
 		return c.team, nil
 	}

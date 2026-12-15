@@ -340,6 +340,22 @@ func TestFetch(t *testing.T) {
 	}
 }
 
+// The server shares one connector between concurrent live reads.
+func TestConcurrentFetches(t *testing.T) {
+	base := time.Now().Unix() - 3600
+	f := newFake(t, newWorld(base).get)
+	c := f.connector(t, nil)
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			if _, err := c.Fetch(context.Background(), ConversationID(base+1, "1")); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+}
+
 func TestConfigIsChecked(t *testing.T) {
 	for _, cfg := range []string{
 		`{}`,

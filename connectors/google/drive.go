@@ -75,7 +75,7 @@ const fileFields = "id,name,mimeType,modifiedTime,webViewLink,size,trashed,owner
 // NewDrive is the google_drive Factory.
 func NewDrive(config json.RawMessage, env connector.Env) (connector.Connector, error) {
 	var cfg driveConfig
-	if err := connector.DecodeConfig(config, &cfg); err != nil {
+	if err := env.DecodeConfig(config, &cfg); err != nil {
 		return nil, fmt.Errorf("google_drive source config: %w", err)
 	}
 	a, err := newAuth(cfg.authConfig, env, DriveScope)

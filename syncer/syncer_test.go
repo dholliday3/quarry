@@ -1,10 +1,14 @@
 package syncer_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"strconv"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -271,5 +275,125 @@ func TestRunReleasesLeasesBeforeReturning(t *testing.T) {
 	runs, err := e.Store.(store.Activity).SyncRuns(bg, testenv.Tenant, src.ID, 10)
 	if err != nil || len(runs) != 1 || runs[0].Error == "" {
 		t.Fatalf("the cancelled run should be recorded with its error: %+v %v", runs, err)
+	}
+}
+
+// live is a connector that reads items live, counting how often one is built.
+type live struct{ id int64 }
+
+func (live) NextBatch(_ context.Context, cursor string) (connector.Batch, error) {
+	return connector.Batch{Cursor: cursor}, nil
+}
+
+func (l live) Fetch(context.Context, string) (connector.Document, error) {
+	return connector.Document{ExternalID: strconv.FormatInt(l.id, 10)}, nil
+}
+
+// A source's live reader is kept between Fetches, so the caches a connector
+// keeps for them are used, and built again when the config or a secret it
+// uses changes.
+func TestFetcherIsKeptUntilItsConfigChanges(t *testing.T) {
+	e := testenv.Engine(t)
+	ctx := context.Background()
+	var builds atomic.Int64
+	reg := connector.NewRegistry()
+	reg.Register("live", func(json.RawMessage, connector.Env) (connector.Connector, error) {
+		return live{id: builds.Add(1)}, nil
+	})
+	sec, err := secrets.New(e.Store, "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sec.Put(ctx, testenv.Tenant, "token", "one"); err != nil {
+		t.Fatal(err)
+	}
+	r := &syncer.Runner{Engine: e, Registry: reg, Secrets: sec}
+	src, err := e.Store.CreateSource(ctx, model.Source{TenantID: testenv.Tenant, Kind: "live", Name: "l",
+		Config: json.RawMessage(`{"token": "secret:token"}`), ContentMode: model.IndexOnly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fetch := func() string {
+		t.Helper()
+		f, err := r.Fetcher(ctx, src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, err := f.Fetch(ctx, "x")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d.ExternalID
+	}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() { fetch() })
+	}
+	wg.Wait()
+	if got := fetch(); got != "1" || builds.Load() != 1 {
+		t.Fatalf("fetches read from connector %s after %d builds; want one connector", got, builds.Load())
+	}
+	src.Config = json.RawMessage(`{"token": "secret:token", "channels": ["general"]}`)
+	if got := fetch(); got != "2" {
+		t.Errorf("after a config change, connector %s", got)
+	}
+	if err := sec.Put(ctx, testenv.Tenant, "token", "two"); err != nil {
+		t.Fatal(err)
+	}
+	if got := fetch(); got != "3" {
+		t.Errorf("after a secret change, connector %s", got)
+	}
+	if got := fetch(); got != "3" || builds.Load() != 3 {
+		t.Errorf("connector %s after %d builds", got, builds.Load())
+	}
+}
+
+// A key a connector does not read is refused when a source is made, but a
+// source already stored with one still syncs and reads live, with a
+// warning that names the key and not its value.
+func TestStoredConfigWithAnUnknownKeyStillBuilds(t *testing.T) {
+	e := testenv.Engine(t)
+	ctx := context.Background()
+	reg := connector.NewRegistry()
+	reg.Register("strict", func(config json.RawMessage, env connector.Env) (connector.Connector, error) {
+		var cfg struct {
+			Path string `json:"path"`
+		}
+		if err := env.DecodeConfig(config, &cfg); err != nil {
+			return nil, err
+		}
+		if cfg.Path != "docs" {
+			return nil, errors.New("path was not read")
+		}
+		return live{}, nil
+	})
+	var logs bytes.Buffer
+	sec, _ := secrets.New(e.Store, "")
+	r := &syncer.Runner{Engine: e, Registry: reg, Secrets: sec,
+		Env: connector.Env{Log: slog.New(slog.NewTextHandler(&logs, nil))}}
+	cfg := json.RawMessage(`{"path": "docs", "stray_key": "hush-hush"}`)
+	// Making a source builds from Runner.Env, strictly.
+	if _, err := reg.Build("strict", cfg, r.Env); err == nil || !strings.Contains(err.Error(), "stray_key") {
+		t.Fatalf("a new source with an unknown key: %v", err)
+	}
+	src, err := e.Store.CreateSource(ctx, model.Source{TenantID: testenv.Tenant, Kind: "strict", Name: "s", Config: cfg, ContentMode: model.IndexOnly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.SyncOnce(ctx, src); err != nil {
+		t.Fatalf("sync of a stored source with an unknown key: %v", err)
+	}
+	if _, err := r.Fetcher(ctx, src); err != nil {
+		t.Fatalf("live read of a stored source with an unknown key: %v", err)
+	}
+	out := logs.String()
+	if !strings.Contains(out, "stray_key") || strings.Contains(out, "hush-hush") || !strings.Contains(out, "source=s") {
+		t.Errorf("warning: %s", out)
+	}
+	// A typo is still a typo inside the config: a known key of the wrong
+	// type fails a stored source too.
+	src.Config = json.RawMessage(`{"path": 3}`)
+	if _, err := r.Build(ctx, src); err == nil {
+		t.Error("a key of the wrong type is refused")
 	}
 }

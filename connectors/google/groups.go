@@ -43,7 +43,7 @@ type groupsConfig struct {
 // NewGroups is the google_groups Factory.
 func NewGroups(config json.RawMessage, env connector.Env) (connector.Connector, error) {
 	var cfg groupsConfig
-	if err := connector.DecodeConfig(config, &cfg); err != nil {
+	if err := env.DecodeConfig(config, &cfg); err != nil {
 		return nil, fmt.Errorf("google_groups source config: %w", err)
 	}
 	a, err := newAuth(cfg.authConfig, env, GroupsScope)
