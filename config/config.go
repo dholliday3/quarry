@@ -386,12 +386,13 @@ func (c *Config) holdsSecret() bool {
 		}
 		switch s.Secret {
 		case "true":
-			return true
+			// An empty value in the file sets nothing secret.
+			if s.Value(c).String() != "" {
+				return true
+			}
 		case "url":
-			if u, err := url.Parse(s.Value(c).String()); err == nil && u.User != nil {
-				if _, ok := u.User.Password(); ok {
-					return true
-				}
+			if _, secret := redactDatabaseURL(s.Value(c).String()); secret {
+				return true
 			}
 		}
 	}

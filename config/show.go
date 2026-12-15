@@ -3,7 +3,6 @@ package config
 import (
 	"fmt"
 	"io"
-	"net/url"
 	"reflect"
 	"strconv"
 	"strings"
@@ -21,13 +20,8 @@ func (c *Config) Display(s Setting) string {
 		}
 		return "(set, hidden)"
 	case "url":
-		u, err := url.Parse(v.String())
-		if err == nil && u.User != nil {
-			if _, ok := u.User.Password(); ok {
-				u.User = url.UserPassword(u.User.Username(), "hidden")
-				return u.String()
-			}
-		}
+		shown, _ := redactDatabaseURL(v.String())
+		return shown
 	}
 	return format(v)
 }
