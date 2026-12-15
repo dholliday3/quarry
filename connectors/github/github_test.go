@@ -284,6 +284,7 @@ func TestConfigIsChecked(t *testing.T) {
 		`{"token": "t", "owner": "acme", "include_issues": false, "include_prs": false}`,
 		`{"token": "t", "owner": "acme", "emails": {"x": "not-an-email"}}`,
 		`{"token": "t", "owner": "acme", "reconcile_hours": -1}`,
+		`{"token": "t", "owner": "acme", "reconcile_hours": 9999999999999}`,
 		`{"token": "t", "owner": "acme", "repos": [" "]}`,
 		`{"token": "t", "owner": "acme", "api_url": "https://evil.example/"}`,
 		// A misspelt key would otherwise mean every repository.

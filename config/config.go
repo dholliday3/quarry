@@ -476,6 +476,33 @@ func (c *Config) validate() error {
 			return fmt.Errorf("%s must be 1 or more", s.Name())
 		}
 	}
+	// Times are whole seconds, hours or days turned into durations; a huge
+	// value would overflow into a negative one. These caps are far past any
+	// sensible value, and well inside what a duration holds.
+	const day, tenYears = 24 * 60 * 60, 10 * 365 * 24 * 60 * 60
+	for _, b := range []struct {
+		key  string
+		max  int
+		what string
+	}{
+		{"server.shutdown_grace_secs", day, "a day"},
+		{"assist.rewrite_timeout_secs", day, "a day"},
+		{"assist.pick_timeout_secs", day, "a day"},
+		{"rerank.timeout_secs", day, "a day"},
+		{"parse.pdf_timeout_secs", day, "a day"},
+		{"connectors.http_timeout_secs", day, "a day"},
+		{"embeddings.query_cache_ttl_secs", tenYears, "10 years"},
+		{"fetch.reader_ttl_secs", tenYears, "10 years"},
+		{"sync.interval_secs", tenYears, "10 years"},
+		{"search.log_days", 10 * 365, "10 years"},
+		{"connectors.github.reconcile_hours", 24 * 365, "a year"},
+		{"connectors.intercom.reconcile_hours", 24 * 365, "a year"},
+	} {
+		s, _ := Lookup(b.key)
+		if s.Value(c).Int() > int64(b.max) {
+			return fmt.Errorf("%s must be at most %d (%s)", s.Name(), b.max, b.what)
+		}
+	}
 	if c.Search.MaxLimit > MaxSearchLimit {
 		return fmt.Errorf("%s must be at most %d", name("search.max_limit"), MaxSearchLimit)
 	}
@@ -499,9 +526,6 @@ func (c *Config) validate() error {
 	}
 	if a := c.Connectors.Intercom.ConversationAccess; a != "assigned" && a != "workspace" {
 		return fmt.Errorf("%s must be assigned or workspace, not %q", name("connectors.intercom.conversation_access"), a)
-	}
-	if c.Connectors.Intercom.ReconcileHours > 24*365 {
-		return fmt.Errorf("%s must be at most 8760", name("connectors.intercom.reconcile_hours"))
 	}
 	if c.Database.URL == "" {
 		return fmt.Errorf("%s is required", name("database.url"))

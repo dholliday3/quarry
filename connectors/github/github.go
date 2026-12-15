@@ -178,8 +178,9 @@ func New(config json.RawMessage, env connector.Env) (connector.Connector, error)
 		cfg.ReconcileHours = env.GitHubReconcileHours
 	}
 	if cfg.ReconcileHours != nil {
-		if *cfg.ReconcileHours < 0 {
-			return nil, errors.New("github source config: reconcile_hours must be 0 or more")
+		if *cfg.ReconcileHours < 0 || *cfg.ReconcileHours > 24*365 {
+			// The cap keeps hours turned into a duration from overflowing.
+			return nil, errors.New("github source config: reconcile_hours must be from 0 to 8760")
 		}
 		c.reconcile = time.Duration(*cfg.ReconcileHours) * time.Hour
 	}

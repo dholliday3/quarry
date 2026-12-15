@@ -85,6 +85,20 @@ func TestValidate(t *testing.T) {
 		{name: "pool 0", env: map[string]string{"QUARRY_DATABASE_POOL_SIZE": "0"}},
 		{name: "intercom access", env: map[string]string{"QUARRY_INTERCOM_CONVERSATION_ACCESS": "everyone"}, bad: "QUARRY_INTERCOM_CONVERSATION_ACCESS"},
 		{name: "intercom workspace", env: map[string]string{"QUARRY_INTERCOM_CONVERSATION_ACCESS": "workspace"}},
+		// Times past these caps would overflow into negative durations.
+		{name: "huge shutdown grace", env: map[string]string{"QUARRY_SHUTDOWN_GRACE_SECS": "9223372036854775807"}, bad: "QUARRY_SHUTDOWN_GRACE_SECS (server.shutdown_grace_secs) must be at most 86400 (a day)"},
+		{name: "huge http timeout", env: map[string]string{"QUARRY_CONNECTORS_HTTP_TIMEOUT_SECS": "86401"}, bad: "at most 86400"},
+		{name: "day http timeout", env: map[string]string{"QUARRY_CONNECTORS_HTTP_TIMEOUT_SECS": "86400"}},
+		{name: "huge pdf timeout", env: map[string]string{"QUARRY_PARSE_PDF_TIMEOUT_SECS": "9999999999999"}, bad: "QUARRY_PARSE_PDF_TIMEOUT_SECS"},
+		{name: "huge assist timeout", env: map[string]string{"QUARRY_ASSIST_PICK_TIMEOUT_SECS": "9999999999999"}, bad: "QUARRY_ASSIST_PICK_TIMEOUT_SECS"},
+		{name: "huge rerank timeout", env: map[string]string{"QUARRY_RERANK_TIMEOUT_SECS": "9999999999999"}, bad: "QUARRY_RERANK_TIMEOUT_SECS"},
+		{name: "huge cache ttl", env: map[string]string{"QUARRY_QUERY_CACHE_TTL_SECS": "9999999999999"}, bad: "at most 315360000 (10 years)"},
+		{name: "huge reader ttl", env: map[string]string{"QUARRY_FETCH_READER_TTL_SECS": "9999999999999"}, bad: "QUARRY_FETCH_READER_TTL_SECS"},
+		{name: "huge interval", env: map[string]string{"QUARRY_SYNC_INTERVAL_SECS": "9999999999999"}, bad: "QUARRY_SYNC_INTERVAL_SECS"},
+		{name: "huge log days", env: map[string]string{"QUARRY_SEARCH_LOG_DAYS": "106751992"}, bad: "QUARRY_SEARCH_LOG_DAYS (search.log_days) must be at most 3650"},
+		{name: "ten years of log", env: map[string]string{"QUARRY_SEARCH_LOG_DAYS": "3650"}},
+		{name: "huge github reconcile", env: map[string]string{"QUARRY_GITHUB_RECONCILE_HOURS": "9999999999999"}, bad: "QUARRY_GITHUB_RECONCILE_HOURS"},
+		{name: "huge intercom reconcile", env: map[string]string{"QUARRY_INTERCOM_RECONCILE_HOURS": "8761"}, bad: "QUARRY_INTERCOM_RECONCILE_HOURS"},
 		{name: "assist url", env: map[string]string{"QUARRY_ASSIST_URL": "localhost:8080", "QUARRY_ASSIST_MODEL": "m"}, bad: "QUARRY_ASSIST_URL (assist.url) must be an http(s) URL"},
 	} {
 		t.Run(c.name, func(t *testing.T) {

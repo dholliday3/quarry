@@ -29,6 +29,17 @@ A `QUARRY_*` variable that is not a setting only logs a warning, because
 the environment is shared with other software; check the spelling if you
 see one.
 
+Times have upper bounds too, far past any sensible value, so a huge number
+cannot overflow into a negative time: timeouts (`*_timeout_secs`) and
+`server.shutdown_grace_secs` at most 86400 (a day); cache and reader times
+(`*_ttl_secs`) and `sync.interval_secs` at most 315360000 (10 years);
+`search.log_days` at most 3650; `reconcile_hours` at most 8760 (a year).
+A setting outside its bounds stops the server with a message naming it.
+A file containing more than one YAML document (a `---` line between two)
+is refused too, as the second would be ignored. A file that is not valid
+YAML is reported by line only: the parser's own message can quote a value,
+which might be a secret.
+
 ## Secrets
 
 The admin token, the master key and the embeddings, assist and rerank keys
@@ -186,7 +197,7 @@ setting (such as `reconcile_hours`), the source's own value wins.
 | `connectors.http_timeout_secs` | `QUARRY_CONNECTORS_HTTP_TIMEOUT_SECS` | `120` | Time allowed for one request to a source's API. | |
 | `connectors.files.root` | `QUARRY_FILES_ROOT` | (none) | Folder that `files` sources must live under; unset disables them. | |
 | `connectors.files.default_acl` | `QUARRY_FILES_DEFAULT_ACL` | (none) | Who may read the files of a `files` source that sets no `acl` (a list in the file; comma-separated in the variable). Unset, such a source is refused: each must say who may read its folder. Setting it, for example to `["public"]`, shares every such folder that widely. | **opt-in** |
-| `connectors.github.reconcile_hours` | `QUARRY_GITHUB_RECONCILE_HOURS` | `6` | How often a GitHub source lists every issue and pull request to remove deleted ones (0: every run). A source's `reconcile_hours` overrides it. | |
+| `connectors.github.reconcile_hours` | `QUARRY_GITHUB_RECONCILE_HOURS` | `6` | How often a GitHub source lists every issue and pull request to remove deleted ones (0: every run, at most 8760). A source's `reconcile_hours` overrides it. | |
 | `connectors.intercom.conversation_access` | `QUARRY_INTERCOM_CONVERSATION_ACCESS` | `assigned` | Who may read an Intercom conversation, for sources that do not set `conversation_access`: `assigned` limits it to the team and teammate it is assigned to (unassigned ones stay with every teammate); `workspace` lets every teammate read every conversation. A source's own setting wins; a source that sets `workspace` is warned about whenever it is made, changed or synced. | **opt-in** (`workspace`) |
 | `connectors.intercom.reconcile_hours` | `QUARRY_INTERCOM_RECONCILE_HOURS` | `24` | How often an Intercom source lists every conversation to remove deleted ones (0: every run, at most 8760). A source's `reconcile_hours` overrides it. | |
 
