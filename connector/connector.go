@@ -124,8 +124,8 @@ type Env struct {
 	// StoredConfig says the config was accepted when its source was made
 	// and is now read again for a sync or a live read. Env.DecodeConfig
 	// then logs unknown keys and ignores them instead of refusing them: a
-	// source's config cannot be edited, so a stray key stored before keys
-	// were checked must not stop the source for good.
+	// stray key stored before keys were checked must not stop a source
+	// until an admin edits its config (PATCH /v1/sources/{id}).
 	StoredConfig bool
 }
 

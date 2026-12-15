@@ -81,7 +81,7 @@ func TestUnknownRoutesAnswerJSON(t *testing.T) {
 		{"GET", "/nope", 404, "not_found", ""},
 		{"GET", "/v1/nope", 404, "not_found", ""},
 		{"GET", "/v1/search", 405, "method_not_allowed", "POST"},
-		{"PATCH", "/v1/sources/x", 405, "method_not_allowed", "DELETE"},
+		{"PUT", "/v1/sources/x", 405, "method_not_allowed", "DELETE"},
 		{"POST", "/healthz", 405, "method_not_allowed", "GET"},
 	} {
 		r := en.do(c.method, c.path, en.admin, nil, nil)

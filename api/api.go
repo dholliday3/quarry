@@ -181,6 +181,7 @@ func New(d Deps) *Server {
 	s.route(mux, "GET /v1/documents/{id}", all, s.getDocument)
 	s.route(mux, "GET /v1/sources", all, s.listSources)
 	s.route(mux, "POST /v1/sources", admin, s.createSource)
+	s.route(mux, "PATCH /v1/sources/{id}", admin, s.updateSource)
 	s.route(mux, "DELETE /v1/sources/{id}", admin, s.deleteSource)
 	s.route(mux, "POST /v1/sources/{id}/sync", admin, s.syncSource)
 	s.routeWith(mux, "POST /v1/sources/{id}/documents", []model.TokenKind{model.Admin, model.Connector}, s.MaxBody, pushTimeout, s.push)

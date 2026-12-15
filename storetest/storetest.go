@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -54,6 +55,7 @@ func Run(t *testing.T, f Factory) {
 		{"QueryTextIsNotSyntax", queryTextIsNotSyntax},
 		{"FetchHidesWhatYouCannotSee", fetchHides},
 		{"StaleFenceIsRefused", staleFence},
+		{"UpdatingASourceStartsItOver", updatingASource},
 		{"WriteAfterEndSyncIsFenced", writeAfterEndSync},
 		{"SetACLStaysInTenant", setACLStaysInTenant},
 		{"Records", records},
@@ -563,6 +565,62 @@ func staleFence(t *testing.T, e *engine.Engine) {
 	got, _ := e.Store.GetSource(ctx, Tenant, src.ID)
 	if got.LastError != "boom" || got.Syncing || got.LastSyncAt == nil {
 		t.Fatalf("source after a failed run: %+v", got)
+	}
+}
+
+// updatingASource: a new config clears the cursor, takes the lease from a
+// run under way and asks for a run; a rename alone keeps the cursor.
+func updatingASource(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src, err := e.Store.CreateSource(ctx, model.Source{TenantID: Tenant, Kind: "files", Name: "files", Config: json.RawMessage(`{"path": "a"}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := source(t, e, "other")
+	f, _, err := e.Store.BeginSync(ctx, src.ID, "a", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Store.SaveCursor(ctx, f, "c1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Store.EndSync(ctx, f, nil); err != nil {
+		t.Fatal(err)
+	}
+	// A rename alone keeps the cursor and asks for nothing.
+	got, err := e.Store.UpdateSource(ctx, Tenant, src.ID, "renamed", src.Config, false)
+	if err != nil || got.Name != "renamed" || got.Cursor != "c1" || got.SyncRequested {
+		t.Fatalf("rename: %+v %v", got, err)
+	}
+	// A run is under way when the config changes.
+	f, _, err = e.Store.BeginSync(ctx, src.ID, "a", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = e.Store.UpdateSource(ctx, Tenant, src.ID, "renamed", json.RawMessage(`{"path": "b"}`), true)
+	if err != nil || !strings.Contains(string(got.Config), `"b"`) || got.Cursor != "" || !got.SyncRequested || got.Syncing {
+		t.Fatalf("new config: %+v %v", got, err)
+	}
+	if err := e.Store.SaveCursor(ctx, f, "old"); !errors.Is(err, store.ErrFenced) {
+		t.Fatalf("the earlier run saved its cursor over the cleared one: %v", err)
+	}
+	if _, err := e.Apply(ctx, f, Tenant, src.ID, []connector.Event{doc("1", "Old config", "x", acl.Public)}); !errors.Is(err, store.ErrFenced) {
+		t.Fatalf("the earlier run's write: %v", err)
+	}
+	e.Store.EndSync(ctx, f, nil) // the earlier run ends; it must not clear the request
+	f2, cursor, err := e.Store.BeginSync(ctx, src.ID, "b", time.Minute)
+	if err != nil || cursor != "" {
+		t.Fatalf("the next run: %v, cursor %q", err, cursor)
+	}
+	e.Store.EndSync(ctx, f2, nil)
+	if _, err := e.Store.UpdateSource(ctx, Tenant, src.ID, other.Name, src.Config, false); !errors.Is(err, store.ErrConflict) {
+		t.Errorf("a taken name: %v", err)
+	}
+	if _, err := e.Store.UpdateSource(ctx, Tenant, "src_missing", "x", src.Config, true); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("a missing source: %v", err)
+	}
+	if _, err := e.Store.UpdateSource(ctx, "elsewhere", src.ID, "x", src.Config, true); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("another tenant's source: %v", err)
 	}
 }
 

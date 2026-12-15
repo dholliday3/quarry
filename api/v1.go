@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -268,24 +269,12 @@ func (s *server) createSource(w http.ResponseWriter, r *http.Request, c *caller)
 	default:
 		return badRequest("content_mode must be full or index_only")
 	}
-	cfg := body.Config
-	if len(cfg) == 0 || string(cfg) == "null" {
-		cfg = json.RawMessage("{}")
-	}
-	var tree map[string]any
-	if err := json.Unmarshal(cfg, &tree); err != nil || tree == nil {
-		return badRequest("config must be a JSON object")
-	}
 	if mode == model.IndexOnly && body.Kind == "push" {
 		return badRequest("push sources cannot be index_only: Quarry cannot read their items back")
 	}
-
-	conn, err := s.validateConfig(r.Context(), c.tenant, body.Kind, tree)
+	cfg, err := s.checkConfig(r.Context(), c.tenant, body.Kind, mode, body.Config)
 	if err != nil {
 		return err
-	}
-	if _, ok := conn.(connector.Fetcher); mode == model.IndexOnly && !ok {
-		return badRequest("%s sources cannot be index_only: they cannot read an item back from the source", body.Kind)
 	}
 	src, err := s.Engine.Store.CreateSource(r.Context(), model.Source{TenantID: c.tenant, Kind: body.Kind, Name: body.Name, Config: cfg, ContentMode: mode})
 	if errors.Is(err, store.ErrConflict) {
@@ -296,6 +285,105 @@ func (s *server) createSource(w http.ResponseWriter, r *http.Request, c *caller)
 	}
 	writeJSON(w, http.StatusCreated, viewSource(src, true, 0))
 	return nil
+}
+
+// checkConfig checks a source config given over the API, as strictly for
+// a change as for a new source, and returns it ({} for none).
+func (s *server) checkConfig(ctx context.Context, tenant, kind string, mode model.ContentMode, cfg json.RawMessage) (json.RawMessage, error) {
+	if len(cfg) == 0 || string(cfg) == "null" {
+		cfg = json.RawMessage("{}")
+	}
+	var tree map[string]any
+	if err := json.Unmarshal(cfg, &tree); err != nil || tree == nil {
+		return nil, badRequest("config must be a JSON object")
+	}
+	conn, err := s.validateConfig(ctx, tenant, kind, tree)
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := conn.(connector.Fetcher); mode == model.IndexOnly && !ok {
+		return nil, badRequest("%s sources cannot be index_only: they cannot read an item back from the source", kind)
+	}
+	return cfg, nil
+}
+
+type updateSourceBody struct {
+	Name   *string         `json:"name"`
+	Config json.RawMessage `json:"config"`
+}
+
+// updateSource is PATCH /v1/sources/{id}: a new config, a new name, or
+// both. A config is checked as strictly as a new source's and replaces
+// the old one whole. A changed config starts the source over: its cursor
+// is cleared, so the next run reads everything again and a permission
+// change reaches every document, and a run is requested now.
+func (s *server) updateSource(w http.ResponseWriter, r *http.Request, c *caller) error {
+	var body updateSourceBody
+	if err := decode(r, &body, true); err != nil {
+		return err
+	}
+	src, err := s.getSource(r.Context(), c.tenant, r.PathValue("id"))
+	if err != nil {
+		return err
+	}
+	if body.Name == nil && body.Config == nil {
+		return badRequest("give a name, a config or both")
+	}
+	name := src.Name
+	if body.Name != nil {
+		if name = strings.TrimSpace(*body.Name); name == "" || len(name) > 200 {
+			return badRequest("name is required, up to 200 characters")
+		}
+	}
+	cfg := src.Config
+	if body.Config != nil {
+		if cfg, err = s.checkConfig(r.Context(), c.tenant, src.Kind, src.ContentMode, body.Config); err != nil {
+			return err
+		}
+	}
+	changed := !sameJSON(cfg, src.Config)
+	// Push sources have no cursor and no runs: their config only says
+	// which group namespaces they may define.
+	resync := changed && src.Kind != "push"
+	if resync && !s.work.start() {
+		return newError(http.StatusServiceUnavailable, "shutting_down", "the server is shutting down")
+	}
+	updated, err := s.Engine.Store.UpdateSource(r.Context(), c.tenant, src.ID, name, cfg, resync)
+	if err != nil {
+		if resync {
+			s.work.done()
+		}
+		switch {
+		case errors.Is(err, store.ErrConflict):
+			return newError(http.StatusConflict, "conflict", "a source with that name exists")
+		case errors.Is(err, store.ErrNotFound):
+			return notFound("source")
+		}
+		return err
+	}
+	if resync {
+		s.Log.Info("source config changed; it reads everything again", "source", updated.ID)
+		go func() {
+			defer s.work.done()
+			s.runSync(updated)
+		}()
+	}
+	counts, err := s.Engine.Store.DocumentCounts(r.Context(), c.tenant)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, viewSource(updated, true, counts[updated.ID]))
+	return nil
+}
+
+// sameJSON says whether two JSON documents hold the same values, whatever
+// their key order and spacing (Postgres keeps configs normalised).
+func sameJSON(a, b json.RawMessage) bool {
+	var x, y any
+	if json.Unmarshal(a, &x) != nil || json.Unmarshal(b, &y) != nil {
+		return false
+	}
+	return reflect.DeepEqual(x, y)
 }
 
 // validateConfig builds the connector a config describes, with its

@@ -46,6 +46,33 @@ func (s *Store) CreateSource(ctx context.Context, src model.Source) (model.Sourc
 	return s.GetSource(ctx, src.TenantID, src.ID)
 }
 
+// UpdateSource replaces a source's name and config, and with resync
+// starts it over; see Backend.
+func (s *Store) UpdateSource(ctx context.Context, tenantID, id, name string, config json.RawMessage, resync bool) (model.Source, error) {
+	if len(config) == 0 {
+		config = json.RawMessage("{}")
+	}
+	tag, err := s.Pool.Exec(ctx, `UPDATE sources SET name = $3, config = $4,
+			cursor = CASE WHEN $5 THEN '' ELSE cursor END,
+			lease_run = CASE WHEN $5 THEN lease_run + 1 ELSE lease_run END,
+			lease_until = CASE WHEN $5 THEN NULL ELSE lease_until END,
+			lease_holder = CASE WHEN $5 THEN '' ELSE lease_holder END,
+			sync_requested_at = CASE WHEN $5 AND kind <> 'push' THEN COALESCE(sync_requested_at, now()) ELSE sync_requested_at END,
+			failures = CASE WHEN $5 THEN 0 ELSE failures END,
+			failed_at = CASE WHEN $5 THEN NULL ELSE failed_at END
+		WHERE tenant_id = $1 AND id = $2`, tenantID, id, name, []byte(config), resync)
+	if isUnique(err) {
+		return model.Source{}, ErrConflict
+	}
+	if err != nil {
+		return model.Source{}, err
+	}
+	if tag.RowsAffected() == 0 {
+		return model.Source{}, ErrNotFound
+	}
+	return s.GetSource(ctx, tenantID, id)
+}
+
 // ErrConflict is returned when a name is already taken.
 var ErrConflict = errorString("already exists")
 

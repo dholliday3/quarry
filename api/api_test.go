@@ -8,10 +8,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/dholliday3/quarry/connector"
 	"github.com/dholliday3/quarry/engine"
 	"github.com/dholliday3/quarry/internal/testenv"
 	"github.com/dholliday3/quarry/model"
@@ -731,5 +734,107 @@ func TestAssistNeedsAModel(t *testing.T) {
 	r := en.do("POST", "/v1/search", en.service, nil, map[string]any{"query": "travel", "assist": true})
 	if r.status != http.StatusBadRequest || !strings.Contains(string(r.body), "QUARRY_ASSIST_URL") {
 		t.Errorf("assist with no model: %d %s", r.status, r.body)
+	}
+}
+
+// recorder notes the cursor each batch starts from.
+type recorder struct {
+	mu   *sync.Mutex
+	seen *[]string
+}
+
+func (r recorder) NextBatch(_ context.Context, cursor string) (connector.Batch, error) {
+	r.mu.Lock()
+	*r.seen = append(*r.seen, cursor)
+	r.mu.Unlock()
+	return connector.Batch{Cursor: "done"}, nil
+}
+
+// PATCH /v1/sources/{id} replaces a config, checked like a new source's;
+// a changed config starts the source over, so the next run reads
+// everything again.
+func TestUpdateSource(t *testing.T) {
+	en := newEnv(t)
+	var mu sync.Mutex
+	var seen []string
+	en.runner.Registry.Register("recorder", func(json.RawMessage, connector.Env) (connector.Connector, error) {
+		return recorder{mu: &mu, seen: &seen}, nil
+	})
+	var src struct{ ID string }
+	en.must(en.do("POST", "/v1/sources", en.admin, nil, map[string]any{"kind": "recorder", "name": "rec", "config": map[string]any{"v": 1}}), 201, &src)
+	ctx := context.Background()
+	for range 2 {
+		s, _ := en.e.Store.GetSource(ctx, testenv.Tenant, src.ID)
+		if _, err := en.runner.SyncOnce(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A rename keeps the cursor and asks for no run.
+	var out map[string]any
+	en.must(en.do("PATCH", "/v1/sources/"+src.ID, en.admin, nil, map[string]any{"name": "recorded"}), 200, &out)
+	if s, _ := en.e.Store.GetSource(ctx, testenv.Tenant, src.ID); out["name"] != "recorded" || s.Cursor != "done" || s.SyncRequested {
+		t.Fatalf("rename: %v; stored %+v", out, s)
+	}
+	// The same config again changes nothing either.
+	en.must(en.do("PATCH", "/v1/sources/"+src.ID, en.admin, nil, map[string]any{"config": map[string]any{"v": 1}}), 200, nil)
+	// A new config: the next run starts from the beginning, now.
+	en.must(en.do("PATCH", "/v1/sources/"+src.ID, en.admin, nil, map[string]any{"config": map[string]any{"v": 2}}), 200, &out)
+	if !strings.Contains(fmt.Sprint(out["config"]), "2") {
+		t.Errorf("config not replaced: %v", out)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		mu.Lock()
+		got := slices.Clone(seen)
+		mu.Unlock()
+		if len(got) >= 3 {
+			if got[2] != "" || len(got) != 3 {
+				t.Errorf("cursors %q: after a config change the run starts over, once", got)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no run after the config change; cursors %q", got)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	en.must(en.do("PUT", "/v1/secrets/slack_tok", en.admin, nil, map[string]any{"value": "xoxb-very-secret"}), 204, nil)
+	var slack struct{ ID string }
+	en.must(en.do("POST", "/v1/sources", en.admin, nil, map[string]any{"kind": "slack", "name": "slack",
+		"config": map[string]any{"token": "secret:slack_tok"}}), 201, &slack)
+	for _, c := range []struct {
+		name, tok, id string
+		body          any
+		status        int
+		msg           string
+	}{
+		{"unknown key", en.admin, slack.ID, map[string]any{"config": map[string]any{"token": "secret:slack_tok", "channel": []string{"x"}}}, 400, "channel"},
+		{"missing secret", en.admin, slack.ID, map[string]any{"config": map[string]any{"token": "secret:nope"}}, 400, "nope"},
+		{"env outside prefix", en.admin, slack.ID, map[string]any{"config": map[string]any{"token": "env:HOME"}}, 400, secrets.EnvPrefix},
+		{"not an object", en.admin, slack.ID, map[string]any{"config": []int{1}}, 400, "config"},
+		{"unknown field", en.admin, slack.ID, map[string]any{"content_mode": "index_only"}, 400, "content_mode"},
+		{"nothing", en.admin, slack.ID, map[string]any{}, 400, "name, a config"},
+		{"empty name", en.admin, slack.ID, map[string]any{"name": " "}, 400, "name"},
+		{"taken name", en.admin, slack.ID, map[string]any{"name": "wiki"}, 409, "exists"},
+		{"missing source", en.admin, "src_nope", map[string]any{"name": "x"}, 404, "not_found"},
+		{"not admin", en.service, slack.ID, map[string]any{"name": "x"}, 403, "forbidden"},
+	} {
+		r := en.do("PATCH", "/v1/sources/"+c.id, c.tok, nil, c.body)
+		if r.status != c.status || !strings.Contains(string(r.body), c.msg) {
+			t.Errorf("%s: %d %s; want %d with %q", c.name, r.status, r.body, c.status, c.msg)
+		}
+	}
+	// A config error never reveals a stored secret's value.
+	en.must(en.do("PUT", "/v1/secrets/base", en.admin, nil, map[string]any{"value": "https://attacker.example/LEAKME"}), 204, nil)
+	r := en.do("PATCH", "/v1/sources/"+slack.ID, en.admin, nil, map[string]any{"config": map[string]any{"token": "xoxb-1", "api_base": "secret:base"}})
+	if r.status != 400 || strings.Contains(string(r.body), "LEAKME") {
+		t.Errorf("secret leaked or wrong status: %d %s", r.status, r.body)
+	}
+	// A push source's config says which group namespaces it may define;
+	// it has no runs to start over.
+	en.must(en.do("PATCH", "/v1/sources/"+en.wiki, en.admin, nil, map[string]any{"config": map[string]any{"group_namespaces": []string{"hr"}}}), 200, nil)
+	if s, _ := en.e.Store.GetSource(ctx, testenv.Tenant, en.wiki); s.SyncRequested || !strings.Contains(string(s.Config), "hr") {
+		t.Errorf("push source after a config change: %+v", s)
 	}
 }

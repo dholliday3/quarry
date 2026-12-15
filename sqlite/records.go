@@ -230,6 +230,34 @@ func (db *DB) sources(ctx context.Context, query string, args ...any) ([]model.S
 	return out, rows.Err()
 }
 
+// UpdateSource replaces a source's name and config, and with resync
+// starts it over; see store.Backend.
+func (db *DB) UpdateSource(ctx context.Context, tenantID, id, name string, config json.RawMessage, resync bool) (model.Source, error) {
+	if len(config) == 0 {
+		config = json.RawMessage("{}")
+	}
+	r := 0
+	if resync {
+		r = 1
+	}
+	err := affected(db.plain(ctx, `UPDATE sources SET name = ?3, config = ?4,
+			cursor = CASE WHEN ?5 THEN '' ELSE cursor END,
+			lease_run = CASE WHEN ?5 THEN lease_run + 1 ELSE lease_run END,
+			lease_until = CASE WHEN ?5 THEN NULL ELSE lease_until END,
+			lease_holder = CASE WHEN ?5 THEN '' ELSE lease_holder END,
+			sync_requested_at = CASE WHEN ?5 AND kind <> 'push' THEN COALESCE(sync_requested_at, ?6) ELSE sync_requested_at END,
+			failures = CASE WHEN ?5 THEN 0 ELSE failures END,
+			failed_at = CASE WHEN ?5 THEN NULL ELSE failed_at END
+		WHERE tenant_id = ?1 AND id = ?2`, tenantID, id, name, string(config), r, nowMS()))
+	if isUnique(err) {
+		return model.Source{}, store.ErrConflict
+	}
+	if err != nil {
+		return model.Source{}, err
+	}
+	return db.GetSource(ctx, tenantID, id)
+}
+
 // DeleteSource removes a source and everything it brought in. Its documents
 // go a chunk per transaction, so other writes go on between them; each takes
 // its passages with it (the foreign key's cascade, and the trigger for their
