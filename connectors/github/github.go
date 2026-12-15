@@ -638,7 +638,7 @@ func (c *Connector) listed(ctx context.Context, st *cursorState, repo runRepo, k
 	since := st.Since[key]
 	var events []connector.Event
 	if st.Full {
-		more, err := c.verify(ctx, st, repo, key)
+		more, complete, err := c.verify(ctx, st, repo, key)
 		if err != nil {
 			return nil, err
 		}
@@ -647,10 +647,12 @@ func (c *Connector) listed(ctx context.Context, st *cursorState, repo runRepo, k
 		st.Seen.each(func(n int) { keep = append(keep, ExternalID(c.owner, repo.Name, n)) })
 		events = append(events, connector.RetainRange{From: key + "#", To: key + "$", Keep: keep})
 		st.Known[key] = st.Listed
-		if st.From > since {
+		if complete && st.From > since {
 			// Everything updated before this listing began was read, so
 			// the next run starts from then. Not from Newest: an issue
-			// updated meanwhile on a page already read is not in it.
+			// updated meanwhile on a page already read is not in it. When
+			// some unlisted issues were left unread, Since stays: the next
+			// normal run then still reads their updates.
 			st.Since[key] = st.From
 		}
 	} else if st.Newest > since {
@@ -666,15 +668,15 @@ func (c *Connector) listed(ctx context.Context, st *cursorState, repo runRepo, k
 
 // verify reads, one by one, issues that may be indexed but were not listed:
 // a listing paged while issues were deleted can skip a live one, and only a
-// direct read tells them apart. Live ones are kept and re-read.
-func (c *Connector) verify(ctx context.Context, st *cursorState, repo runRepo, key string) ([]connector.Event, error) {
+// direct read tells them apart. Live ones are kept and re-read. complete is
+// false when more than maxVerify were missing, so some were kept unread.
+func (c *Connector) verify(ctx context.Context, st *cursorState, repo runRepo, key string) (events []connector.Event, complete bool, err error) {
 	var missing []int
 	st.Known[key].each(func(n int) {
 		if !st.Listed.has(n) {
 			missing = append(missing, n)
 		}
 	})
-	var events []connector.Event
 	for i, n := range missing {
 		if i >= maxVerify {
 			// Kept until a later reconciling run reads them.
@@ -684,7 +686,7 @@ func (c *Connector) verify(ctx context.Context, st *cursorState, repo runRepo, k
 		}
 		is, err := c.issue(ctx, repo, n)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if is == nil {
 			continue // deleted or transferred
@@ -696,14 +698,15 @@ func (c *Connector) verify(ctx context.Context, st *cursorState, repo runRepo, k
 		st.Seen.add(n)
 		doc, err := c.document(ctx, repo, is)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		events = append(events, connector.Upsert{Doc: doc})
 	}
 	if len(missing) > maxVerify {
 		c.log.Info("github: some unlisted issues are left for the next reconciling run", "repo", key, "issues", len(missing)-maxVerify)
+		return events, false, nil
 	}
-	return events, nil
+	return events, true, nil
 }
 
 // issue reads one issue or pull request of a repository; nil when it is

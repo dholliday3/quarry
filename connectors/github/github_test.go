@@ -329,3 +329,42 @@ func TestReconcilingRunAdvancesSince(t *testing.T) {
 		}
 	}
 }
+
+// A reconciling run that leaves some unlisted issues unread keeps Since
+// where it was: the next normal run must still read those issues' updates.
+func TestReconcilingRunWithUnreadIssuesKeepsSince(t *testing.T) {
+	base := time.Now().Unix() - 3600
+	m := newWorld(base)
+	f := newFake(t, m.get)
+	c := f.connector(t, map[string]any{"repos": []string{"api"}, "reconcile_hours": 24})
+	sink := conformance.NewSink()
+	_, cur := runAll(t, c, sink, "")
+	var st cursorState
+	if err := json.Unmarshal([]byte(cur), &st); err != nil {
+		t.Fatal(err)
+	}
+	old := "2020-01-01T00:00:00Z"
+	for key := range st.Since {
+		st.Since[key] = old
+		// More issues the connector knew of than a run reads one by one;
+		// none of them is listed.
+		for n := 1000; n <= 1000+maxVerify; n++ {
+			st.known(key, n)
+		}
+	}
+	st.LastFull = 0 // the next run reconciles
+	b, _ := json.Marshal(st)
+	_, cur = runAll(t, c, sink, string(b))
+	st = cursorState{}
+	if err := json.Unmarshal([]byte(cur), &st); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Since) == 0 {
+		t.Fatal("no repository in the cursor")
+	}
+	for key, since := range st.Since {
+		if since != old {
+			t.Errorf("%s: a reconciling run with unread issues moved Since to %s", key, since)
+		}
+	}
+}
