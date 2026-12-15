@@ -211,12 +211,24 @@ how fast a deletion shows against what a listing costs:
 - **Intercom, 24 hours.** Conversations are listed by creation time, 150 to
   a page, with no bodies; a daily listing keeps well inside Intercom's rate
   limit for large workspaces. Articles are few and are listed every run.
-- **Google Drive, 24 hours.** The listing asks `files.list` for ids and
-  permissions only, up to 1,000 files a page, so it costs little quota;
-  its point is permissions (files a person lost with a shared drive, or
-  files only a removed user could see), which should not stay stale long.
-  Files whose permissions the listing cannot show cost one more call each,
-  as they do in the first crawl.
+- **Google Drive, 24 hours.** Its point is permissions (files a person
+  lost with a shared drive, or files only a removed user could see), which
+  should not stay stale long. The listing itself is slim: `files.list` for
+  ids and permissions only, up to 1,000 files a page, over each crawled
+  user's own files and each shared drive once, plus one `drives.list` per
+  user and one permissions read per shared drive. What it is not is cheap
+  per file in every domain: a file whose permissions the listing doesn't
+  show, because the user who listed it may not share it (a file shared
+  with them to view), costs one `permissions.list` call, read as its
+  owner; so does a shared drive item with a permission of its own. Items
+  that only inherit their shared drive's permissions cost nothing more. A
+  domain where most files are shared to view therefore spends about one
+  call per such file per prune, 100,000 calls for 100,000 files, which
+  takes minutes to the better part of an hour against Drive's quotas. The
+  prune runs to its end in one run (what it listed is held in memory, so a
+  restart starts it over), and the source's Changes wait until it ends.
+  Raise `prune_hours` for a large domain where that matters more than how
+  soon permissions lost with a shared drive are seen.
 - **Slack, 168 hours (a week, Onyx's default).** Slack has no slim listing:
   `conversations.history` returns whole messages and is rate-limited
   (Tier 3, about 50 calls a minute), and a prune reads every channel back

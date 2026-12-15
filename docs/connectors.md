@@ -331,18 +331,42 @@ Per connector:
   upgrading reads again every old thread that has replies, since when each
   was last read is not known.
 - **Google Drive.** After a run's crawls and Changes, a due prune lists
-  every crawled user's files with `files.list`, asking only for ids, owners
-  and permissions (up to 1,000 a page). Each file's ACL is sent with
-  `SetACL`, so no content is downloaded or embedded again, and a changed
-  ACL applies at once. A file whose permissions the listing doesn't show
-  costs one `permissions.list` call, as in a crawl. When every user's
+  every file again with `files.list`, asking only for ids, owners and
+  permissions (up to 1,000 a page): first each crawled user's own files
+  (`corpora=user`: My Drive and what is shared with them), then each shared
+  drive they are members of, once, as a member who manages it when one is
+  crawled (`corpora=drive`; the drives come from `drives.list` as each
+  user). It never uses `corpora=allDrives`, which may answer with only part
+  of the files and `incompleteSearch`; every listing, crawl or prune, asks
+  for `incompleteSearch`, and one that reports it counts as failed. Each
+  file's ACL is sent with `SetACL`, so no content is downloaded or embedded
+  again, and a changed ACL applies at once. A shared drive item that only
+  inherits the drive's permissions (all of them, or some, as in a folder
+  with limited access) takes them from the drive's, read once per prune;
+  a file whose permissions the listing doesn't show otherwise costs one
+  `permissions.list` call (as its owner, for a My Drive file). When every
   listing has ended, `Retain` keeps the union of what they listed. A
-  listing that fails for any one user removes nothing, since a file only
-  that user could open would look deleted; the prune is tried again within
-  the hour. The union is kept in memory for the run, not in the cursor, so
-  a prune interrupted by a restart starts over. A new source, or one whose
-  config changed, prunes right after its first crawl, so files only a
-  user no longer listed could see go at once.
+  failure anywhere (a page, a user's `drives.list`, a shared drive's
+  listing) removes nothing, since a file only that scope holds would look
+  deleted; the prune is tried again within the hour. The union is kept in
+  memory, not in the cursor, so a prune runs to its end within one run,
+  holding the source's Changes until it ends, and a prune interrupted by a
+  restart starts over ([settings](settings.md#connectors) says what it
+  costs). A new source, or one whose config changed, prunes right after
+  its first crawl, so files only a user no longer listed could see go at
+  once. A shared drive is listed as one member, so a folder with limited
+  access that this member cannot open, but another crawled member can,
+  would look deleted, and its files would come back only with their next
+  change. Managers are the members most likely to see every folder, which
+  is why a manager lists the drive when one is crawled; a domain that
+  limits folders in shared drives should crawl a manager of each.
+
+  A file whose permissions nobody can read (its owner is outside the
+  domain, and the users who see it may not share it) is open to the
+  crawled users named in its permission ids, else to its owner. That
+  depends on the file alone, so the crawl, the Changes feed and a prune
+  give it the same ACL whichever user read it. A crawled user who sees it
+  only through a group is not named there, and so does not find it.
 - **GitHub.** A prune lists every issue by creation time, reading in full
   only those updated since the last run. A repository whose listing fails
   part way is left as it is and named in `last_prune_error`; one that keeps

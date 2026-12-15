@@ -179,11 +179,11 @@ func TestDrivePruneStartsOverAfterARestart(t *testing.T) {
 			t.Fatal(err)
 		}
 		cur = b.Cursor
-		if p := readCursor(t, cur); len(p.PrunePending) == 1 {
+		if p := readCursor(t, cur); len(p.PruneScopes) == 1 {
 			break
 		}
 	}
-	if p := readCursor(t, cur); p.PruneID == "" || len(p.PrunePending) != 1 || s.Doc("drive", "f-roadmap") == nil {
+	if p := readCursor(t, cur); p.PruneID == "" || len(p.PruneScopes) != 1 || s.Doc("drive", "f-roadmap") == nil {
 		t.Fatalf("not part way: %+v", p)
 	}
 	before := fake.count("prune ana@acme.com")
@@ -316,5 +316,222 @@ func TestGroupsListingErrorChangesNothing(t *testing.T) {
 	}
 	if _, ok := s.Groups["groups"]["group:google:eng@acme.com"]; ok {
 		t.Error("an emptied group keeps its members after a whole listing")
+	}
+}
+
+// sharedDriveWorld is driveWorld with a shared drive, eng, whose members
+// are ana and ben (ben manages it). Its files have no owner: spec only
+// inherits the drive's permissions (and, as ana opened it, is among her
+// own files too), secret is in a folder limited to ben, and extra is also
+// shared with carl, a permission of its own.
+func sharedDriveWorld() *gWorld {
+	w := driveWorld()
+	drivePerms := []map[string]any{perm("user", "ana@acme.com"), perm("user", "ben@acme.com"), perm("group", "eng@acme.com")}
+	w.Drives = []*gDrive{{ID: "d-eng", Members: []string{"ana@acme.com", "ben@acme.com"}, Managers: []string{"ben@acme.com"}, Perms: drivePerms}}
+	w.Files = append(w.Files,
+		&gFile{ID: "f-spec", Name: "Spec", Mime: "text/plain", Drive: "d-eng", Perms: drivePerms, VisibleTo: []string{"ana@acme.com"},
+			Content: []byte("the spec of the heron")},
+		&gFile{ID: "f-secret", Name: "Secret", Mime: "text/plain", Drive: "d-eng", Perms: drivePerms[1:2], Content: []byte("the secret egret")},
+		&gFile{ID: "f-extra", Name: "Extra", Mime: "text/plain", Drive: "d-eng",
+			Perms: append(append([]map[string]any{}, drivePerms...), perm("user", "carl@acme.com")), Content: []byte("the extra ibis")},
+	)
+	return w
+}
+
+// A prune lists each user's own files and each shared drive once, never
+// with corpora=allDrives, whose answer may be incomplete. Drive reporting
+// an incomplete search fails the listing, removing nothing.
+func TestDrivePruneNeverTrustsAnIncompleteSearch(t *testing.T) {
+	for _, everywhere := range []bool{false, true} {
+		t.Run(map[bool]string{false: "allDrives only", true: "every listing"}[everywhere], func(t *testing.T) {
+			w := sharedDriveWorld()
+			fake := newFakeGoogle(t, func() *gWorld { return w })
+			d := fake.drive(t, map[string]any{"users": []string{"ana@acme.com", "ben@acme.com"}})
+			s := conformance.NewSink()
+			_, cur, _ := s.Run(t, d, "drive", "")
+			if s.Count() != 7 {
+				t.Fatalf("%d documents", s.Count())
+			}
+			fake.mu.Lock()
+			w.Files = w.Files[1:] // f-roadmap deleted, with no change seen
+			fake.mu.Unlock()
+			// As Drive does when a user has many shared drives: an allDrives
+			// listing leaves their items out and says so.
+			fake.incomplete = func(who string, r *http.Request) bool {
+				return r.URL.Query().Get("corpora") == "allDrives" || (everywhere && pruneListing(r))
+			}
+			later(d, 25*time.Hour)
+			_, cur, _ = s.Run(t, d, "drive", cur)
+			for _, id := range []string{"f-spec", "f-secret", "f-extra"} {
+				if s.Doc("drive", id) == nil {
+					t.Errorf("shared drive file %s was removed", id)
+				}
+			}
+			p := readCursor(t, cur)
+			if everywhere {
+				if s.Doc("drive", "f-roadmap") == nil || !strings.Contains(p.Prune.Error, "incomplete") || !p.Prune.Aborted {
+					t.Errorf("an incomplete listing was trusted: %+v", p.Prune)
+				}
+				return
+			}
+			if s.Doc("drive", "f-roadmap") != nil || p.Prune.Error != "" || s.Count() != 6 {
+				t.Errorf("prune: %d left, %+v", s.Count(), p.Prune)
+			}
+			if n := fake.count("files.list allDrives  ana@acme.com") + fake.count("files.list allDrives  ben@acme.com"); n != 0 {
+				t.Errorf("%d listings asked for allDrives", n)
+			}
+		})
+	}
+	// A crawl told its search was incomplete fails, rather than miss files.
+	w := sharedDriveWorld()
+	fake := newFakeGoogle(t, func() *gWorld { return w })
+	fake.incomplete = func(string, *http.Request) bool { return true }
+	d := fake.drive(t, map[string]any{"users": []string{"ana@acme.com"}})
+	if _, err := d.NextBatch(context.Background(), ""); err == nil || !strings.Contains(err.Error(), "incomplete") {
+		t.Errorf("a crawl took an incomplete search: %v", err)
+	}
+}
+
+// A shared drive is listed once, as a member who manages it, and its files'
+// ACLs come from the drive's permissions: only a file with a permission of
+// its own costs a permissions call. Crawl and prune agree on every ACL.
+func TestDrivePruneListsEachSharedDriveOnce(t *testing.T) {
+	w := sharedDriveWorld()
+	fake := newFakeGoogle(t, func() *gWorld { return w })
+	d := fake.drive(t, map[string]any{"users": []string{"ana@acme.com", "ben@acme.com"}})
+	s := conformance.NewSink()
+	_, cur, _ := s.Run(t, d, "drive", "")
+	want := map[string]string{
+		"f-spec":   "group:google:eng@acme.com,user:ana@acme.com,user:ben@acme.com",
+		"f-secret": "user:ben@acme.com",
+		"f-extra":  "group:google:eng@acme.com,user:ana@acme.com,user:ben@acme.com,user:carl@acme.com",
+	}
+	check := func(when string) {
+		for id, acl := range want {
+			if doc := s.Doc("drive", id); doc == nil || joined(doc.ACL) != acl {
+				t.Errorf("%s: %s: %+v, want ACL %s", when, id, doc, acl)
+			}
+		}
+	}
+	check("after the first run")
+	perms := func(id string) int { return fake.count("drive/v3/files/" + id + "/permissions") }
+	spec, secret, extra := perms("f-spec"), perms("f-secret"), perms("f-extra")
+	listed := func(who string) int { return fake.count("files.list drive d-eng " + who) }
+	ana, ben := listed("ana@acme.com"), listed("ben@acme.com")
+
+	fake.mu.Lock()
+	w.Drives[0].Perms = w.Drives[0].Perms[:2] // eng loses the drive
+	w.file("f-spec").Perms = w.Drives[0].Perms
+	w.file("f-extra").Perms = append(append([]map[string]any{}, w.Drives[0].Perms...), perm("user", "carl@acme.com"))
+	fake.mu.Unlock()
+	want["f-spec"] = "user:ana@acme.com,user:ben@acme.com"
+	want["f-extra"] = "user:ana@acme.com,user:ben@acme.com,user:carl@acme.com"
+	later(d, 25*time.Hour)
+	s.Run(t, d, "drive", cur)
+	check("after the prune")
+	if perms("f-spec") != spec || perms("f-secret") != secret {
+		t.Errorf("the prune read the permissions of files that only inherit the drive's: %d, %d calls",
+			perms("f-spec")-spec, perms("f-secret")-secret)
+	}
+	if perms("f-extra") == extra {
+		t.Error("the prune did not read the permissions of a file with one of its own")
+	}
+	if listed("ana@acme.com") != ana || listed("ben@acme.com") != ben+1 {
+		t.Errorf("the shared drive was listed %d times as ana and %d as ben; want once, as ben who manages it",
+			listed("ana@acme.com")-ana, listed("ben@acme.com")-ben)
+	}
+}
+
+// A file whose permissions nobody can read (its owner is outside the
+// domain) gets the same ACL however it is read, by whichever user: in the
+// crawl, from the Changes feed, and in a prune.
+func TestDriveACLWithoutPermissionsIsTheSameEveryWay(t *testing.T) {
+	w := &gWorld{Seq: 1, OwnerOnlyPerms: true, Files: []*gFile{
+		{ID: "f-ext", Name: "notes.txt", Mime: "text/plain", Owner: "zed@other.com", VisibleTo: []string{"ana@acme.com", "ben@acme.com"},
+			Perms: []map[string]any{perm("anyone", "")}, Content: []byte("external notes")},
+		{ID: "f-out", Name: "out.txt", Mime: "text/plain", Owner: "zed@other.com", VisibleTo: []string{"ben@acme.com"},
+			Perms: []map[string]any{perm("anyone", "")}, Content: []byte("more notes")},
+	}}
+	fake := newFakeGoogle(t, func() *gWorld { return w })
+	d := fake.drive(t, map[string]any{"users": []string{"ana@acme.com", "ben@acme.com"}})
+	want := map[string]string{"f-ext": "user:ana@acme.com,user:ben@acme.com", "f-out": "user:ben@acme.com"}
+	s := conformance.NewSink()
+	run := func(cur string) string {
+		for more := true; more; {
+			b, err := d.NextBatch(context.Background(), cur)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, ev := range b.Events {
+				id, tokens := "", []string(nil)
+				switch e := ev.(type) {
+				case connector.Upsert:
+					id, tokens = e.Doc.ExternalID, e.Doc.ACL
+				case connector.SetACL:
+					id, tokens = e.ExternalID, e.ACL
+				}
+				if id != "" && joined(sorted(tokens)) != want[id] {
+					t.Errorf("%s sent with ACL %v, want %s", id, tokens, want[id])
+				}
+			}
+			if _, err := s.Apply("drive", b.Events); err != nil {
+				t.Fatal(err)
+			}
+			cur, more = b.Cursor, b.More
+		}
+		return cur
+	}
+	cur := run("") // both users' crawls, then a prune
+	fake.mu.Lock()
+	w.Seq++
+	w.Changes = append(w.Changes, gChange{Seq: w.Seq, FileID: "f-ext"})
+	fake.mu.Unlock()
+	later(d, 25*time.Hour)
+	run(cur) // both users' changes, then a prune
+	if fake.count("prune ana@acme.com") < 2 {
+		t.Error("the prune did not run twice")
+	}
+}
+
+// A prune that cannot list a user's shared drives, or one shared drive,
+// removes nothing: a file only that drive holds would look deleted.
+func TestDrivePruneFailingOnASharedDriveRemovesNothing(t *testing.T) {
+	for name, fail := range map[string]func(f *fakeGoogle){
+		"drives.list": func(f *fakeGoogle) {
+			f.failDrives = func(who string) int {
+				if who == "ben@acme.com" {
+					return http.StatusInternalServerError
+				}
+				return 0
+			}
+		},
+		"the drive's listing": func(f *fakeGoogle) {
+			f.failFiles = func(_ string, r *http.Request) int {
+				if pruneListing(r) && r.URL.Query().Get("driveId") == "d-eng" {
+					return http.StatusNotFound
+				}
+				return 0
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := sharedDriveWorld()
+			fake := newFakeGoogle(t, func() *gWorld { return w })
+			d := fake.drive(t, map[string]any{"users": []string{"ana@acme.com", "ben@acme.com"}})
+			s := conformance.NewSink()
+			_, cur, _ := s.Run(t, d, "drive", "")
+			fake.mu.Lock()
+			w.Files = w.Files[1:] // f-roadmap deleted, with no change seen
+			fake.mu.Unlock()
+			fail(fake)
+			later(d, 25*time.Hour)
+			_, cur, _ = s.Run(t, d, "drive", cur)
+			if s.Doc("drive", "f-roadmap") == nil || s.Count() != 7 {
+				t.Errorf("a prune that failed removed files: %d left", s.Count())
+			}
+			if p := readCursor(t, cur); !p.Prune.Aborted || p.Prune.Error == "" {
+				t.Errorf("prune state %+v", p.Prune)
+			}
+		})
 	}
 }

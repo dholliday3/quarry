@@ -201,13 +201,15 @@ side, and an existing install may notice them:
   everything at the source to remove what was deleted there and, for
   Drive, to refresh every file's permissions
   ([Deletions and pruning](docs/connectors.md#deletions-and-pruning)).
-  The first run after upgrading prunes each of them: Drive lists every
-  crawled user's files once more (ids and permissions only), and Slack
-  lists each channel's history back to `max_history_days`, dropping older
+  The first run after upgrading prunes Drive: it lists every crawled
+  user's own files and each shared drive once more (ids and permissions
+  only). Slack's channels each get their first prune at a point spread
+  over the following week, and a run spends at most 100 Slack calls on
+  prunes, so new messages keep coming in meanwhile; each first prune lists
+  the channel's history back to `max_history_days`, dropping older
   threads, and reads again every old thread that has replies, since when
-  each was last read is not known. On a large workspace that first Slack
-  prune takes a while against Slack's rate limits; later ones re-read only
-  threads changed since. `reconcile_hours` (GitHub, Intercom) is now
+  each was last read is not known. Later prunes re-read only threads
+  changed since. `reconcile_hours` (GitHub, Intercom) is now
   called `prune_hours`; the old name keeps working.
 
 A database written by a pre-release build needs no manual steps: the
