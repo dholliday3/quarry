@@ -62,8 +62,8 @@ setting.
 
 ## Upgrading
 
-Three defaults moved to the safe side; the README's
-[Upgrading](../README.md#upgrading) section says what an existing install
+Three defaults moved to the safe side; the
+[upgrading notes](upgrading.md) say what an existing install
 notices and how to keep the old behaviour: files sources need an `acl`,
 Intercom conversations default to `assigned`, and service and user tokens
 list only sources they can read in.
