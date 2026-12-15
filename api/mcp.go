@@ -184,6 +184,9 @@ func (s *server) toolSearch(ctx context.Context, c *caller, via string, args sea
 	defer cancel()
 	start := time.Now()
 	if args.Assist {
+		if ok, _ := s.assistRate.allow(c.token.ID); !ok {
+			return searchOutput{}, errors.New("too many assisted searches with this token; try again shortly")
+		}
 		results, info, err := s.Engine.AssistedSearch(ctx, c.tenant, c.principal, req)
 		if errors.Is(err, engine.ErrAssistOff) || errors.Is(err, engine.ErrAssistBusy) {
 			return searchOutput{}, err

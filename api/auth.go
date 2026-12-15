@@ -44,6 +44,9 @@ func (s *server) authenticate(r *http.Request) (*caller, error) {
 	if err != nil {
 		return nil, err
 	}
+	if ok, wait := s.rate.allow(tok.ID); !ok {
+		return nil, rateLimited("rate_limited", "requests", wait)
+	}
 	c := &caller{token: tok, tenant: tok.TenantID, kind: tok.Kind, principal: acl.Anonymous()}
 	named := strings.TrimSpace(r.Header.Get(PrincipalHeader))
 	var email string

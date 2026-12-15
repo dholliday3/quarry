@@ -81,6 +81,7 @@ type Assist struct {
 	Model              string `yaml:"model" env:"QUARRY_ASSIST_MODEL" default:""`
 	Key                string `yaml:"key" env:"QUARRY_ASSIST_KEY" default:"" secret:"true"`
 	Concurrency        int    `yaml:"concurrency" env:"QUARRY_ASSIST_CONCURRENCY" default:"4"`
+	RequestsPerMinute  int    `yaml:"requests_per_minute" env:"QUARRY_ASSIST_REQUESTS_PER_MINUTE" default:"0"`
 	RewriteTimeoutSecs int    `yaml:"rewrite_timeout_secs" env:"QUARRY_ASSIST_REWRITE_TIMEOUT_SECS" default:"8"`
 	PickTimeoutSecs    int    `yaml:"pick_timeout_secs" env:"QUARRY_ASSIST_PICK_TIMEOUT_SECS" default:"20"`
 	MaxCandidates      int    `yaml:"max_candidates" env:"QUARRY_ASSIST_MAX_CANDIDATES" default:"20"`
@@ -100,10 +101,11 @@ type Sync struct {
 }
 
 type Limits struct {
-	MaxQueryBytes   int `yaml:"max_query_bytes" env:"QUARRY_MAX_QUERY_BYTES" default:"4096"`
-	MaxFilterValues int `yaml:"max_filter_values" env:"QUARRY_MAX_FILTER_VALUES" default:"50"`
-	SearchBodyBytes int `yaml:"search_body_bytes" env:"QUARRY_SEARCH_BODY_BYTES" default:"65536"`
-	MaxBodyBytes    int `yaml:"max_body_bytes" env:"QUARRY_MAX_BODY_BYTES" default:"8388608"`
+	RequestsPerMinute int `yaml:"requests_per_minute" env:"QUARRY_REQUESTS_PER_MINUTE" default:"0"`
+	MaxQueryBytes     int `yaml:"max_query_bytes" env:"QUARRY_MAX_QUERY_BYTES" default:"4096"`
+	MaxFilterValues   int `yaml:"max_filter_values" env:"QUARRY_MAX_FILTER_VALUES" default:"50"`
+	SearchBodyBytes   int `yaml:"search_body_bytes" env:"QUARRY_SEARCH_BODY_BYTES" default:"65536"`
+	MaxBodyBytes      int `yaml:"max_body_bytes" env:"QUARRY_MAX_BODY_BYTES" default:"8388608"`
 }
 
 type Fetch struct {

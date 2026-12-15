@@ -107,6 +107,7 @@ person asking may read.
 | `assist.model` | `QUARRY_ASSIST_MODEL` | (none) | The chat model's name. | |
 | `assist.key` | `QUARRY_ASSIST_KEY` | (none) | Secret. The endpoint's API key, if it needs one. | |
 | `assist.concurrency` | `QUARRY_ASSIST_CONCURRENCY` | `4` | Assisted searches running at once; past it a search waits, then gets 429. | |
+| `assist.requests_per_minute` | `QUARRY_ASSIST_REQUESTS_PER_MINUTE` | `0` | Assisted searches each token may make a minute, on this server, apart from `limits.requests_per_minute`; past it a search gets 429 with `Retry-After`. 0 is no limit. Each costs model tokens, so this caps what one agent can spend. | |
 | `assist.rewrite_timeout_secs` | `QUARRY_ASSIST_REWRITE_TIMEOUT_SECS` | `8` | Time allowed for the first model call, which rephrases the question. Past it the search goes on with the question as asked. | |
 | `assist.pick_timeout_secs` | `QUARRY_ASSIST_PICK_TIMEOUT_SECS` | `20` | Time allowed for the second model call, which picks the results. Past it the plain results are returned. Both calls also end in time for the request's own 30 second deadline. | |
 | `assist.max_candidates` | `QUARRY_ASSIST_MAX_CANDIDATES` | `20` | Documents the model is shown to pick from (1 to 50), so also the most an assisted search returns. More costs more tokens and time. | |
@@ -134,6 +135,7 @@ These bound the work one request can ask for.
 
 | Key | Variable | Default | What it does | Security |
 | --- | --- | --- | --- | --- |
+| `limits.requests_per_minute` | `QUARRY_REQUESTS_PER_MINUTE` | `0` | Requests each token may make a minute (with a burst of up to a minute's worth); past it Quarry answers 429 with `Retry-After`. 0 is no limit. Each server counts in its own memory and forgets on restart, so this stops one runaway client, not a determined one: put a proxy in front for real rate limiting. | |
 | `limits.max_query_bytes` | `QUARRY_MAX_QUERY_BYTES` | `4096` | Longest search query, over REST, MCP and the memory API's search tool; the memory API's `recall` searches the first this-many bytes of its input. | |
 | `limits.max_filter_values` | `QUARRY_MAX_FILTER_VALUES` | `50` | Most values in a search's `sources` and `authors` filters, each. | |
 | `limits.search_body_bytes` | `QUARRY_SEARCH_BODY_BYTES` | `65536` | Largest `POST /v1/search` body (at least 1024). | |

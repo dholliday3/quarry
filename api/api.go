@@ -27,8 +27,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"runtime/debug"
+	"strconv"
 	"sync"
 	"time"
 
@@ -68,6 +70,10 @@ type Deps struct {
 	// Limits bounds what one search can ask for; zero values mean the
 	// defaults.
 	Limits Limits
+	// RequestsPerMinute limits each token's requests (limits.
+	// requests_per_minute), and AssistRequestsPerMinute its assisted
+	// searches (assist.requests_per_minute); 0 means no limit.
+	RequestsPerMinute, AssistRequestsPerMinute int
 	// SearchLogDays keeps a log of searches this many days, when the store
 	// keeps one; 0 keeps none.
 	SearchLogDays int
@@ -82,6 +88,9 @@ type Deps struct {
 type server struct {
 	Deps
 	searchLog *searchLogger
+	// rate and assistRate limit requests and assisted searches per token;
+	// nil allows everything.
+	rate, assistRate *rateLimiter
 	// ctx is Deps.Context, also cancelled by Close; work counts requests
 	// being served and syncs started here, so Close can wait for them.
 	ctx    context.Context
@@ -156,7 +165,7 @@ func New(d Deps) *Server {
 	if d.Context == nil {
 		d.Context = context.Background()
 	}
-	s := &server{Deps: d}
+	s := &server{Deps: d, rate: newRateLimiter(d.RequestsPerMinute), assistRate: newRateLimiter(d.AssistRequestsPerMinute)}
 	s.ctx, s.cancel = context.WithCancel(d.Context)
 	if a, ok := d.Engine.Store.(store.Activity); ok {
 		if d.SearchLogDays > 0 {
@@ -370,6 +379,8 @@ type apiError struct {
 	status  int
 	code    string
 	message string
+	// retryAfter, when set, is sent as Retry-After (whole seconds).
+	retryAfter time.Duration
 }
 
 func (e *apiError) Error() string { return e.code + ": " + e.message }
@@ -397,6 +408,9 @@ func errorBody(code, message string) map[string]any {
 func (s *server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	var ae *apiError
 	if errors.As(err, &ae) {
+		if ae.retryAfter > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(ae.retryAfter.Seconds()))))
+		}
 		if ae.status >= 500 {
 			s.Log.Error("request failed", "method", r.Method, "path", r.URL.Path, "error", err)
 			writeJSON(w, ae.status, errorBody(ae.code, http.StatusText(ae.status)))

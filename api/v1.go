@@ -133,6 +133,9 @@ func (s *server) search(w http.ResponseWriter, r *http.Request, c *caller) error
 	}
 	start := time.Now()
 	if body.Assist {
+		if ok, wait := s.assistRate.allow(c.token.ID); !ok {
+			return rateLimited("assist_rate_limited", "assisted searches", wait)
+		}
 		results, info, err := s.Engine.AssistedSearch(r.Context(), c.tenant, c.principal, req)
 		if errors.Is(err, engine.ErrAssistOff) {
 			return badRequest("assist: %s (set QUARRY_ASSIST_URL and QUARRY_ASSIST_MODEL)", err.Error())

@@ -53,6 +53,7 @@ assist:
   # model: ""
   # key: ""
   # concurrency: 4
+  # requests_per_minute: 0
   # rewrite_timeout_secs: 8
   # pick_timeout_secs: 20
   # max_candidates: 20
@@ -69,6 +70,8 @@ sync:
   # workers: 2
 
 limits:
+  # Per token, in this server's memory; 0 is no limit. A proxy does more.
+  # requests_per_minute: 0
   # max_query_bytes: 4096
   # max_filter_values: 50
   # search_body_bytes: 65536
