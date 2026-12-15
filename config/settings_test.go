@@ -111,6 +111,9 @@ func TestFileErrors(t *testing.T) {
 		{"section as value", "server: 7700\n", "server must be a mapping"},
 		{"list for a value", "server:\n  addr: [a, b]\n", "server.addr takes a single value"},
 		{"not yaml", "server: [\n", "settings file"},
+		{"two documents", "server:\n  addr: a\n---\naccess:\n  list_all_sources: true\n", "line 3: holds more than one YAML document"},
+		{"two documents, second empty", "server:\n  addr: a\n---\n", "more than one YAML document"},
+		{"bad yaml line", "server:\n  addr: a\n bad: [\n", "not valid YAML"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			_, err := Load(writeFile(t, c.body, 0o600))
@@ -119,11 +122,24 @@ func TestFileErrors(t *testing.T) {
 			}
 		})
 	}
+	// A parse error names the line, never the text the parser choked on:
+	// it can be a secret, and the message goes to logs.
+	for _, body := range []string{
+		"auth:\n  admin_token: *Hunter2Secret\n",
+		"auth:\n  admin_token: \"Hunter2Secret\n",
+		"auth:\n  admin_token: Hunter2Secret: x\n",
+		"auth:\n  admin_token: [Hunter2Secret\n",
+	} {
+		_, err := Load(writeFile(t, body, 0o600))
+		if err == nil || strings.Contains(err.Error(), "Hunter2") {
+			t.Errorf("%q: error %v", body, err)
+		}
+	}
 	if _, err := Load(filepath.Join(t.TempDir(), "missing.yaml")); err == nil {
 		t.Error("a missing settings file must fail")
 	}
 	// An empty file, or one with every section empty, is fine.
-	for _, body := range []string{"", "# nothing\n", "server:\nsearch:\n"} {
+	for _, body := range []string{"", "# nothing\n", "server:\nsearch:\n", "---\nserver:\n"} {
 		if _, err := Load(writeFile(t, body, 0o600)); err != nil {
 			t.Errorf("%q: %v", body, err)
 		}

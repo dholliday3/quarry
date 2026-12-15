@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -156,8 +157,17 @@ func (c *Config) readFile(path string) error {
 	}
 	c.File = path
 	var doc yaml.Node
-	if err := yaml.Unmarshal(data, &doc); err != nil {
-		return fmt.Errorf("settings file %s: %w", path, err)
+	docs := yaml.NewDecoder(bytes.NewReader(data))
+	if err := docs.Decode(&doc); err != nil && !errors.Is(err, io.EOF) {
+		return yamlError(path, err)
+	}
+	// A second document after --- would be ignored, and with it whatever
+	// it sets; one file is one set of settings.
+	var more yaml.Node
+	if err := docs.Decode(&more); err == nil {
+		return fmt.Errorf("settings file %s line %d: holds more than one YAML document (a --- line); put every setting in one", path, more.Line)
+	} else if !errors.Is(err, io.EOF) {
+		return yamlError(path, err)
 	}
 	if len(doc.Content) > 0 {
 		if err := c.applyNode(path, doc.Content[0], reflect.ValueOf(c).Elem(), ""); err != nil {
@@ -170,7 +180,7 @@ func (c *Config) readFile(path string) error {
 	dec.KnownFields(true)
 	var check Config
 	if err := dec.Decode(&check); err != nil && !errors.Is(err, io.EOF) {
-		return fmt.Errorf("settings file %s: %w", path, err)
+		return yamlError(path, err)
 	}
 	if c.holdsSecret() {
 		if info, err := os.Stat(path); err == nil && runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
@@ -178,6 +188,20 @@ func (c *Config) readFile(path string) error {
 		}
 	}
 	return nil
+}
+
+// yamlLine finds the line numbers in a YAML parser's message.
+var yamlLine = regexp.MustCompile(`line (\d+)`)
+
+// yamlError reports a file the YAML parser refused by line alone. The
+// parser's own message can quote the text it choked on, which may be a
+// secret (an unknown anchor *Secret is reported by name), and the message
+// goes to logs.
+func yamlError(path string, err error) error {
+	if m := yamlLine.FindStringSubmatch(err.Error()); m != nil {
+		return fmt.Errorf("settings file %s line %s: not valid YAML or not a valid setting there (the parser's message is not shown, as it can quote a value)", path, m[1])
+	}
+	return fmt.Errorf("settings file %s: not valid YAML (the parser's message is not shown, as it can quote a value; check anchors and aliases such as *name)", path)
 }
 
 // applyNode sets the fields of v (a settings struct) from a YAML mapping.
