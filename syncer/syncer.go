@@ -159,7 +159,19 @@ func (r *Runner) SyncOnce(ctx context.Context, src model.Source) (Report, error)
 	defer cancel(nil)
 	go r.heartbeat(ctx, cancel, fence)
 
-	rep, runErr := r.run(ctx, src, fence, cursor)
+	// src may have been read long ago: the scheduler's copy can wait minutes
+	// for a free worker. A config change that committed since then has
+	// already cleared the cursor and the lease, so this run took both, and
+	// building the connector from the old copy would read everything under
+	// the old config and save that cursor. Read the source again now that
+	// the lease is held: a later change bumps the fence, which stops this
+	// run's writes, so what is read here is what the run may use.
+	var rep Report
+	fresh, runErr := r.Engine.Store.GetSource(ctx, src.TenantID, src.ID)
+	if runErr == nil {
+		src = fresh
+		rep, runErr = r.run(ctx, src, fence, cursor)
+	}
 	rep.Took = time.Since(start)
 	if cause := context.Cause(ctx); cause != nil && errors.Is(cause, store.ErrFenced) {
 		runErr = store.ErrFenced

@@ -390,7 +390,7 @@ func (s *server) updateSource(w http.ResponseWriter, r *http.Request, c *caller)
 		s.Log.Info("source config changed; it reads everything again", "source", updated.ID)
 		go func() {
 			defer s.work.done()
-			s.runSync(updated)
+			s.runChangedSync(updated)
 		}()
 	}
 	counts, err := s.Engine.Store.DocumentCounts(r.Context(), c.tenant)
@@ -600,6 +600,23 @@ func (s *server) runSync(src model.Source) {
 	if _, err := s.Runner.SyncOnce(s.ctx, src); errors.Is(err, store.ErrFenced) {
 		s.Log.Debug("source is already syncing; the request waits for the next run", "source", src.ID)
 	}
+}
+
+// runChangedSync runs a source whose config just changed. If another run
+// holds the source, that run took the lease after the change (the change
+// cleared any earlier lease) and so reads the new config; the source is
+// asked to run again all the same, so its next run follows soon rather
+// than at the next interval.
+func (s *server) runChangedSync(src model.Source) {
+	_, err := s.Runner.SyncOnce(s.ctx, src)
+	if !errors.Is(err, store.ErrFenced) {
+		return // SyncOnce records and logs a run's outcome itself
+	}
+	if err := s.Engine.Store.RequestSync(s.ctx, src.TenantID, src.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
+		s.Log.Warn("could not request a sync after a config change", "source", src.ID, "error", err)
+		return
+	}
+	s.Log.Info("source was already syncing after its config changed; another run is requested", "source", src.ID)
 }
 
 type principalBody struct {

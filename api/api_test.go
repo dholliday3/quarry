@@ -905,3 +905,26 @@ func TestSourceListingHidesUnreadableSources(t *testing.T) {
 		en.must(en.do("POST", "/v1/search", en.service, ceo, map[string]any{"query": "plan", "sources": []string{"layoffs-2027"}}), 200, nil)
 	}
 }
+
+// When a config change's own run finds the source already running, the
+// change is not left to the next interval: another run is requested, and
+// the case is logged where an operator sees it.
+func TestAChangedSourceFoundRunningIsAskedToRunAgain(t *testing.T) {
+	en := newEnv(t)
+	ctx := context.Background()
+	var src struct{ ID string }
+	en.must(en.do("POST", "/v1/sources", en.admin, nil, map[string]any{"kind": "fake", "name": "f"}), 201, &src)
+	s, _ := en.e.Store.GetSource(ctx, testenv.Tenant, src.ID)
+	f, _, err := en.e.Store.BeginSync(ctx, src.ID, "elsewhere", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	en.api.s.runChangedSync(s)
+	if got, _ := en.e.Store.GetSource(ctx, testenv.Tenant, src.ID); !got.SyncRequested {
+		t.Error("no run requested after the change's own run was fenced out")
+	}
+	if !strings.Contains(en.log.String(), "another run is requested") {
+		t.Errorf("not logged: %s", en.log.String())
+	}
+	en.e.Store.EndSync(ctx, f, nil)
+}

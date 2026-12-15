@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,9 +16,12 @@ import (
 
 	"github.com/dholliday3/quarry/acl"
 	"github.com/dholliday3/quarry/connector"
+	"github.com/dholliday3/quarry/embed"
+	"github.com/dholliday3/quarry/engine"
 	"github.com/dholliday3/quarry/internal/testenv"
 	"github.com/dholliday3/quarry/model"
 	"github.com/dholliday3/quarry/secrets"
+	"github.com/dholliday3/quarry/sqlite"
 	"github.com/dholliday3/quarry/store"
 	"github.com/dholliday3/quarry/syncer"
 )
@@ -423,4 +427,67 @@ func TestFetcherTTL(t *testing.T) {
 	if builds.Load() != 3 {
 		t.Errorf("%d builds for 3 fetches past the reader's TTL", builds.Load())
 	}
+}
+
+// backends runs fn on a fresh Postgres engine and a fresh SQLite one.
+func backends(t *testing.T, fn func(t *testing.T, e *engine.Engine)) {
+	t.Run("Postgres", func(t *testing.T) { fn(t, testenv.Engine(t)) })
+	t.Run("SQLite", func(t *testing.T) {
+		ctx := context.Background()
+		db, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "quarry.db"), sqlite.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+		if err := db.EnsureTenant(ctx, testenv.Tenant, "Test"); err != nil {
+			t.Fatal(err)
+		}
+		fn(t, &engine.Engine{Store: db, Index: db, Embedder: embed.Hash{Dims: 64}, Log: testenv.Logger()})
+	})
+}
+
+// echo emits one public document named after the config it was built from.
+type echo struct{ v string }
+
+func (c echo) NextBatch(context.Context, string) (connector.Batch, error) {
+	return connector.Batch{Cursor: "done:" + c.v, Events: []connector.Event{connector.Upsert{Doc: connector.Document{
+		ExternalID: "1", Title: "built from " + c.v, Text: "text", ACL: []string{acl.Public}}}}}, nil
+}
+
+// A run handed a copy of the source read before a config change (the
+// scheduler's copy waits for a worker; POST /sync's goroutine may lag)
+// must not read under the old config: the change cleared the cursor and
+// the lease, so the stale run gets both and would save an old-config
+// cursor that nothing would undo.
+func TestARunReadsTheConfigStoredWhenItTakesTheLease(t *testing.T) {
+	backends(t, func(t *testing.T, e *engine.Engine) {
+		ctx := context.Background()
+		reg := connector.NewRegistry()
+		reg.Register("echo", func(cfg json.RawMessage, _ connector.Env) (connector.Connector, error) {
+			var c struct{ V string }
+			if err := json.Unmarshal(cfg, &c); err != nil {
+				return nil, err
+			}
+			return echo{v: c.V}, nil
+		})
+		sec, _ := secrets.New(e.Store, "")
+		r := &syncer.Runner{Engine: e, Registry: reg, Secrets: sec, Lease: time.Minute}
+		stale, err := e.Store.CreateSource(ctx, model.Source{TenantID: testenv.Tenant, Kind: "echo", Name: "e", Config: json.RawMessage(`{"v": "old"}`)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Store.UpdateSource(ctx, testenv.Tenant, stale.ID, stale.Name, json.RawMessage(`{"v": "new"}`), true); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.SyncOnce(ctx, stale); err != nil {
+			t.Fatal(err)
+		}
+		got, err := e.Store.GetSource(ctx, testenv.Tenant, stale.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Cursor != "done:new" {
+			t.Errorf("cursor %q: the run used the config it was handed, not the stored one", got.Cursor)
+		}
+	})
 }
