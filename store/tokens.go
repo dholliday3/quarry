@@ -6,7 +6,10 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"fmt"
 	"strings"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/dholliday3/quarry/model"
 )
@@ -40,24 +43,70 @@ func (s *Store) CreateToken(ctx context.Context, t model.Token) (model.Token, st
 		return t, "", err
 	}
 	secret := TokenPrefix + base64.RawURLEncoding.EncodeToString(b)
-	t, err := s.ImportToken(ctx, t, secret)
+	t, err := s.insertToken(ctx, t, secret, false)
 	return t, secret, err
 }
 
 // ImportToken stores a token whose secret the caller chose, such as the
-// admin token from QUARRY_ADMIN_TOKEN. Importing the same secret again is a
-// no-op that returns the existing token.
+// admin token from QUARRY_ADMIN_TOKEN. Importing the same secret again
+// returns the existing token. When t has a label, the tenant's other
+// unrevoked tokens of its kind and label are revoked in the same
+// transaction, so a changed QUARRY_ADMIN_TOKEN replaces the old one rather
+// than adding a second.
 func (s *Store) ImportToken(ctx context.Context, t model.Token, secret string) (model.Token, error) {
+	return s.insertToken(ctx, t, secret, true)
+}
+
+func (s *Store) insertToken(ctx context.Context, t model.Token, secret string, replace bool) (model.Token, error) {
 	t.ID = randomID("tok_", 8)
 	t.Principal = strings.ToLower(strings.TrimSpace(t.Principal))
-	err := s.Pool.QueryRow(ctx, `
-		INSERT INTO tokens (id, tenant_id, hash, kind, principal, source_id, label, sources)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-		ON CONFLICT (hash) DO UPDATE SET hash = EXCLUDED.hash
-		RETURNING id, created_at, sources`,
-		t.ID, t.TenantID, hashToken(secret), string(t.Kind), t.Principal, t.SourceID, t.Label, nonNil(t.Sources),
-	).Scan(&t.ID, &t.CreatedAt, &t.Sources)
+	err := s.Tx(ctx, func(tx pgx.Tx) error {
+		if replace && t.Label != "" {
+			// Under READ COMMITTED two imports with different secrets
+			// cannot see each other's new row, so each would revoke only
+			// older tokens and both would stay valid. Taking this lock
+			// first makes the second wait and then revoke the first.
+			if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1::text || ':' || $2::text))`, t.TenantID, t.Label); err != nil {
+				return err
+			}
+		}
+		var tenant, kind string
+		var revoked bool
+		if err := tx.QueryRow(ctx, `
+			INSERT INTO tokens (id, tenant_id, hash, kind, principal, source_id, label, sources)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+			ON CONFLICT (hash) DO UPDATE SET hash = EXCLUDED.hash
+			RETURNING id, tenant_id, kind, revoked_at IS NOT NULL, created_at, sources`,
+			t.ID, t.TenantID, hashToken(secret), string(t.Kind), t.Principal, t.SourceID, t.Label, nonNil(t.Sources),
+		).Scan(&t.ID, &tenant, &kind, &revoked, &t.CreatedAt, &t.Sources); err != nil {
+			return err
+		}
+		if err := CheckReimport(t, tenant, kind, revoked); err != nil {
+			return err
+		}
+		if !replace || t.Label == "" {
+			return nil
+		}
+		_, err := tx.Exec(ctx, `
+			UPDATE tokens SET revoked_at = now()
+			WHERE tenant_id = $1 AND kind = $2 AND label = $3 AND id <> $4 AND revoked_at IS NULL`,
+			t.TenantID, string(t.Kind), t.Label, t.ID)
+		return err
+	})
 	return t, err
+}
+
+// CheckReimport refuses a secret that is already stored for another
+// tenant or kind, or was revoked: importing it must not hand back a token
+// that does something else, or quietly not work.
+func CheckReimport(t model.Token, tenantID, kind string, revoked bool) error {
+	if tenantID != t.TenantID || kind != string(t.Kind) {
+		return fmt.Errorf("token: that secret is already in use by another token; %w", ErrConflict)
+	}
+	if revoked {
+		return fmt.Errorf("token: that secret belongs to a revoked token; choose a new one: %w", ErrConflict)
+	}
+	return nil
 }
 
 // LookupToken finds an unrevoked token by its secret.

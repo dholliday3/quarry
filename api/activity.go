@@ -17,7 +17,8 @@ import (
 
 // searchLogger writes searches to the store in the background, so a
 // search never waits on its log line. When the queue is full, entries are
-// dropped and counted rather than slowing searches down.
+// dropped and counted rather than slowing searches down. close writes
+// what is queued and stops it.
 type searchLogger struct {
 	st      store.Activity
 	keep    time.Duration
@@ -26,6 +27,13 @@ type searchLogger struct {
 	every   time.Duration // how often to flush
 	pruned  time.Time
 	dropped atomic.Int64
+	stop    chan struct{}
+	done    chan struct{}
+	// writes holds every store call; close cancels it closeGrace after
+	// it is called, so a slow database cannot hold up shutdown.
+	writes     context.Context
+	stopWrites context.CancelFunc
+	closeGrace time.Duration
 }
 
 type loggedSearch struct {
@@ -35,10 +43,28 @@ type loggedSearch struct {
 
 const searchLogQueue = 1024
 
-func newSearchLogger(st store.Activity, keep time.Duration, log *slog.Logger) *searchLogger {
-	l := &searchLogger{st: st, keep: keep, log: log, queue: make(chan loggedSearch, searchLogQueue), every: time.Second}
+// searchLogCloseGrace bounds how long close waits on the database: the
+// server must stop within Docker's 10 seconds, after its requests have
+// had their own grace.
+const searchLogCloseGrace = 3 * time.Second
+
+func newSearchLogger(st store.Activity, keep, every time.Duration, log *slog.Logger) *searchLogger {
+	l := &searchLogger{st: st, keep: keep, log: log, queue: make(chan loggedSearch, searchLogQueue), every: every,
+		stop: make(chan struct{}), done: make(chan struct{}), closeGrace: searchLogCloseGrace}
+	l.writes, l.stopWrites = context.WithCancel(context.Background())
 	go l.run()
 	return l
+}
+
+// close writes the queued entries and stops the writer, giving the
+// writes in flight and the last one closeGrace in all. Entries added
+// after it, or not written in time, are dropped.
+func (l *searchLogger) close() {
+	close(l.stop)
+	t := time.AfterFunc(l.closeGrace, l.stopWrites)
+	<-l.done
+	t.Stop()
+	l.stopWrites()
 }
 
 func (l *searchLogger) add(tenant string, e store.SearchEntry) {
@@ -50,6 +76,7 @@ func (l *searchLogger) add(tenant string, e store.SearchEntry) {
 }
 
 func (l *searchLogger) run() {
+	defer close(l.done)
 	t := time.NewTicker(l.every)
 	defer t.Stop()
 	var pending []loggedSearch
@@ -61,6 +88,17 @@ func (l *searchLogger) run() {
 				continue
 			}
 		case <-t.C:
+		case <-l.stop:
+			// Only this goroutine reads the queue, so what it holds now
+			// can be taken without blocking.
+			for len(l.queue) > 0 {
+				pending = append(pending, <-l.queue)
+			}
+			l.flush(pending)
+			if n := l.dropped.Swap(0); n > 0 {
+				l.log.Warn("search log queue full; entries dropped", "entries", n)
+			}
+			return
 		}
 		l.flush(pending)
 		pending = pending[:0]
@@ -69,7 +107,7 @@ func (l *searchLogger) run() {
 		}
 		if time.Since(l.pruned) > time.Hour {
 			l.pruned = time.Now()
-			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			ctx, cancel := context.WithTimeout(l.writes, time.Minute)
 			if n, err := l.st.PruneSearchLog(ctx, time.Now().Add(-l.keep)); err != nil {
 				l.log.Warn("pruning the search log failed", "error", err)
 			} else if n > 0 {
@@ -88,7 +126,7 @@ func (l *searchLogger) flush(pending []loggedSearch) {
 	for _, p := range pending {
 		byTenant[p.tenant] = append(byTenant[p.tenant], p.entry)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(l.writes, 30*time.Second)
 	defer cancel()
 	for tenant, entries := range byTenant {
 		if err := l.st.LogSearches(ctx, tenant, entries); err != nil {

@@ -128,10 +128,10 @@ func (db *DB) vectorSearch(ctx context.Context, q search.Query, n int) ([]search
 			if !math.IsNaN(s) {
 				c.Score = s
 			}
-			// As Postgres does: a threshold keeps a query with no real
-			// match from pulling in noise (zero means none), and a zero
-			// vector matches nothing.
-			if math.IsNaN(c.Score) || math.IsInf(c.Score, 0) || (q.MinSimilarity != 0 && c.Score < q.MinSimilarity) {
+			// As Postgres does: the threshold keeps a query with no real
+			// match from pulling in noise (zero still drops vectors pointing
+			// away from the query), and a zero vector matches nothing.
+			if math.IsNaN(c.Score) || math.IsInf(c.Score, 0) || c.Score < q.MinSimilarity {
 				continue
 			}
 			out = append(out, c)

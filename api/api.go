@@ -1,8 +1,9 @@
 // Package api is Quarry's network interface: the /v1 JSON API, the MCP
 // endpoint, OpenComputer's httpMemory endpoint and source webhooks.
 //
-// Every route but /healthz and the webhooks takes a bearer token, looked up
-// in the store. What a token may do depends on its kind:
+// Every route but /healthz, /readyz and the webhooks takes a bearer token,
+// looked up in the store. Tokens travel in the clear unless TLS terminates
+// in front of the server. What a token may do depends on its kind:
 //
 //   - admin manages its tenant (sources, tokens, secrets, people,
 //     partitions), may push to any push source, and searches as the person
@@ -14,8 +15,9 @@
 //     anyone else is refused. It cannot use /oc/memory.
 //   - connector may only push events to the one push source it was made for.
 //
-// Errors are {"error": {"code", "message"}}. A 5xx never carries internal
-// error text; the detail is logged instead.
+// Errors, unknown routes and wrong methods included, are
+// {"error": {"code", "message"}}. A 5xx never carries internal error text;
+// the detail is logged instead.
 package api
 
 import (
@@ -27,6 +29,7 @@ import (
 	"log/slog"
 	"net/http"
 	"runtime/debug"
+	"sync"
 	"time"
 
 	"github.com/dholliday3/quarry/engine"
@@ -48,6 +51,7 @@ const (
 	pushTimeout    = 5 * time.Minute
 	mcpTimeout     = 60 * time.Second
 	webhookMaxBody = 1 << 20
+	readyTimeout   = 2 * time.Second
 )
 
 // Deps is what the API needs.
@@ -64,15 +68,76 @@ type Deps struct {
 	// SearchLogDays keeps a log of searches this many days, when the store
 	// keeps one; 0 keeps none.
 	SearchLogDays int
+	// Context bounds work the API starts in the background, such as a sync
+	// an admin asks for; the server cancels it when shutdown starts. Once
+	// it is done, a request cancelled under way is answered 503 rather
+	// than left blank. Default: never cancelled (Close still stops the
+	// work).
+	Context context.Context
 }
 
 type server struct {
 	Deps
 	searchLog *searchLogger
+	// ctx is Deps.Context, also cancelled by Close; work counts requests
+	// being served and syncs started here, so Close can wait for them.
+	ctx    context.Context
+	cancel context.CancelFunc
+	work   tracker
 }
 
-// New returns the HTTP handler for every route.
-func New(d Deps) http.Handler {
+// Server is the HTTP handler for every route, and the work it starts in
+// the background.
+type Server struct {
+	http.Handler
+	s    *server
+	once sync.Once
+}
+
+// Close stops the API's own work and waits for it: requests still being
+// served, syncs an admin asked for (cancelled first), and the search log,
+// which writes what it holds. Call it once the HTTP server has stopped
+// taking requests, and before closing the store. Requests that arrive
+// after Close are answered 503.
+func (srv *Server) Close() {
+	srv.once.Do(func() {
+		srv.s.cancel()
+		srv.s.work.close()
+		if srv.s.searchLog != nil {
+			srv.s.searchLog.close()
+		}
+	})
+}
+
+// tracker counts work in progress, and refuses new work once closed, so
+// waiting for it cannot race a late start.
+type tracker struct {
+	mu     sync.Mutex
+	closed bool
+	wg     sync.WaitGroup
+}
+
+func (t *tracker) start() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return false
+	}
+	t.wg.Add(1)
+	return true
+}
+
+func (t *tracker) done() { t.wg.Done() }
+
+func (t *tracker) close() {
+	t.mu.Lock()
+	t.closed = true
+	t.mu.Unlock()
+	t.wg.Wait()
+}
+
+// New returns the API. Close it before closing the store.
+func New(d Deps) *Server {
 	if d.Engine == nil || d.Runner == nil || d.Secrets == nil {
 		panic("api.New: Engine, Runner and Secrets are required")
 	}
@@ -85,10 +150,14 @@ func New(d Deps) http.Handler {
 	if d.MaxBody <= 0 {
 		d.MaxBody = DefaultMaxBody
 	}
+	if d.Context == nil {
+		d.Context = context.Background()
+	}
 	s := &server{Deps: d}
+	s.ctx, s.cancel = context.WithCancel(d.Context)
 	if a, ok := d.Engine.Store.(store.Activity); ok {
 		if d.SearchLogDays > 0 {
-			s.searchLog = newSearchLogger(a, time.Duration(d.SearchLogDays)*24*time.Hour, d.Log)
+			s.searchLog = newSearchLogger(a, time.Duration(d.SearchLogDays)*24*time.Hour, time.Second, d.Log)
 		} else {
 			purgeSearchLog(a, d.Log)
 		}
@@ -98,11 +167,14 @@ func New(d Deps) http.Handler {
 	all := []model.TokenKind{model.Admin, model.Service, model.User}
 	admin := []model.TokenKind{model.Admin}
 
+	// Liveness: the process answers.
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})
+	// Readiness: the process answers and can reach its database.
+	mux.HandleFunc("GET /readyz", s.ready)
 
-	s.route(mux, "POST /v1/search", all, s.search)
+	s.routeWith(mux, "POST /v1/search", all, searchMaxBody, defaultTimeout, s.search)
 	s.route(mux, "GET /v1/documents/{id}", all, s.getDocument)
 	s.route(mux, "GET /v1/sources", all, s.listSources)
 	s.route(mux, "POST /v1/sources", admin, s.createSource)
@@ -127,7 +199,87 @@ func New(d Deps) http.Handler {
 	mux.Handle("/mcp", s.limit(s.MaxBody, mcpTimeout, mcpHandler))
 	s.routeWith(mux, "POST /oc/memory", []model.TokenKind{model.Admin, model.Service}, ocMaxBody, ocTimeout, s.ocMemory)
 
-	return s.recoverer(mux)
+	return &Server{Handler: s.track(s.recoverer(jsonFallback(mux))), s: s}
+}
+
+// track counts each request as work in progress, so Close can wait for
+// it, and turns requests away once Close has begun.
+func (s *server) track(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.work.start() {
+			writeJSON(w, http.StatusServiceUnavailable, errorBody("shutting_down", "the server is shutting down"))
+			return
+		}
+		defer s.work.done()
+		h.ServeHTTP(w, r)
+	})
+}
+
+// ready is GET /readyz: 200 while the database answers within a short
+// deadline, 503 when it does not or the server is shutting down.
+func (s *server) ready(w http.ResponseWriter, r *http.Request) {
+	if s.ctx.Err() != nil {
+		writeJSON(w, http.StatusServiceUnavailable, errorBody("shutting_down", "the server is shutting down"))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), readyTimeout)
+	defer cancel()
+	var err error
+	if pg, ok := s.Engine.Store.(*store.Store); ok {
+		err = pg.Pool.Ping(ctx)
+	} else {
+		// Any backend can list sources; this one read is the check.
+		_, err = s.Engine.Store.ListSources(ctx, s.Tenant)
+	}
+	if err != nil {
+		s.Log.Warn("readiness check failed", "error", err)
+		writeJSON(w, http.StatusServiceUnavailable, errorBody("unavailable", "the database is not answering"))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// jsonFallback answers requests that match no route, or match one under
+// another method, in the API's JSON error shape rather than the plain
+// text http.ServeMux writes. The mux still decides which it is, so a 405
+// keeps its Allow header.
+func jsonFallback(mux *http.ServeMux) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, pattern := mux.Handler(r); pattern == "" {
+			w = &jsonErrorWriter{ResponseWriter: w}
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+// jsonErrorWriter replaces the mux's own 404 and 405 bodies.
+type jsonErrorWriter struct {
+	http.ResponseWriter
+	replaced bool
+}
+
+func (w *jsonErrorWriter) WriteHeader(code int) {
+	switch code {
+	case http.StatusNotFound:
+		w.replaced = true
+		writeJSON(w.ResponseWriter, code, errorBody("not_found", "no such route"))
+	case http.StatusMethodNotAllowed:
+		w.replaced = true
+		msg := "this route does not take that method"
+		if allow := w.Header().Get("Allow"); allow != "" {
+			msg = "this route takes only " + allow
+		}
+		writeJSON(w.ResponseWriter, code, errorBody("method_not_allowed", msg))
+	default:
+		w.ResponseWriter.WriteHeader(code)
+	}
+}
+
+func (w *jsonErrorWriter) Write(b []byte) (int, error) {
+	if w.replaced {
+		return len(b), nil // the mux's plain-text body
+	}
+	return w.ResponseWriter.Write(b)
 }
 
 // handlerFunc is a route body; a returned error becomes the response.
@@ -260,7 +412,11 @@ func (s *server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 		return
 	}
 	if errors.Is(err, context.Canceled) {
-		// The client went away; nobody reads the answer.
+		if s.ctx.Err() != nil {
+			// Shutdown cut the request short; the client may retry.
+			writeJSON(w, http.StatusServiceUnavailable, errorBody("shutting_down", "the server is shutting down"))
+		}
+		// Otherwise the client went away; nobody reads the answer.
 		return
 	}
 	s.Log.Error("request failed", "method", r.Method, "path", r.URL.Path, "error", err)

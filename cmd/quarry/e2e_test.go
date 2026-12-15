@@ -22,20 +22,38 @@ import (
 // data survives a restart.
 func TestEndToEnd(t *testing.T) {
 	dbURL := testdb.URL(t)
+	bin := build(t)
+	s := endToEnd(t, bin, dbURL)
+	rotateAdmin(t, s, bin, dbURL)
+}
+
+// testVersion is stamped into the test binary, as the Dockerfile stamps
+// a release's.
+const testVersion = "v0.0.0-e2e"
+
+func build(t *testing.T) string {
+	t.Helper()
 	bin := filepath.Join(t.TempDir(), "quarry")
-	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+	if out, err := exec.Command("go", "build", "-ldflags", "-X main.version="+testVersion, "-o", bin, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)
 	}
-	endToEnd(t, bin, dbURL)
+	return bin
+}
+
+func TestVersion(t *testing.T) {
+	bin := build(t)
+	for _, arg := range []string{"version", "--version", "-v"} {
+		out, err := exec.Command(bin, arg).CombinedOutput()
+		if err != nil || strings.TrimSpace(string(out)) != testVersion {
+			t.Errorf("quarry %s: %q %v", arg, out, err)
+		}
+	}
 }
 
 // TestEndToEndSQLite runs the same journey on the small tier: the server
 // on one SQLite file, which must still hold everything after a restart.
 func TestEndToEndSQLite(t *testing.T) {
-	bin := filepath.Join(t.TempDir(), "quarry")
-	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
-		t.Fatalf("build: %v\n%s", err, out)
-	}
+	bin := build(t)
 	path := filepath.Join(t.TempDir(), "quarry.db")
 	// Only serve creates the file: the CLI refuses one that is missing,
 	// most often a relative path read from another directory.
@@ -55,17 +73,53 @@ func TestEndToEndSQLite(t *testing.T) {
 	if _, err := os.Stat(path); err != nil {
 		t.Fatalf("the database file: %v", err)
 	}
+	rotateAdmin(t, s, bin, "sqlite://"+path)
 }
 
-const admin = "qry_e2e_admin_token_0123456789abcdef"
+const (
+	admin  = "qry_e2e_admin_token_0123456789abcdef"
+	admin2 = "qry_e2e_rotated_admin_token_0123456789"
+	admin3 = "qry_e2e_stale_shell_admin_token_012345"
+)
+
+// rotateAdmin restarts the server with a new QUARRY_ADMIN_TOKEN: the new
+// one works and the old one no longer does, and the old one cannot be
+// brought back.
+func rotateAdmin(t *testing.T, s *server, bin, dbURL string) {
+	s.stop()
+	root := t.TempDir()
+	s = start(t, bin, dbURL, root, "QUARRY_ADMIN_TOKEN="+admin2)
+	s.call("GET", "/v1/status", admin2, "", nil, 200)
+	s.call("GET", "/v1/status", admin, "", nil, 401)
+	s.stop()
+	// A CLI command run with another value must not rotate the token: only
+	// serve imports QUARRY_ADMIN_TOKEN, so the server's token still works.
+	tok := exec.Command(bin, "token", "create", "-kind", "service")
+	tok.Env = append(os.Environ(), "QUARRY_DATABASE_URL="+dbURL, "QUARRY_ADMIN_TOKEN="+admin3)
+	if out, err := tok.CombinedOutput(); err != nil {
+		t.Fatalf("token create with a different admin token: %v\n%s", err, out)
+	}
+	s = start(t, bin, dbURL, root, "QUARRY_ADMIN_TOKEN="+admin2)
+	s.call("GET", "/v1/status", admin2, "", nil, 200)
+	s.call("GET", "/v1/status", admin3, "", nil, 401)
+	s.stop()
+	cmd := exec.Command(bin, "serve")
+	cmd.Env = append(os.Environ(), "QUARRY_DATABASE_URL="+dbURL, "QUARRY_ADDR=127.0.0.1:0", "QUARRY_HASH_DIMS=64", "QUARRY_ADMIN_TOKEN="+admin)
+	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "revoked") {
+		t.Fatalf("starting with a revoked admin token: %v\n%s", err, out)
+	}
+}
 
 type server struct {
 	t    *testing.T
 	base string
+	addr string
+	bin  string
 	cmd  *exec.Cmd
 }
 
-func start(t *testing.T, bin, dbURL, root string) *server {
+// start runs quarry serve; env entries override the defaults.
+func start(t *testing.T, bin, dbURL, root string, env ...string) *server {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -76,12 +130,13 @@ func start(t *testing.T, bin, dbURL, root string) *server {
 	cmd.Env = append(os.Environ(), "QUARRY_DATABASE_URL="+dbURL, "QUARRY_ADDR="+addr, "QUARRY_ADMIN_TOKEN="+admin,
 		"QUARRY_FILES_ROOT="+root, "QUARRY_SYNC_INTERVAL_SECS=3600", "QUARRY_HASH_DIMS=64",
 		"QUARRY_MASTER_KEY=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
+	cmd.Env = append(cmd.Env, env...)
 	var logs bytes.Buffer
 	cmd.Stderr = &logs
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	s := &server{t: t, base: "http://" + addr, cmd: cmd}
+	s := &server{t: t, base: "http://" + addr, addr: addr, bin: bin, cmd: cmd}
 	t.Cleanup(func() {
 		s.stop()
 		if t.Failed() {
@@ -99,11 +154,21 @@ func start(t *testing.T, bin, dbURL, root string) *server {
 	return nil
 }
 
+// stop interrupts the server, which must shut down cleanly.
 func (s *server) stop() {
 	if s.cmd.Process != nil && s.cmd.ProcessState == nil {
 		s.cmd.Process.Signal(os.Interrupt)
-		s.cmd.Wait()
+		if err := s.cmd.Wait(); err != nil {
+			s.t.Errorf("the server did not exit cleanly on interrupt: %v", err)
+		}
 	}
+}
+
+// healthy runs quarry healthcheck against the server's address.
+func (s *server) healthy() bool {
+	cmd := exec.Command(s.bin, "healthcheck")
+	cmd.Env = append(os.Environ(), "QUARRY_ADDR="+s.addr)
+	return cmd.Run() == nil
 }
 
 func (s *server) call(method, path, token, person string, body any, want int) map[string]any {
@@ -148,6 +213,10 @@ func endToEnd(t *testing.T, bin, dbURL string) *server {
 	os.MkdirAll(filepath.Join(root, "handbook"), 0o755)
 	os.WriteFile(filepath.Join(root, "handbook", "expenses.md"), []byte("# Expenses\n\nSubmit receipts for travel within thirty days."), 0o644)
 	s := start(t, bin, dbURL, root)
+	if !s.healthy() {
+		t.Fatal("quarry healthcheck: not ready")
+	}
+	s.call("GET", "/readyz", "", "", nil, 200)
 
 	folder := s.call("POST", "/v1/sources", admin, "", map[string]any{"kind": "files", "name": "handbook",
 		"config": map[string]any{"path": filepath.Join(root, "handbook")}}, 201)
@@ -176,8 +245,11 @@ func endToEnd(t *testing.T, bin, dbURL string) *server {
 	waitFor("gina@acme.com", "Travel budget,Expenses")
 
 	// MCP: the same rules through an agent's tool call.
-	s.call("POST", "/mcp", svc, "bob@acme.com", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize",
+	init := s.call("POST", "/mcp", svc, "bob@acme.com", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize",
 		"params": map[string]any{"protocolVersion": "2025-06-18", "capabilities": map[string]any{}, "clientInfo": map[string]any{"name": "e2e", "version": "1"}}}, 200)
+	if info, _ := init["result"].(map[string]any)["serverInfo"].(map[string]any); info["version"] != testVersion {
+		t.Errorf("MCP server version %v, want the binary's %s", info["version"], testVersion)
+	}
 	res := s.call("POST", "/mcp", svc, "bob@acme.com", map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/call",
 		"params": map[string]any{"name": "search", "arguments": map[string]any{"query": "travel budget"}}}, 200)
 	if b, _ := json.Marshal(res); strings.Contains(string(b), "frozen") {
@@ -194,6 +266,9 @@ func endToEnd(t *testing.T, bin, dbURL string) *server {
 
 	// Restart: everything is still there.
 	s.stop()
+	if s.healthy() {
+		t.Error("quarry healthcheck passed with the server stopped")
+	}
 	s = start(t, bin, dbURL, root)
 	waitFor("gina@acme.com", "Travel budget,Expenses")
 	return s
