@@ -9,9 +9,11 @@ import (
 )
 
 // QueryCache keeps the embeddings of recent queries, so a repeated search
-// skips the model's round trip. Entries are keyed by model and text, kept
-// for a while (TTL) and dropped oldest-used first past a size. Passages are
-// not cached.
+// skips the model's round trip. Entries are keyed by tenant (WithTenant),
+// model and text, kept for a while (TTL) and dropped oldest-used first past
+// a size. Passages are not cached. Keying by tenant keeps one tenant's
+// searches from showing in another's timing: a fast answer would tell that
+// someone else had just searched the same words.
 type QueryCache struct {
 	Embedder
 	size int
@@ -21,6 +23,19 @@ type QueryCache struct {
 	mu    sync.Mutex
 	items map[string]*list.Element
 	order *list.List // front is most recently used
+}
+
+type tenantKey struct{}
+
+// WithTenant tells embedders which tenant a query is for; the engine sets
+// it on every search. QueryCache keeps each tenant's entries apart.
+func WithTenant(ctx context.Context, tenantID string) context.Context {
+	return context.WithValue(ctx, tenantKey{}, tenantID)
+}
+
+func tenantOf(ctx context.Context) string {
+	t, _ := ctx.Value(tenantKey{}).(string)
+	return t
 }
 
 type cached struct {
@@ -48,7 +63,7 @@ func (c *QueryCache) EmbedQuery(ctx context.Context, text string) ([]float32, er
 	if len(text) > maxCachedQuery {
 		return c.Embedder.EmbedQuery(ctx, text)
 	}
-	sum := sha256.Sum256([]byte(c.Model() + "\x00" + text))
+	sum := sha256.Sum256([]byte(tenantOf(ctx) + "\x00" + c.Model() + "\x00" + text))
 	key := string(sum[:])
 	c.mu.Lock()
 	if el, ok := c.items[key]; ok {

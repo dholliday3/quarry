@@ -6,7 +6,9 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 
 	"github.com/dholliday3/quarry/model"
 	"github.com/dholliday3/quarry/store"
@@ -14,7 +16,13 @@ import (
 
 // DocStates returns the stored hash and ACL of the given documents.
 func (db *DB) DocStates(ctx context.Context, ids []string) (map[string]store.DocState, error) {
-	rows, err := db.r.QueryContext(ctx, `SELECT id, content_hash, acl FROM documents WHERE id IN (SELECT value FROM json_each(?))`, list(ids))
+	return docStates(ctx, db.r, ids)
+}
+
+func docStates(ctx context.Context, q interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, ids []string) (map[string]store.DocState, error) {
+	rows, err := q.QueryContext(ctx, `SELECT id, content_hash, acl FROM documents WHERE id IN (SELECT value FROM json_each(?))`, list(ids))
 	if err != nil {
 		return nil, err
 	}
@@ -66,9 +74,20 @@ func (db *DB) PutDocuments(ctx context.Context, f store.Fence, docs []store.Docu
 	if len(docs) == 0 {
 		return nil
 	}
-	return db.write(ctx, func(tx *sql.Tx, ch *change) error {
+	err := db.write(ctx, func(tx *sql.Tx, ch *change) error {
 		if err := checkFence(ctx, tx, f); err != nil {
 			return err
+		}
+		if ids := store.ExpectedIDs(docs); len(ids) > 0 {
+			// This transaction holds the only write lock, so what it reads
+			// stays true until it commits.
+			stored, err := docStates(ctx, tx, ids)
+			if err != nil {
+				return err
+			}
+			if docs = store.Expected(docs, stored); len(docs) == 0 {
+				return nil
+			}
 		}
 		upsert, err := tx.PrepareContext(ctx, `
 			INSERT INTO documents (id, tenant_id, source_id, external_id, title, url, author, updated_at, content_hash, acl, body, indexed_at)
@@ -122,6 +141,7 @@ func (db *DB) PutDocuments(ctx context.Context, f store.Fence, docs []store.Docu
 		}
 		return nil
 	})
+	return dataError(err)
 }
 
 // SetACL changes who can see a document, leaving its text alone.
@@ -146,6 +166,41 @@ func (db *DB) SetACL(ctx context.Context, f store.Fence, tenantID, docID string,
 		ch.setACL(docID, acl)
 		return nil
 	})
+}
+
+// SetACLs changes who can see several documents in one transaction,
+// skipping documents that no longer exist.
+func (db *DB) SetACLs(ctx context.Context, f store.Fence, tenantID string, acls map[string][]string) (int, error) {
+	if len(acls) == 0 {
+		return 0, nil
+	}
+	n := 0
+	err := db.write(ctx, func(tx *sql.Tx, ch *change) error {
+		n = 0
+		if err := checkFence(ctx, tx, f); err != nil {
+			return err
+		}
+		for _, id := range slices.Sorted(maps.Keys(acls)) {
+			a := acls[id]
+			if a == nil {
+				a = []string{}
+			}
+			res, err := tx.ExecContext(ctx, `UPDATE documents SET acl = ? WHERE id = ? AND tenant_id = ?`, list(a), id, tenantID)
+			if err != nil {
+				return err
+			}
+			if k, _ := res.RowsAffected(); k == 0 {
+				continue
+			}
+			n++
+			if err := writeACL(ctx, tx, id, a); err != nil {
+				return err
+			}
+			ch.setACL(id, a)
+		}
+		return nil
+	})
+	return n, err
 }
 
 // DeleteDocuments removes documents of a source by their ids at the source.
@@ -195,8 +250,8 @@ func (db *DB) deleteDocs(ctx context.Context, f store.Fence, query string, args 
 	return n, nil
 }
 
-// Documents loads documents by id, in no particular order. Body is
-// included only when withBody is set.
+// Documents loads documents by id, in no particular order, with their
+// content hashes. Body is included only when withBody is set.
 func (db *DB) Documents(ctx context.Context, tenantID string, ids []string, withBody bool) (map[string]model.Document, error) {
 	body := "''"
 	if withBody {
@@ -204,7 +259,7 @@ func (db *DB) Documents(ctx context.Context, tenantID string, ids []string, with
 	}
 	// Look up each id by primary key; the + keeps the planner from walking
 	// the tenant's documents instead.
-	rows, err := db.r.QueryContext(ctx, `SELECT d.id, d.source_id, d.external_id, d.title, d.url, d.author, d.updated_at, d.acl, `+body+`
+	rows, err := db.r.QueryContext(ctx, `SELECT d.id, d.source_id, d.external_id, d.title, d.url, d.author, d.updated_at, d.acl, d.content_hash, `+body+`
 		FROM documents d WHERE d.id IN (SELECT value FROM json_each(?)) AND +d.tenant_id = ?`, list(ids), tenantID)
 	if err != nil {
 		return nil, err
@@ -214,7 +269,7 @@ func (db *DB) Documents(ctx context.Context, tenantID string, ids []string, with
 	for rows.Next() {
 		d := model.Document{TenantID: tenantID}
 		var acl string
-		if err := rows.Scan(&d.ID, &d.SourceID, &d.ExternalID, &d.Title, &d.URL, &d.Author, &d.UpdatedAt, &acl, &d.Body); err != nil {
+		if err := rows.Scan(&d.ID, &d.SourceID, &d.ExternalID, &d.Title, &d.URL, &d.Author, &d.UpdatedAt, &acl, &d.ContentHash, &d.Body); err != nil {
 			return nil, err
 		}
 		if d.ACL, err = parseACL(acl); err != nil {

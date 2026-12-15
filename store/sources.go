@@ -75,8 +75,31 @@ func (s *Store) ListSources(ctx context.Context, tenantID string) ([]model.Sourc
 	return out, rows.Err()
 }
 
-// DeleteSource removes a source and everything it brought in.
+// deleteChunk is how many documents one transaction of DeleteSource
+// removes, with their passages.
+var deleteChunk = 1000
+
+// DeleteSource removes a source and everything it brought in. Its documents
+// go first, in chunks of short transactions, so a large source neither
+// holds locks nor builds one huge transaction while searches and other
+// syncs run; each takes its passages with it (ON DELETE CASCADE), so a
+// delete stopped part way never leaves a document without its passages,
+// which a later sync would take to be unchanged. The source row goes last,
+// with anything written meanwhile.
 func (s *Store) DeleteSource(ctx context.Context, tenantID, id string) error {
+	for {
+		// The ids are looked up through documents_source and the rows
+		// deleted by primary key; IN (subquery) can plan as a scan of the
+		// whole table for every chunk.
+		tag, err := s.Pool.Exec(ctx, `DELETE FROM documents WHERE id = ANY(ARRAY(
+			SELECT id FROM documents WHERE tenant_id = $1 AND source_id = $2 LIMIT $3))`, tenantID, id, deleteChunk)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() < int64(deleteChunk) {
+			break
+		}
+	}
 	return s.Tx(ctx, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `DELETE FROM sources WHERE tenant_id = $1 AND id = $2`, tenantID, id)
 		if err == nil && tag.RowsAffected() == 0 {

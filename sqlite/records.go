@@ -210,41 +210,14 @@ func (db *DB) sources(ctx context.Context, query string, args ...any) ([]model.S
 	return out, rows.Err()
 }
 
-// DeleteSource removes a source and everything it brought in. Its passages
-// and documents go a chunk per transaction, so other writes go on between
-// them; if it stops part way it can be run again.
+// DeleteSource removes a source and everything it brought in. Its documents
+// go a chunk per transaction, so other writes go on between them; each takes
+// its passages with it (the foreign key's cascade, and the trigger for their
+// keyword index entries), so a delete stopped part way never leaves a
+// document without its passages, which a later sync would take to be
+// unchanged. If it stops part way it can be run again.
 func (db *DB) DeleteSource(ctx context.Context, tenantID, id string) error {
-	// Passages first, with their keyword index entries (the trigger); the
-	// documents they belong to leave the in-memory vectors as they go.
 	err := db.inChunks(ctx, func(tx *sql.Tx, ch *change) (int, error) {
-		rows, err := tx.QueryContext(ctx, `SELECT p.id, p.document_id FROM sources s
-			JOIN documents d ON d.source_id = s.id JOIN passages p ON p.document_id = d.id
-			WHERE s.tenant_id = ? AND s.id = ? LIMIT ?`, tenantID, id, deleteChunk)
-		if err != nil {
-			return 0, err
-		}
-		var ids []int64
-		for rows.Next() {
-			var p int64
-			var doc string
-			if err := rows.Scan(&p, &doc); err != nil {
-				rows.Close()
-				return 0, err
-			}
-			ids = append(ids, p)
-			ch.remove(doc)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil || len(ids) == 0 {
-			return 0, err
-		}
-		_, err = tx.ExecContext(ctx, `DELETE FROM passages WHERE id IN (SELECT value FROM json_each(?))`, list(ids))
-		return len(ids), err
-	})
-	if err != nil {
-		return err
-	}
-	err = db.inChunks(ctx, func(tx *sql.Tx, ch *change) (int, error) {
 		docs, err := sourceDocuments(ctx, tx, tenantID, id, deleteChunk)
 		if err != nil || len(docs) == 0 {
 			return 0, err
@@ -288,8 +261,9 @@ func sourceDocuments(ctx context.Context, tx *sql.Tx, tenantID, id string, limit
 	return docs, rows.Err()
 }
 
-// deleteChunk is how many rows a large delete removes per transaction.
-var deleteChunk = 5000
+// deleteChunk is how many rows a large delete removes per transaction:
+// search log entries, or documents with all their passages.
+var deleteChunk = 1000
 
 // inChunks runs fn, each time in its own write, until it removes fewer
 // than deleteChunk rows.
