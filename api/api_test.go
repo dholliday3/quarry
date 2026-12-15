@@ -961,3 +961,45 @@ func TestSourceFilterChecksOnlyTheNamedSources(t *testing.T) {
 		t.Errorf("a named source the user cannot read in: %d %s", r.status, r.body)
 	}
 }
+
+// A source change is logged with who made it and which keys changed, never
+// their values: renames and push sources' changes too.
+func TestSourceChangesAreLogged(t *testing.T) {
+	en := newEnv(t)
+	tok, secret, err := en.e.Store.CreateToken(context.Background(), model.Token{TenantID: testenv.Tenant, Kind: model.Admin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	en.must(en.do("PUT", "/v1/secrets/tok", secret, nil, map[string]any{"value": "xoxb-1"}), 204, nil)
+	var src struct{ ID string }
+	en.must(en.do("POST", "/v1/sources", secret, nil, map[string]any{"kind": "slack", "name": "chat",
+		"config": map[string]any{"token": "secret:tok"}}), 201, &src)
+	en.must(en.do("PATCH", "/v1/sources/"+src.ID, secret, nil, map[string]any{
+		"config": map[string]any{"token": "secret:tok", "channels": []string{"general-hush-hush"}}}), 200, nil)
+	en.must(en.do("PATCH", "/v1/sources/"+src.ID, secret, nil, map[string]any{"name": "talk"}), 200, nil)
+	en.must(en.do("PATCH", "/v1/sources/"+en.wiki, secret, nil, map[string]any{"config": map[string]any{"group_namespaces": []string{"hr"}}}), 200, nil)
+	logs := en.log.String()
+	var lines []string
+	for _, l := range strings.Split(logs, "\n") {
+		if strings.Contains(l, "source updated") {
+			lines = append(lines, l)
+		}
+	}
+	if len(lines) != 3 {
+		t.Fatalf("want 3 source updated lines:\n%s", logs)
+	}
+	for i, want := range [][]string{
+		{"token=" + tok.ID, "changed_keys=[channels]", "restarted=true"},
+		{"token=" + tok.ID, "changed_keys=[]", "old_name=chat", "new_name=talk"},
+		{"token=" + tok.ID, "changed_keys=[group_namespaces]", "kind=push"},
+	} {
+		for _, w := range want {
+			if !strings.Contains(lines[i], w) {
+				t.Errorf("line %d lacks %q: %s", i, w, lines[i])
+			}
+		}
+	}
+	if strings.Contains(logs, "general-hush-hush") || strings.Contains(logs, "xoxb-1") {
+		t.Errorf("a config value was logged:\n%s", logs)
+	}
+}

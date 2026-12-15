@@ -99,6 +99,8 @@ func TestValidate(t *testing.T) {
 		{name: "ten years of log", env: map[string]string{"QUARRY_SEARCH_LOG_DAYS": "3650"}},
 		{name: "huge github reconcile", env: map[string]string{"QUARRY_GITHUB_RECONCILE_HOURS": "9999999999999"}, bad: "QUARRY_GITHUB_RECONCILE_HOURS"},
 		{name: "huge intercom reconcile", env: map[string]string{"QUARRY_INTERCOM_RECONCILE_HOURS": "8761"}, bad: "QUARRY_INTERCOM_RECONCILE_HOURS"},
+		// 0 workers meant the default (2) before the settings file, and still does.
+		{name: "workers 0", env: map[string]string{"QUARRY_SYNC_WORKERS": "0"}},
 		{name: "assist url", env: map[string]string{"QUARRY_ASSIST_URL": "localhost:8080", "QUARRY_ASSIST_MODEL": "m"}, bad: "QUARRY_ASSIST_URL (assist.url) must be an http(s) URL"},
 	} {
 		t.Run(c.name, func(t *testing.T) {

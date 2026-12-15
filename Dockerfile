@@ -25,6 +25,8 @@ COPY --from=build --chown=65532:65532 /data /data
 # For SQLite, mount a volume here and set
 # QUARRY_DATABASE_URL=sqlite:///data/quarry.db.
 VOLUME /data
+# A variable wins over a settings file: change the address with
+# QUARRY_ADDR, or set QUARRY_ADDR= (empty) to let server.addr decide.
 ENV QUARRY_ADDR=0.0.0.0:7700
 EXPOSE 7700
 # Ready means the server answers and reaches its database (GET /readyz).

@@ -70,6 +70,13 @@ connectors:
 	if c.File != path {
 		t.Errorf("File %q", c.File)
 	}
+	// A variable set to empty is unset: the file's value stands, so an
+	// empty variable (QUARRY_ADDR= in the Docker image) cannot clear it.
+	t.Setenv("QUARRY_ADDR", "")
+	t.Setenv("QUARRY_FILES_ROOT", "  ")
+	if c, err = Load(path); err != nil || c.Server.Addr != "127.0.0.1:9000" || c.Connectors.Files.Root != "/srv/files" || c.Sources["server.addr"] != SourceFile {
+		t.Errorf("an empty variable changed the file's value: %q %q, %v", c.Server.Addr, c.Connectors.Files.Root, err)
+	}
 	// QUARRY_CONFIG names the file for FromEnv.
 	t.Setenv(FileEnv, path)
 	if c, err = FromEnv(); err != nil || c.Server.Tenant != "acme" {

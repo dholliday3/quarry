@@ -11,7 +11,10 @@ changed, from a settings file, from the environment, or both.
   its default, commented out.
 - **`QUARRY_*` environment variables** override the file. Each setting has
   one; they are how Quarry was configured before the file existed, and
-  they keep working the same way.
+  they keep working the same way. A variable set to an empty value (or
+  only spaces) counts as unset, as it always has: it does not clear the
+  file's value, which stands, nor the default. To clear a value the file
+  sets, change the file.
 - **A source's own config** overrides the global setting, for the few
   settings a source can also set (see [Connectors](#connectors)).
 
@@ -68,7 +71,7 @@ list only sources they can read in.
 
 | Key | Variable | Default | What it does | Security |
 | --- | --- | --- | --- | --- |
-| `server.addr` | `QUARRY_ADDR` | `127.0.0.1:7700` | Listen address. The Docker image sets `0.0.0.0:7700`. | |
+| `server.addr` | `QUARRY_ADDR` | `127.0.0.1:7700` | Listen address. The Docker image sets `QUARRY_ADDR=0.0.0.0:7700`, and the variable wins over `server.addr` in a settings file: in the image, change the address with `QUARRY_ADDR`, or set it empty (`QUARRY_ADDR=`) to let the file decide. | |
 | `server.tenant` | `QUARRY_TENANT` | `default` | The tenant the admin token, the CLI and webhooks act in. | |
 | `server.log_level` | `QUARRY_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`. Logs are JSON on stderr. | |
 | `server.shutdown_grace_secs` | `QUARRY_SHUTDOWN_GRACE_SECS` | `5` | On SIGTERM, how long requests under way may take to finish before they are cancelled. The default leaves room for the rest of shutdown within Docker's 10 second stop timeout; raise both together. | |
@@ -146,7 +149,7 @@ person asking may read.
 | Key | Variable | Default | What it does | Security |
 | --- | --- | --- | --- | --- |
 | `sync.interval_secs` | `QUARRY_SYNC_INTERVAL_SECS` | `900` | Seconds between scheduled runs of each source (1 or more; scheduled syncs cannot be turned off). | |
-| `sync.workers` | `QUARRY_SYNC_WORKERS` | `2` | Sources syncing at once on this server. | |
+| `sync.workers` | `QUARRY_SYNC_WORKERS` | `2` | Sources syncing at once on this server. 0 means the default, 2, as it always has; syncing cannot be turned off this way. | |
 
 ## limits
 
@@ -154,7 +157,7 @@ These bound the work one request can ask for.
 
 | Key | Variable | Default | What it does | Security |
 | --- | --- | --- | --- | --- |
-| `limits.requests_per_minute` | `QUARRY_REQUESTS_PER_MINUTE` | `0` | Requests each token may make a minute (with a burst of up to a minute's worth); past it Quarry answers 429 with `Retry-After`. 0 is no limit. Each server counts in its own memory and forgets on restart, so this stops one runaway client, not a determined one: put a proxy in front for real rate limiting. | |
+| `limits.requests_per_minute` | `QUARRY_REQUESTS_PER_MINUTE` | `0` | Requests each token may make a minute (with a burst of up to a minute's worth); past it Quarry answers 429 with `Retry-After`. 0 is no limit. It applies to every token, admin and connector tokens included: a connector pushing in many small requests counts each one, so size the limit for your busiest pusher or send larger batches. Each server counts in its own memory and forgets on restart, so this stops one runaway client, not a determined one: put a proxy in front for real rate limiting. | |
 | `limits.max_query_bytes` | `QUARRY_MAX_QUERY_BYTES` | `4096` | Longest search query, over REST, MCP and the memory API's search tool; the memory API's `recall` searches the first this-many bytes of its input. | |
 | `limits.max_filter_values` | `QUARRY_MAX_FILTER_VALUES` | `50` | Most values in a search's `sources` and `authors` filters, each. | |
 | `limits.search_body_bytes` | `QUARRY_SEARCH_BODY_BYTES` | `65536` | Largest `POST /v1/search` body (at least 1024). | |

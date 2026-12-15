@@ -103,7 +103,7 @@ beyond one machine put TLS in front of it (a reverse proxy or load
 balancer): a bearer token on the wire is as good as a password. Errors,
 unknown routes and wrong methods included, are
 `{"error": {"code", "message"}}`. With `limits.requests_per_minute` set, a token over
-its limit gets 429 with `Retry-After` (off by default; a proxy in front
+its limit (any kind, connector and admin tokens included) gets 429 with `Retry-After` (off by default; a proxy in front
 does real rate limiting). Token kinds:
 
 | Kind | Can |

@@ -491,3 +491,16 @@ func TestARunReadsTheConfigStoredWhenItTakesTheLease(t *testing.T) {
 		}
 	})
 }
+
+// sync.workers 0 means the default, two, as QUARRY_SYNC_WORKERS=0 always
+// did; it never means no syncing.
+func TestZeroWorkersMeansTheDefault(t *testing.T) {
+	e := testenv.Engine(t)
+	sec, _ := secrets.New(e.Store, "")
+	r := &syncer.Runner{Engine: e, Registry: connector.NewRegistry(), Secrets: sec}
+	src := testenv.Source(t, e, "files", "f")
+	r.SyncOnce(context.Background(), src) // fails (no files connector); sets the defaults
+	if r.Workers != 2 {
+		t.Errorf("workers %d", r.Workers)
+	}
+}

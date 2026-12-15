@@ -4,7 +4,8 @@
 #
 # Point Quarry at this file with QUARRY_CONFIG=/path/to/quarry.yaml or
 # `quarry serve --config /path/to/quarry.yaml`. QUARRY_* environment
-# variables override what is set here. An unknown key stops the server,
+# variables override what is set here (one set to empty counts as unset,
+# so it leaves the value here in force). An unknown key stops the server,
 # so a typo cannot leave a default in force unnoticed.
 #
 # Secrets (auth.*, the *.key settings, a password in database.url) are
@@ -12,6 +13,7 @@
 # private (chmod 600).
 
 server:
+  # The Docker image sets QUARRY_ADDR=0.0.0.0:7700, which wins over this.
   # addr: 127.0.0.1:7700
   # tenant: default
   # log_level: info
@@ -67,6 +69,7 @@ rerank:
 
 sync:
   # interval_secs: 900
+  # 0 means the default, 2.
   # workers: 2
 
 limits:

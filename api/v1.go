@@ -423,8 +423,18 @@ func (s *server) updateSource(w http.ResponseWriter, r *http.Request, c *caller)
 		}
 		return err
 	}
+	if keys := changedKeys(src.Config, cfg); len(keys) > 0 || name != src.Name {
+		// Key names only: a config's values can be credentials.
+		attrs := []any{"source", updated.ID, "kind", updated.Kind, "token", c.token.ID, "changed_keys", keys}
+		if name != src.Name {
+			attrs = append(attrs, "old_name", src.Name, "new_name", name)
+		}
+		if resync {
+			attrs = append(attrs, "restarted", true)
+		}
+		s.Log.Info("source updated", attrs...)
+	}
 	if resync {
-		s.Log.Info("source config changed; it reads everything again", "source", updated.ID)
 		go func() {
 			defer s.work.done()
 			s.runChangedSync(updated)
@@ -436,6 +446,27 @@ func (s *server) updateSource(w http.ResponseWriter, r *http.Request, c *caller)
 	}
 	writeJSON(w, http.StatusOK, viewSource(updated, true, counts[updated.ID]))
 	return nil
+}
+
+// changedKeys names the top-level keys of two JSON objects whose values
+// differ, or that only one has, sorted.
+func changedKeys(a, b json.RawMessage) []string {
+	var x, y map[string]any
+	json.Unmarshal(a, &x)
+	json.Unmarshal(b, &y)
+	keys := []string{}
+	for k, v := range x {
+		if w, ok := y[k]; !ok || !reflect.DeepEqual(v, w) {
+			keys = append(keys, k)
+		}
+	}
+	for k := range y {
+		if _, ok := x[k]; !ok {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 // sameJSON says whether two JSON documents hold the same values, whatever
