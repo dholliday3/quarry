@@ -27,7 +27,7 @@ const (
 
 // pdfRuntimeOverhead is the writable memory the child may map beyond its
 // heap limit, for the Go runtime itself.
-const pdfRuntimeOverhead = 256 << 20
+const pdfRuntimeOverhead = 256<<20 + raceOverhead
 
 // The child's limits, which SetPDFLimits changes before IsolatePDF.
 var (
