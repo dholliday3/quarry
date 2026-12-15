@@ -120,7 +120,7 @@ and another only engineering.
 | Route | |
 | --- | --- |
 | `GET /healthz`, `GET /readyz` | Liveness (the process answers) and readiness (it also reaches its database within 2 seconds; 503 otherwise, and while shutting down). No token. |
-| `POST /v1/search` | `{query, limit, mode: hybrid\|keyword\|vector, sources, updated_after, updated_before, authors, recency_boost, assist}`. The query is up to 4 KB, `sources` and `authors` up to 50 values each, the body up to 64 KB (the same limits apply to the MCP and memory search tool). Sources by id, name or kind (`slack`); dates as RFC 3339 or `2026-12-01`; `recency_boost` 0 (default) to 1 ranks newer documents higher. `assist: true` asks the configured language model to rephrase the question and pick the results; the response then carries `assist` with the model, milliseconds, model calls and tokens, and returns at most 20 documents. If a model step fails or runs out of time, it returns plain results and names the step in `assist.error`. Not offered on `/oc/memory`, whose deadline is too short. |
+| `POST /v1/search` | `{query, limit, mode: hybrid\|keyword\|vector, sources, updated_after, updated_before, authors, recency_boost, assist}`. By default the query is up to 4 KB, `sources` and `authors` up to 50 values each, the body up to 64 KB (the same limits apply to the MCP and memory search tool; see `limits.*` in [docs/settings.md](docs/settings.md)). Sources by id, name or kind (`slack`); dates as RFC 3339 or `2026-12-01`; `recency_boost` 0 (default) to 1 ranks newer documents higher. `assist: true` asks the configured language model to rephrase the question and pick the results; the response then carries `assist` with the model, milliseconds, model calls and tokens, and returns at most 20 documents (`assist.max_candidates`). If a model step fails or runs out of time, it returns plain results and names the step in `assist.error`. Not offered on `/oc/memory`, whose deadline is too short. |
 | `GET /v1/documents/{id}` | Full text, if the person may see it. |
 | `GET, POST /v1/sources`, `DELETE /v1/sources/{id}`, `POST /v1/sources/{id}/sync` | Sources. |
 | `POST /v1/sources/{id}/documents` | Push events to a push source. |
@@ -136,30 +136,29 @@ and another only engineering.
 
 ## Configuration
 
-| Variable | Default | |
+Quarry runs with safe, opinionated defaults; `QUARRY_DATABASE_URL` is the
+only setting it needs. Every setting can be changed from a YAML settings
+file (`QUARRY_CONFIG=/path/quarry.yaml` or `quarry serve --config
+/path/quarry.yaml`) or from a `QUARRY_*` environment variable, which
+overrides the file. [`quarry.example.yaml`](quarry.example.yaml) lists
+every setting at its default, and [docs/settings.md](docs/settings.md)
+says what each one does. `quarry settings` prints the settings in force
+and where each came from, with secrets hidden.
+
+The ones most installs set:
+
+| Variable | File key | |
 | --- | --- | --- |
-| `QUARRY_DATABASE_URL` | (required) | Postgres with pgvector, or a SQLite file: `sqlite:///absolute/path.db` or `sqlite:relative/path.db`. |
-| `QUARRY_ADDR` | `127.0.0.1:7700` | Listen address. The Docker image sets `0.0.0.0:7700`. |
-| `QUARRY_ADMIN_TOKEN` | | Imported as an admin token when the server starts (24+ characters); changing it revokes the previous one. Every server on one database must share the value. See [Admin token](#admin-token). |
-| `QUARRY_MASTER_KEY` | | 64 hex characters; enables stored secrets. |
-| `QUARRY_FILES_ROOT` | | Folder that `files` sources must live under; unset disables them. |
-| `QUARRY_EMBEDDINGS_URL`, `_MODEL`, `_KEY` | | Any OpenAI-compatible embeddings endpoint (OpenAI, Text Embeddings Inference, Ollama, vLLM): an http(s) URL and a model name, both or neither; a key needs the URL. |
-| `QUARRY_EMBEDDINGS_QUERY_PREFIX`, `_PASSAGE_PREFIX` | | For models that expect them. |
-| `QUARRY_EMBEDDINGS_CONCURRENCY` | 4 | Embedding requests in flight per batch being indexed, so up to this times `QUARRY_SYNC_WORKERS` at once. Raise it for a hosted API with high rate limits; set 1 for a small local model. |
-| `QUARRY_FUSION`, `QUARRY_HYBRID_ALPHA` | `score`, 0.5 | How hybrid search merges keyword and vector results: `score` scales each list's scores to 0..1 and adds them, the vector list weighted by alpha (Onyx's method); `rrf` uses rank positions only. Responses carry ranks either way, never raw scores. |
-| `QUARRY_QUERY_CACHE_SIZE`, `QUARRY_QUERY_CACHE_TTL_SECS` | 2000, 3600 | Query embeddings kept in memory, so a repeated search skips the model. A size of 0 turns the cache off; a TTL of 0 keeps entries until they're pushed out. |
-| `QUARRY_MIN_SIMILARITY` | 0 (0.15 for the hash embedder) | Drop weaker vector matches. |
-| `QUARRY_SEARCH_REQUIRE_BM25` | `false` | Refuse to start without pg_search (Postgres; SQLite always ranks with BM25). |
-| `QUARRY_ASSIST_URL`, `_MODEL`, `_KEY` | | A chat model (any OpenAI-compatible endpoint, such as your gateway) for LLM-assisted search. Off unless a search asks for it with `assist: true`. The model sees only the question and the passages the person asking may read; expect a few seconds and two model calls per assisted search. |
-| `QUARRY_ASSIST_CONCURRENCY` | 4 | Assisted searches running at once; past it a search waits, then gets 429. |
-| `QUARRY_RERANK_PROVIDER`, `_KEY`, `_MODEL`, `_URL` | | `cohere`, `voyage` or `jina`, or any name with `_URL` set to a compatible endpoint. `_KEY`, `_MODEL` and `_URL` need a provider. |
-| `QUARRY_SYNC_INTERVAL_SECS`, `QUARRY_SYNC_WORKERS` | 900, 2 | Scheduled sync: seconds between runs of each source (1 or more; scheduled syncs cannot be turned off), and sources syncing at once. |
-| `QUARRY_SEARCH_LOG_DAYS` | 0 | Keep a log of searches (query up to 1,000 bytes, who, filters, results, time) this many days. 0 keeps none and deletes any kept before. |
-| `QUARRY_ALLOW_CUSTOM_ENDPOINTS` | `false` | Let source configs point API base urls elsewhere (tests, proxies). |
-| `QUARRY_DATABASE_POOL_SIZE` | 10 | Postgres connections (0 for the driver's default, at most 10000); on SQLite, connections serving searches (default: the CPU count, at most 4; writes always use one). |
-| `QUARRY_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`. Logs are JSON on stderr. |
-| `QUARRY_TENANT` | `default` | The tenant the admin token, the CLI and webhooks act in. |
-| `QUARRY_HASH_DIMS` | 256 | Vector size of the offline hashing embedder (1 or more), used when no embedding model is set. |
+| `QUARRY_DATABASE_URL` | `database.url` | Postgres with pgvector, or a SQLite file: `sqlite:///absolute/path.db`. |
+| `QUARRY_ADMIN_TOKEN` | `auth.admin_token` | Imported as an admin token at start (24+ characters). See [Admin token](#admin-token). |
+| `QUARRY_MASTER_KEY` | `auth.master_key` | 64 hex characters; enables stored secrets. |
+| `QUARRY_EMBEDDINGS_URL`, `_MODEL`, `_KEY` | `embeddings.*` | Any OpenAI-compatible embeddings endpoint; without one, an offline hashing embedder that matches shared words only. |
+| `QUARRY_FILES_ROOT` | `connectors.files.root` | Folder that `files` sources must live under; unset disables them. |
+
+A misspelt key in the settings file stops the server with a message naming
+it, so a typo cannot leave a wider default in force. Security-relevant
+settings default to the safe side; loosening one is an opt-in that Quarry
+logs a warning about at every start.
 
 A database written by a pre-release build needs no manual steps: the
 server upgrades it on start. It may first rebuild the BM25 index (searches
@@ -171,12 +170,14 @@ its older passages until its documents are pushed again). Stop older
 servers first, since they write passages in the old format.
 
 Commands: `quarry serve`, `quarry token create -kind ...`, `quarry
-healthcheck` (exit 0 if the server on `QUARRY_ADDR` is ready; the Docker
-image's `HEALTHCHECK`), `quarry version` (also `--version`, `-v`).
+settings` (also `quarry config show`), `quarry healthcheck` (exit 0 if
+the server on `server.addr` is ready; the Docker image's `HEALTHCHECK`),
+`quarry version` (also `--version`, `-v`). `serve`, `token create` and
+`settings` take `--config <file>`.
 
 On SIGTERM or Ctrl-C the server stops scheduled and requested syncs
 (each releases its lease and records its run), gives requests under way
-5 seconds to finish, cancels the rest, writes the search log (waiting at
+5 seconds (`server.shutdown_grace_secs`) to finish, cancels the rest, writes the search log (waiting at
 most 3 seconds on the database) and closes the database. A second Ctrl-C ends it at once.
 
 ### Admin token

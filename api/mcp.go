@@ -46,8 +46,9 @@ func (s *server) mcpHandler() http.Handler {
 		InputSchema: &jsonschema.Schema{
 			Type: "object",
 			Properties: map[string]*jsonschema.Schema{
-				"query":  {Type: "string", Description: "What to look for, in natural language or keywords."},
-				"limit":  {Type: "integer", Description: "How many documents to return (1 to 50, default 10).", Minimum: new(float64(1)), Maximum: new(float64(engine.MaxLimit))},
+				"query": {Type: "string", Description: "What to look for, in natural language or keywords."},
+				"limit": {Type: "integer", Description: fmt.Sprintf("How many documents to return (1 to %d, default %d).", s.Engine.MaxResults(), s.Engine.DefaultResults()),
+					Minimum: new(float64(1)), Maximum: new(float64(s.Engine.MaxResults()))},
 				"mode":   {Type: "string", Description: "hybrid (default), keyword or vector.", Enum: []any{"hybrid", "keyword", "vector"}},
 				"assist": {Type: "boolean", Description: "Ask a language model to rephrase the question and pick the results that answer it. Slower (seconds) and costs model tokens; use for hard or vague questions. Works only if the server has a model set up."},
 				"sources": {Type: "array", Items: &jsonschema.Schema{Type: "string"},
@@ -166,8 +167,8 @@ func (s *server) toolSearch(ctx context.Context, c *caller, via string, args sea
 	if strings.TrimSpace(args.Query) == "" {
 		return searchOutput{}, errors.New("query is required")
 	}
-	req, err := searchBody{Query: args.Query, Limit: args.Limit, Mode: args.Mode, Sources: args.Sources,
-		UpdatedAfter: args.UpdatedAfter, UpdatedBefore: args.UpdatedBefore, Authors: args.Authors, RecencyBoost: args.RecencyBoost}.request()
+	req, err := s.request(searchBody{Query: args.Query, Limit: args.Limit, Mode: args.Mode, Sources: args.Sources,
+		UpdatedAfter: args.UpdatedAfter, UpdatedBefore: args.UpdatedBefore, Authors: args.Authors, RecencyBoost: args.RecencyBoost})
 	if err != nil {
 		return searchOutput{}, errors.New(err.(*apiError).message)
 	}

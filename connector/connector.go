@@ -113,6 +113,10 @@ type Env struct {
 	AllowCustomEndpoints bool
 	// FilesRoot confines the files connector; empty disables it.
 	FilesRoot string
+	// GitHubReconcileHours and IntercomReconcileHours are the server's
+	// defaults for those sources' reconcile_hours (connectors.* settings);
+	// a source's own config wins, and nil means the connector's own default.
+	GitHubReconcileHours, IntercomReconcileHours *int
 	// StoredConfig says the config was accepted when its source was made
 	// and is now read again for a sync or a live read. Env.DecodeConfig
 	// then logs unknown keys and ignores them instead of refusing them: a

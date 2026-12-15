@@ -9,6 +9,8 @@ import (
 	"os"
 	"os/exec"
 	"runtime/debug"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -16,9 +18,25 @@ import (
 // allocate far more than its size, and a child with a memory and time limit
 // fails alone instead of taking its parent down.
 const (
-	pdfMemoryLimit = 1 << 30
-	pdfTimeout     = 60 * time.Second
+	DefaultPDFMemory  = 1 << 30
+	DefaultPDFTimeout = 60 * time.Second
 )
+
+// The child's limits, which SetPDFLimits changes before IsolatePDF.
+var (
+	pdfMemoryLimit = DefaultPDFMemory
+	pdfTimeout     = DefaultPDFTimeout
+)
+
+// SetPDFLimits sets the PDF child's memory and time limits (the
+// parse.pdf_* settings). Call it before IsolatePDF.
+func SetPDFLimits(memory int, timeout time.Duration) {
+	pdfMemoryLimit, pdfTimeout = memory, timeout
+}
+
+// childLimits passes the child its memory limit and MaxFileBytes, which
+// it cannot read from settings it never loads: "memory,maxFile".
+const childLimits = "PDF_CHILD_LIMITS"
 
 // IsolatePDF makes PDF run this program again as a child, with args, for
 // each file. The program must answer those args by calling PDFChild.
@@ -27,11 +45,12 @@ func IsolatePDF(args ...string) error {
 	if err != nil {
 		return err
 	}
+	timeout, limits := pdfTimeout, fmt.Sprintf("%s=%d,%d", childLimits, pdfMemoryLimit, MaxFileBytes)
 	PDF = func(b []byte) (string, error) {
-		ctx, cancel := context.WithTimeout(context.Background(), pdfTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, self, args...)
-		cmd.Env = []string{"PATH=/usr/bin:/bin"}
+		cmd.Env = []string{"PATH=/usr/bin:/bin", limits}
 		cmd.Stdin = bytes.NewReader(b)
 		var out, stderr bytes.Buffer
 		cmd.Stdout = &limitedWriter{w: &out, n: MaxTextBytes + 1}
@@ -50,13 +69,23 @@ func IsolatePDF(args ...string) error {
 // PDFChild is the child's work: it reads a PDF on stdin, under a memory
 // limit, and writes its text to stdout.
 func PDFChild() error {
-	limitMemory(pdfMemoryLimit)
-	debug.SetMemoryLimit(pdfMemoryLimit / 2)
-	b, err := io.ReadAll(io.LimitReader(os.Stdin, MaxFileBytes+1))
+	memory, maxFile := DefaultPDFMemory, DefaultMaxFileBytes
+	if v := os.Getenv(childLimits); v != "" {
+		m, f, _ := strings.Cut(v, ",")
+		var err1, err2 error
+		memory, err1 = strconv.Atoi(m)
+		maxFile, err2 = strconv.Atoi(f)
+		if err1 != nil || err2 != nil {
+			return fmt.Errorf("bad %s %q", childLimits, v)
+		}
+	}
+	limitMemory(uint64(memory))
+	debug.SetMemoryLimit(int64(memory / 2))
+	b, err := io.ReadAll(io.LimitReader(os.Stdin, int64(maxFile)+1))
 	if err != nil {
 		return err
 	}
-	if len(b) > MaxFileBytes {
+	if len(b) > maxFile {
 		return ErrTooLarge
 	}
 	text, err := PDFInProcess(b)

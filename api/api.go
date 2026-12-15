@@ -63,8 +63,11 @@ type Deps struct {
 	// Tenant is the tenant of webhook routes, which carry no token.
 	Tenant string
 	// MaxBody limits request bodies; 0 means DefaultMaxBody. /oc/memory
-	// always allows 64 KiB.
+	// always allows 64 KiB, and searches Limits.SearchBodyBytes.
 	MaxBody int64
+	// Limits bounds what one search can ask for; zero values mean the
+	// defaults.
+	Limits Limits
 	// SearchLogDays keeps a log of searches this many days, when the store
 	// keeps one; 0 keeps none.
 	SearchLogDays int
@@ -174,7 +177,7 @@ func New(d Deps) *Server {
 	// Readiness: the process answers and can reach its database.
 	mux.HandleFunc("GET /readyz", s.ready)
 
-	s.routeWith(mux, "POST /v1/search", all, searchMaxBody, defaultTimeout, s.search)
+	s.routeWith(mux, "POST /v1/search", all, orDefault(d.Limits.SearchBodyBytes, searchMaxBody), defaultTimeout, s.search)
 	s.route(mux, "GET /v1/documents/{id}", all, s.getDocument)
 	s.route(mux, "GET /v1/sources", all, s.listSources)
 	s.route(mux, "POST /v1/sources", admin, s.createSource)

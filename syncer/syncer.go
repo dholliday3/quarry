@@ -34,6 +34,9 @@ type Runner struct {
 	Lease time.Duration
 	// Workers is how many sources sync at once on this server.
 	Workers int
+	// FetchTTL is how long a source's live reader is kept; 0 means
+	// fetchTTL.
+	FetchTTL time.Duration
 
 	mu      sync.Mutex
 	running map[string]bool
@@ -44,7 +47,7 @@ type Runner struct {
 }
 
 // fetchTTL is how long a source's live reader serves Fetches before it is
-// built again. Keeping it lets the caches a connector holds for Fetch (a
+// built again, unless Runner.FetchTTL says otherwise. Keeping it lets the caches a connector holds for Fetch (a
 // workspace's people, a domain's users) serve more than one read.
 const fetchTTL = 10 * time.Minute
 
@@ -129,7 +132,11 @@ func (r *Runner) Fetcher(ctx context.Context, src model.Source) (connector.Fetch
 			delete(r.fetchers, id)
 		}
 	}
-	r.fetchers[src.ID] = cachedFetcher{f: f, config: digest, expires: now.Add(fetchTTL)}
+	ttl := r.FetchTTL
+	if ttl <= 0 {
+		ttl = fetchTTL
+	}
+	r.fetchers[src.ID] = cachedFetcher{f: f, config: digest, expires: now.Add(ttl)}
 	return f, nil
 }
 

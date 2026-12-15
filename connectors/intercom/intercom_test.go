@@ -397,3 +397,23 @@ func TestConversationGoneWhenReadIsRemoved(t *testing.T) {
 		t.Errorf("a conversation gone when read stays: %+v, %v", st, ids(sink))
 	}
 }
+
+// The server's reconcile_hours applies to sources that do not set their
+// own; a source's own value wins.
+func TestReconcileDefault(t *testing.T) {
+	hours := 3
+	env := connector.Env{IntercomReconcileHours: &hours}
+	for cfg, want := range map[string]time.Duration{
+		`{"token": "t"}`:                       3 * time.Hour,
+		`{"token": "t", "reconcile_hours": 0}`: 0,
+		`{"token": "t", "reconcile_hours": 7}`: 7 * time.Hour,
+	} {
+		c, err := New(json.RawMessage(cfg), env)
+		if err != nil || c.(*Connector).reconcile != want {
+			t.Errorf("%s: reconcile %v, %v; want %v", cfg, c.(*Connector).reconcile, err, want)
+		}
+	}
+	if c, err := New(json.RawMessage(`{"token": "t"}`), connector.Env{}); err != nil || c.(*Connector).reconcile != 24*time.Hour {
+		t.Errorf("no server default: %v, %v", c.(*Connector).reconcile, err)
+	}
+}

@@ -20,13 +20,31 @@ import (
 	"github.com/dholliday3/quarry/store"
 )
 
-// Search request limits: a question, not a document; a filter, not a
-// list of everything. They bound the work one request can ask for.
+// Search request limits, unless Deps.Limits says otherwise: a question,
+// not a document; a filter, not a list of everything. They bound the work
+// one request can ask for.
 const (
 	searchMaxBody   = 64 << 10
 	maxQueryBytes   = 4 << 10
 	maxFilterValues = 50
 )
+
+// Limits bounds what one request can ask for (the limits.* settings).
+// Zero values mean the defaults above.
+type Limits struct {
+	MaxQueryBytes   int
+	MaxFilterValues int
+	SearchBodyBytes int64
+}
+
+func orDefault[T int | int64](v, def T) T {
+	if v > 0 {
+		return v
+	}
+	return def
+}
+
+func (s *server) maxQueryBytes() int { return orDefault(s.Limits.MaxQueryBytes, maxQueryBytes) }
 
 // searchBody is POST /v1/search, and the search tool's arguments over MCP
 // and /oc/memory.
@@ -45,7 +63,7 @@ type searchBody struct {
 	Assist bool `json:"assist"`
 }
 
-func (b searchBody) request() (engine.Request, error) {
+func (s *server) request(b searchBody) (engine.Request, error) {
 	mode := search.Mode(strings.TrimSpace(b.Mode))
 	switch mode {
 	case "", search.Hybrid, search.Keyword, search.Vector:
@@ -55,11 +73,11 @@ func (b searchBody) request() (engine.Request, error) {
 	if b.Limit < 0 {
 		return engine.Request{}, badRequest("limit must be 1 or more")
 	}
-	if len(b.Query) > maxQueryBytes {
-		return engine.Request{}, badRequest("query is over %d bytes", maxQueryBytes)
+	if n := s.maxQueryBytes(); len(b.Query) > n {
+		return engine.Request{}, badRequest("query is over %d bytes", n)
 	}
-	if len(b.Sources) > maxFilterValues || len(b.Authors) > maxFilterValues {
-		return engine.Request{}, badRequest("sources and authors take up to %d values each", maxFilterValues)
+	if n := orDefault(s.Limits.MaxFilterValues, maxFilterValues); len(b.Sources) > n || len(b.Authors) > n {
+		return engine.Request{}, badRequest("sources and authors take up to %d values each", n)
 	}
 	if _, err := engine.ParseTime("updated_after", b.UpdatedAfter); err != nil {
 		return engine.Request{}, badRequest("%s", err.Error())
@@ -105,7 +123,7 @@ func (s *server) search(w http.ResponseWriter, r *http.Request, c *caller) error
 	if err := decode(r, &body, true); err != nil {
 		return err
 	}
-	req, err := body.request()
+	req, err := s.request(body)
 	if err != nil {
 		return err
 	}

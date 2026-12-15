@@ -282,7 +282,7 @@ func aclFor(subject string, perms []*drive.Permission) []string {
 
 func readBody(resp *http.Response) ([]byte, error) {
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, parse.MaxFileBytes+1))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, int64(parse.MaxFileBytes)+1))
 	if err != nil {
 		return nil, err
 	}
@@ -323,7 +323,7 @@ func (d *Drive) text(ctx context.Context, srv *drive.Service, f *drive.File) (st
 		}
 		return string(data), err
 	}
-	if f.Size > parse.MaxFileBytes || !parse.Supported(f.Name) {
+	if f.Size > int64(parse.MaxFileBytes) || !parse.Supported(f.Name) {
 		return "", nil
 	}
 	resp, err := srv.Files.Get(f.Id).SupportsAllDrives(true).Context(ctx).Download()

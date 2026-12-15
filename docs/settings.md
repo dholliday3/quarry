@@ -1,0 +1,196 @@
+# Settings
+
+Quarry works out of the box with safe defaults; every setting below can be
+changed, from a settings file, from the environment, or both.
+
+- **Built-in defaults** apply when nothing else is set.
+- **The settings file** (YAML) overrides them. Quarry reads it from the path
+  in `QUARRY_CONFIG`, or from `--config <path>` on `quarry serve`,
+  `quarry token create` and `quarry settings`. No file is fine.
+  [`quarry.example.yaml`](../quarry.example.yaml) lists every setting at
+  its default, commented out.
+- **`QUARRY_*` environment variables** override the file. Each setting has
+  one; they are how Quarry was configured before the file existed, and
+  they keep working the same way.
+- **A source's own config** overrides the global setting, for the few
+  settings a source can also set (see [Connectors](#connectors)).
+
+`quarry settings` (also `quarry config show`) prints the setting in force
+for each key and where it came from (default, file or env), with secrets
+hidden.
+
+## Mistakes stop the server
+
+A key in the settings file that Quarry does not know, such as a misspelt
+one, stops the server at start with a message naming the key and its line:
+a typo would otherwise leave the default in force, and for some settings
+that is the wider one. So does a value of the wrong type (`workers: many`).
+A `QUARRY_*` variable that is not a setting only logs a warning, because
+the environment is shared with other software; check the spelling if you
+see one.
+
+## Secrets
+
+The admin token, the master key and the embeddings, assist and rerank keys
+are secrets, as is a password inside `database.url`. They may go in the
+settings file, but the environment (or your platform's secret store feeding
+it) is the better place. If the file holds a secret, keep it private
+(`chmod 600`): Quarry warns at start when a file holding secrets can be
+read by other users. `quarry settings` never prints a secret.
+
+## Security opt-ins
+
+Settings marked **opt-in** in the tables below are safe by default.
+Loosening one widens what someone can read or reach, so it is something
+you choose on purpose: Quarry then logs a warning at every start naming the
+setting.
+
+## server
+
+| Key | Variable | Default | What it does | Security |
+| --- | --- | --- | --- | --- |
+| `server.addr` | `QUARRY_ADDR` | `127.0.0.1:7700` | Listen address. The Docker image sets `0.0.0.0:7700`. | |
+| `server.tenant` | `QUARRY_TENANT` | `default` | The tenant the admin token, the CLI and webhooks act in. | |
+| `server.log_level` | `QUARRY_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`. Logs are JSON on stderr. | |
+| `server.shutdown_grace_secs` | `QUARRY_SHUTDOWN_GRACE_SECS` | `5` | On SIGTERM, how long requests under way may take to finish before they are cancelled. The default leaves room for the rest of shutdown within Docker's 10 second stop timeout; raise both together. | |
+
+## database
+
+| Key | Variable | Default | What it does | Security |
+| --- | --- | --- | --- | --- |
+| `database.url` | `QUARRY_DATABASE_URL` | (none) | Required. Postgres with pgvector, or a SQLite file: `sqlite:///absolute/path.db` or `sqlite:relative/path.db`. A password in it is a secret. | |
+| `database.pool_size` | `QUARRY_DATABASE_POOL_SIZE` | `10` | Postgres connections (0 for the driver's default, at most 10000). On SQLite, connections serving searches; unset there means the CPU count, at most 4 (writes always use one). | |
+
+## auth
+
+| Key | Variable | Default | What it does | Security |
+| --- | --- | --- | --- | --- |
+| `auth.admin_token` | `QUARRY_ADMIN_TOKEN` | (none) | Secret. Imported as an admin token when the server starts (24+ characters); changing it revokes the previous one. Every server on one database must share the value. See the README's Admin token section. | |
+| `auth.master_key` | `QUARRY_MASTER_KEY` | (none) | Secret. 64 hex characters; enables stored secrets (`secret:NAME` in source configs). | |
+
+## embeddings
+
+| Key | Variable | Default | What it does | Security |
+| --- | --- | --- | --- | --- |
+| `embeddings.url` | `QUARRY_EMBEDDINGS_URL` | (none) | Any OpenAI-compatible embeddings endpoint (OpenAI, Text Embeddings Inference, Ollama, vLLM). Set with `embeddings.model`, or neither for the offline hashing embedder, which matches shared words only. | |
+| `embeddings.model` | `QUARRY_EMBEDDINGS_MODEL` | (none) | The model name. Changing model rebuilds every passage's vector on the next start. | |
+| `embeddings.key` | `QUARRY_EMBEDDINGS_KEY` | (none) | Secret. The endpoint's API key, if it needs one. | |
+| `embeddings.query_prefix` | `QUARRY_EMBEDDINGS_QUERY_PREFIX` | (none) | Put before each query, for models that expect one. | |
+| `embeddings.passage_prefix` | `QUARRY_EMBEDDINGS_PASSAGE_PREFIX` | (none) | Put before each passage, for models that expect one. | |
+| `embeddings.concurrency` | `QUARRY_EMBEDDINGS_CONCURRENCY` | `4` | Embedding requests in flight per batch being indexed, so up to this times `sync.workers` at once. Raise it for a hosted API with high rate limits; set 1 for a small local model. | |
+| `embeddings.query_cache_size` | `QUARRY_QUERY_CACHE_SIZE` | `2000` | Query embeddings kept in memory, so a repeated search skips the model. 0 turns the cache off. | |
+| `embeddings.query_cache_ttl_secs` | `QUARRY_QUERY_CACHE_TTL_SECS` | `3600` | How long a cached query embedding is kept; 0 keeps entries until they are pushed out. | |
+| `embeddings.hash_dims` | `QUARRY_HASH_DIMS` | `256` | Vector size of the offline hashing embedder (1 or more), used when no model is set. | |
+
+## search
+
+| Key | Variable | Default | What it does | Security |
+| --- | --- | --- | --- | --- |
+| `search.fusion` | `QUARRY_FUSION` | `score` | How hybrid search merges keyword and vector results: `score` scales each list's scores to 0..1 and adds them, the vector list weighted by `hybrid_alpha` (Onyx's method); `rrf` uses rank positions only. | |
+| `search.hybrid_alpha` | `QUARRY_HYBRID_ALPHA` | `0.5` | The vector list's weight in score fusion, above 0 and at most 1. | |
+| `search.min_similarity` | `QUARRY_MIN_SIMILARITY` | `0` | Drop weaker vector matches (0 up to 1). Left unset with the hashing embedder, 0.15 applies, since unrelated texts share a few hashed words. | |
+| `search.require_bm25` | `QUARRY_SEARCH_REQUIRE_BM25` | `false` | Refuse to start without pg_search (Postgres; SQLite always ranks with BM25). | |
+| `search.default_limit` | `QUARRY_SEARCH_DEFAULT_LIMIT` | `10` | Documents a search returns when it does not ask for a number. | |
+| `search.max_limit` | `QUARRY_SEARCH_MAX_LIMIT` | `50` | The most documents one search may return (at most 200). A larger page costs more index work and stored-document checks per search. | |
+| `search.passages_per_document` | `QUARRY_SEARCH_PASSAGES_PER_DOCUMENT` | `2` | Matching passages shown per document in results (1 to 10). | |
+| `search.log_days` | `QUARRY_SEARCH_LOG_DAYS` | `0` | Keep a log of searches (query up to 1,000 bytes, who, filters, results, time) this many days. 0 keeps none and deletes any kept before. | |
+
+## assist
+
+LLM-assisted search: off unless a search asks for it with `assist: true`
+and a model is set. The model sees only the question and the passages the
+person asking may read.
+
+| Key | Variable | Default | What it does | Security |
+| --- | --- | --- | --- | --- |
+| `assist.url` | `QUARRY_ASSIST_URL` | (none) | A chat model's endpoint (any OpenAI-compatible one, such as your gateway). Set with `assist.model`, or neither. | |
+| `assist.model` | `QUARRY_ASSIST_MODEL` | (none) | The chat model's name. | |
+| `assist.key` | `QUARRY_ASSIST_KEY` | (none) | Secret. The endpoint's API key, if it needs one. | |
+| `assist.concurrency` | `QUARRY_ASSIST_CONCURRENCY` | `4` | Assisted searches running at once; past it a search waits, then gets 429. | |
+| `assist.rewrite_timeout_secs` | `QUARRY_ASSIST_REWRITE_TIMEOUT_SECS` | `8` | Time allowed for the first model call, which rephrases the question. Past it the search goes on with the question as asked. | |
+| `assist.pick_timeout_secs` | `QUARRY_ASSIST_PICK_TIMEOUT_SECS` | `20` | Time allowed for the second model call, which picks the results. Past it the plain results are returned. Both calls also end in time for the request's own 30 second deadline. | |
+| `assist.max_candidates` | `QUARRY_ASSIST_MAX_CANDIDATES` | `20` | Documents the model is shown to pick from (1 to 50), so also the most an assisted search returns. More costs more tokens and time. | |
+
+## rerank
+
+| Key | Variable | Default | What it does | Security |
+| --- | --- | --- | --- | --- |
+| `rerank.provider` | `QUARRY_RERANK_PROVIDER` | (none) | `cohere`, `voyage` or `jina`, or any name with `rerank.url` set to a compatible endpoint. Unset, results are not reranked. | |
+| `rerank.key` | `QUARRY_RERANK_KEY` | (none) | Secret. The provider's API key. | |
+| `rerank.model` | `QUARRY_RERANK_MODEL` | (none) | Overrides the provider's default model. | |
+| `rerank.url` | `QUARRY_RERANK_URL` | (none) | Overrides the provider's endpoint. | |
+| `rerank.timeout_secs` | `QUARRY_RERANK_TIMEOUT_SECS` | `20` | Time allowed for one rerank call. | |
+
+## sync
+
+| Key | Variable | Default | What it does | Security |
+| --- | --- | --- | --- | --- |
+| `sync.interval_secs` | `QUARRY_SYNC_INTERVAL_SECS` | `900` | Seconds between scheduled runs of each source (1 or more; scheduled syncs cannot be turned off). | |
+| `sync.workers` | `QUARRY_SYNC_WORKERS` | `2` | Sources syncing at once on this server. | |
+
+## limits
+
+These bound the work one request can ask for.
+
+| Key | Variable | Default | What it does | Security |
+| --- | --- | --- | --- | --- |
+| `limits.max_query_bytes` | `QUARRY_MAX_QUERY_BYTES` | `4096` | Longest search query, over REST, MCP and the memory API's search tool; the memory API's `recall` searches the first this-many bytes of its input. | |
+| `limits.max_filter_values` | `QUARRY_MAX_FILTER_VALUES` | `50` | Most values in a search's `sources` and `authors` filters, each. | |
+| `limits.search_body_bytes` | `QUARRY_SEARCH_BODY_BYTES` | `65536` | Largest `POST /v1/search` body (at least 1024). | |
+| `limits.max_body_bytes` | `QUARRY_MAX_BODY_BYTES` | `8388608` | Largest body for other routes, chiefly pushed documents (`POST /v1/sources/{id}/documents`) and MCP (at least 65536). | |
+
+## fetch
+
+Index-only sources keep no full text; fetching one of their documents
+reads it live from the source.
+
+| Key | Variable | Default | What it does | Security |
+| --- | --- | --- | --- | --- |
+| `fetch.cache_bytes` | `QUARRY_FETCH_CACHE_BYTES` | `67108864` | Memory for live reads kept for 60 seconds, so a document fetched twice in a row is read from the source once (0 turns the cache off). Permissions are checked on every fetch, cached or not. | |
+| `fetch.cache_max_document_bytes` | `QUARRY_FETCH_CACHE_MAX_DOCUMENT_BYTES` | `262144` | Largest document kept in that cache: big documents are rarely fetched twice in a minute and would crowd out the rest. | |
+| `fetch.reader_ttl_secs` | `QUARRY_FETCH_READER_TTL_SECS` | `600` | How long a source's live reader (with what it caches, such as a workspace's people) is kept between fetches before it is built again. | |
+
+## parse
+
+| Key | Variable | Default | What it does | Security |
+| --- | --- | --- | --- | --- |
+| `parse.max_file_bytes` | `QUARRY_PARSE_MAX_FILE_BYTES` | `26214400` | Largest file Quarry reads (files, Google Drive, pushed files); larger ones are skipped. Applies to files read after the change. | |
+| `parse.max_text_bytes` | `QUARRY_PARSE_MAX_TEXT_BYTES` | `4194304` | Text kept from one document; the rest is not indexed. Applies to documents read after the change. | |
+| `parse.pdf_memory_bytes` | `QUARRY_PARSE_PDF_MEMORY_BYTES` | `1073741824` | Memory limit of the child process that reads each PDF (at least 64 MiB). A crafted PDF can make the parser allocate far more than its size; the child then fails alone. | |
+| `parse.pdf_timeout_secs` | `QUARRY_PARSE_PDF_TIMEOUT_SECS` | `60` | Time limit of that child process. | |
+
+## connectors
+
+Settings for all sources of a kind. Where a source's config has the same
+setting (such as `reconcile_hours`), the source's own value wins.
+
+| Key | Variable | Default | What it does | Security |
+| --- | --- | --- | --- | --- |
+| `connectors.allow_custom_endpoints` | `QUARRY_ALLOW_CUSTOM_ENDPOINTS` | `false` | Let source configs point API base URLs elsewhere (`api_url`), for tests and proxies. A source's credentials then go wherever its config says. | **opt-in** |
+| `connectors.http_timeout_secs` | `QUARRY_CONNECTORS_HTTP_TIMEOUT_SECS` | `120` | Time allowed for one request to a source's API. | |
+| `connectors.files.root` | `QUARRY_FILES_ROOT` | (none) | Folder that `files` sources must live under; unset disables them. | |
+| `connectors.github.reconcile_hours` | `QUARRY_GITHUB_RECONCILE_HOURS` | `6` | How often a GitHub source lists every issue and pull request to remove deleted ones (0: every run). A source's `reconcile_hours` overrides it. | |
+| `connectors.intercom.reconcile_hours` | `QUARRY_INTERCOM_RECONCILE_HOURS` | `24` | How often an Intercom source lists every conversation to remove deleted ones (0: every run, at most 8760). A source's `reconcile_hours` overrides it. | |
+
+## Fixed on purpose
+
+Some limits are not settings, because changing them would break stored
+data or let a setting undo a protection:
+
+- **Passage size** (chunking). Every stored passage and vector depends on
+  it; changing it means rebuilding the whole index, which Quarry does for a
+  new embedding model but which would be a surprising side effect of a
+  tuning knob. It is sized to fit 512-token embedding models.
+- **The 1,024-byte external id cap.** It keeps ids within what the
+  databases index; raising it would make long ids fail at write time.
+- **Route timeouts** (30 seconds for most requests, 5 minutes for pushes,
+  60 seconds for MCP) and the HTTP server's own timeouts, which are set
+  just above them. They interlock; put a proxy in front for anything
+  stricter.
+- **Sync leases** (5 minutes, renewed while a run works) and the retry
+  back-off after a failure: they keep two servers from syncing one source
+  at once.
+- **The search log's shutdown write** (at most 3 seconds) and its queue:
+  part of the shutdown budget above.
+- **Batch sizes** inside connectors and the engine's candidate counts, which
+  bound memory per run and per search.

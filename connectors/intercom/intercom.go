@@ -154,6 +154,9 @@ func New(config json.RawMessage, env connector.Env) (connector.Connector, error)
 	default:
 		return nil, fmt.Errorf("intercom source config: conversation_access is workspace or assigned, not %q", cfg.ConversationAccess)
 	}
+	if cfg.ReconcileHours == nil {
+		cfg.ReconcileHours = env.IntercomReconcileHours
+	}
 	if cfg.ReconcileHours != nil {
 		if *cfg.ReconcileHours < 0 || *cfg.ReconcileHours > 24*365 {
 			return nil, errors.New("intercom source config: reconcile_hours must be from 0 to 8760")

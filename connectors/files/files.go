@@ -388,7 +388,7 @@ func (c *Connector) walk(root *os.Root, base string, as *ACLs) ([]entry, error) 
 		default:
 			return nil
 		}
-		if !parse.Supported(p) || info.Size() > parse.MaxFileBytes {
+		if !parse.Supported(p) || info.Size() > int64(parse.MaxFileBytes) {
 			return nil
 		}
 		tokens := as.File(p, src)
@@ -524,7 +524,7 @@ func (c *Connector) document(root *os.Root, e entry) (connector.Document, error)
 	if info, err := f.Stat(); err != nil || !os.SameFile(info, e.info) {
 		return connector.Document{}, errChanged
 	}
-	data, err := io.ReadAll(io.LimitReader(f, parse.MaxFileBytes+1))
+	data, err := io.ReadAll(io.LimitReader(f, int64(parse.MaxFileBytes)+1))
 	if err != nil {
 		return connector.Document{}, err
 	}
@@ -600,7 +600,7 @@ func (c *Connector) Fetch(ctx context.Context, externalID string) (connector.Doc
 			return connector.Document{}, connector.ErrGone
 		}
 	}
-	if err != nil || !info.Mode().IsRegular() || info.Size() > parse.MaxFileBytes {
+	if err != nil || !info.Mode().IsRegular() || info.Size() > int64(parse.MaxFileBytes) {
 		// Missing or not a file.
 		return connector.Document{}, connector.ErrGone
 	}

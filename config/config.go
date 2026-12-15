@@ -1,226 +1,528 @@
-// Package config reads Quarry's settings from the environment.
+// Package config reads Quarry's settings: built-in defaults, then an
+// optional YAML settings file, then QUARRY_* environment variables, each
+// overriding the one before. docs/settings.md lists every setting.
 package config
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
-	"time"
+
+	"go.yaml.in/yaml/v3"
 
 	"github.com/dholliday3/quarry/rerank"
 )
 
-// DefaultAddr is where the server listens unless QUARRY_ADDR says
+// DefaultAddr is where the server listens unless server.addr says
 // otherwise.
 const DefaultAddr = "127.0.0.1:7700"
 
-// maxPoolSize bounds QUARRY_DATABASE_POOL_SIZE, which is passed on as an
-// int32.
+// FileEnv names the variable that points at the settings file, for
+// commands run without --config.
+const FileEnv = "QUARRY_CONFIG"
+
+// Where a setting's value came from.
+const (
+	SourceDefault = "default"
+	SourceFile    = "file"
+	SourceEnv     = "env"
+)
+
+// maxPoolSize bounds database.pool_size, which is passed on as an int32.
 const maxPoolSize = 10000
 
-type Config struct {
-	DatabaseURL  string
-	DatabaseConn int32
-	// SQLitePath is the database file when DatabaseURL is a sqlite: or
-	// file: URL (the small tier, see docs/sqlite-tier.md); empty for
-	// Postgres.
-	SQLitePath string
-	Addr       string
-	Tenant     string
-	// AdminToken, when set, is imported as an admin token on start.
-	AdminToken string
-	MasterKey  string
-	FilesRoot  string
-
-	EmbeddingsURL           string
-	EmbeddingsKey           string
-	EmbeddingsModel         string
-	EmbeddingsQueryPrefix   string
-	EmbeddingsPassagePrefix string
-	MinSimilarity           float64
-	HashDims                int
-	// EmbeddingsConcurrency is how many embedding requests run at once.
-	EmbeddingsConcurrency int
-	// QueryCacheSize is how many query embeddings are kept (0: none);
-	// QueryCacheTTL how long each is kept.
-	QueryCacheSize int
-	QueryCacheTTL  time.Duration
-
-	RequireBM25 bool
-	// Fusion and HybridAlpha: how hybrid search merges keyword and vector
-	// results (search.Fusion), and the vector weight in score fusion.
-	Fusion      string
-	HybridAlpha float64
-	// AssistURL, AssistModel and AssistKey set the chat model (any
-	// OpenAI-compatible endpoint) for LLM-assisted search.
-	AssistURL, AssistModel, AssistKey string
-	// AssistConcurrency caps assisted searches running at once.
-	AssistConcurrency int
-	RerankProvider    string
-	RerankKey         string
-	RerankModel       string
-	RerankURL         string
-	SyncInterval      time.Duration
-	SyncWorkers       int
-	// SearchLogDays keeps each search this many days; 0 (the default)
-	// keeps no log and deletes any kept before.
-	SearchLogDays     int
-	AllowCustomEndpts bool
-	LogLevel          string
+// Setting describes one setting: its file key, variable and default, and
+// where in a Config it lives.
+type Setting struct {
+	Key     string // dotted file key, such as server.addr
+	Env     string
+	Default string
+	// Secret is "" for plain values, "true" for secrets, "url" for a URL
+	// whose password is the secret.
+	Secret string
+	index  []int
 }
 
-// FromEnv reads QUARRY_* variables. Every setting is listed in the README.
-func FromEnv() (Config, error) {
-	c := Config{
-		DatabaseURL:             strings.TrimSpace(os.Getenv("QUARRY_DATABASE_URL")),
-		Addr:                    env("QUARRY_ADDR", DefaultAddr),
-		Tenant:                  env("QUARRY_TENANT", "default"),
-		AdminToken:              os.Getenv("QUARRY_ADMIN_TOKEN"),
-		MasterKey:               os.Getenv("QUARRY_MASTER_KEY"),
-		FilesRoot:               os.Getenv("QUARRY_FILES_ROOT"),
-		EmbeddingsURL:           strings.TrimSpace(os.Getenv("QUARRY_EMBEDDINGS_URL")),
-		EmbeddingsKey:           os.Getenv("QUARRY_EMBEDDINGS_KEY"),
-		EmbeddingsModel:         os.Getenv("QUARRY_EMBEDDINGS_MODEL"),
-		EmbeddingsQueryPrefix:   os.Getenv("QUARRY_EMBEDDINGS_QUERY_PREFIX"),
-		EmbeddingsPassagePrefix: os.Getenv("QUARRY_EMBEDDINGS_PASSAGE_PREFIX"),
-		RerankProvider:          os.Getenv("QUARRY_RERANK_PROVIDER"),
-		AssistURL:               strings.TrimSpace(os.Getenv("QUARRY_ASSIST_URL")),
-		AssistModel:             strings.TrimSpace(os.Getenv("QUARRY_ASSIST_MODEL")),
-		AssistKey:               os.Getenv("QUARRY_ASSIST_KEY"),
-		RerankKey:               os.Getenv("QUARRY_RERANK_KEY"),
-		RerankModel:             os.Getenv("QUARRY_RERANK_MODEL"),
-		RerankURL:               strings.TrimSpace(os.Getenv("QUARRY_RERANK_URL")),
-		LogLevel:                env("QUARRY_LOG_LEVEL", "info"),
-	}
-	var err error
-	ints := []struct {
-		name string
-		dst  *int
-		def  int
-	}{{"QUARRY_HASH_DIMS", &c.HashDims, 256}, {"QUARRY_EMBEDDINGS_CONCURRENCY", &c.EmbeddingsConcurrency, 4}, {"QUARRY_QUERY_CACHE_SIZE", &c.QueryCacheSize, 2000}, {"QUARRY_ASSIST_CONCURRENCY", &c.AssistConcurrency, 4}, {"QUARRY_SYNC_WORKERS", &c.SyncWorkers, 2}, {"QUARRY_SEARCH_LOG_DAYS", &c.SearchLogDays, 0}}
-	for _, i := range ints {
-		if *i.dst, err = intEnv(i.name, i.def); err != nil {
-			return c, err
+// Settings lists every setting in the order of Config's fields.
+func Settings() []Setting {
+	var out []Setting
+	var walk func(t reflect.Type, prefix string, index []int)
+	walk = func(t reflect.Type, prefix string, index []int) {
+		for i := range t.NumField() {
+			f := t.Field(i)
+			name := f.Tag.Get("yaml")
+			if name == "" || name == "-" {
+				continue
+			}
+			idx := append(slices.Clone(index), i)
+			if f.Type.Kind() == reflect.Struct {
+				walk(f.Type, prefix+name+".", idx)
+				continue
+			}
+			out = append(out, Setting{Key: prefix + name, Env: f.Tag.Get("env"), Default: f.Tag.Get("default"),
+				Secret: f.Tag.Get("secret"), index: idx})
 		}
 	}
-	conns, err := intEnv("QUARRY_DATABASE_POOL_SIZE", 10)
-	if err != nil {
-		return c, err
-	}
-	if conns > maxPoolSize {
-		return c, fmt.Errorf("QUARRY_DATABASE_POOL_SIZE must be at most %d", maxPoolSize)
-	}
-	c.DatabaseConn = int32(conns)
-	if c.SQLitePath, err = SQLitePath(c.DatabaseURL); err != nil {
-		return c, err
-	}
-	if c.SQLitePath != "" {
-		// An absolute path, so the server and the CLI open the same file
-		// from any directory, and the logs say which.
-		if c.SQLitePath, err = filepath.Abs(c.SQLitePath); err != nil {
-			return c, fmt.Errorf("QUARRY_DATABASE_URL: %w", err)
-		}
-		if strings.TrimSpace(os.Getenv("QUARRY_DATABASE_POOL_SIZE")) == "" {
-			c.DatabaseConn = 0 // the SQLite default: a few read connections
+	walk(reflect.TypeFor[Config](), "", nil)
+	return out
+}
+
+// Lookup returns the setting with this file key.
+func Lookup(key string) (Setting, bool) {
+	for _, s := range Settings() {
+		if s.Key == key {
+			return s, true
 		}
 	}
-	secs, err := intEnv("QUARRY_SYNC_INTERVAL_SECS", 900)
+	return Setting{}, false
+}
+
+// Name is how messages name a setting: its variable and its file key, so
+// an operator finds it whichever way they set it.
+func (s Setting) Name() string { return s.Env + " (" + s.Key + ")" }
+
+// name is Name for a key known to exist.
+func name(key string) string {
+	s, ok := Lookup(key)
+	if !ok {
+		panic("config: no setting " + key)
+	}
+	return s.Name()
+}
+
+// Value returns the setting's field in c.
+func (s Setting) Value(c *Config) reflect.Value {
+	return reflect.ValueOf(c).Elem().FieldByIndex(s.index)
+}
+
+// Defaults returns every setting at its built-in default.
+func Defaults() Config {
+	var c Config
+	c.Sources = map[string]string{}
+	for _, s := range Settings() {
+		if err := set(s.Value(&c), s.Default); err != nil {
+			panic("config: bad default for " + s.Key + ": " + err.Error())
+		}
+		c.Sources[s.Key] = SourceDefault
+	}
+	return c
+}
+
+// FromEnv reads the settings file QUARRY_CONFIG names, if any, and the
+// environment. Every setting is listed in docs/settings.md.
+func FromEnv() (Config, error) { return Load(os.Getenv(FileEnv)) }
+
+// Load reads the settings file at path (none when path is empty), then
+// the environment, and checks the result.
+func Load(path string) (Config, error) {
+	c, err := Read(path)
 	if err != nil {
-		return c, err
-	}
-	if secs == 0 {
-		// The runner would read 0 as its own default, 15 minutes; say so
-		// rather than quietly sync on another schedule than the one set.
-		return c, fmt.Errorf("QUARRY_SYNC_INTERVAL_SECS must be 1 or more; scheduled syncs cannot be turned off, only spaced out")
-	}
-	c.SyncInterval = time.Duration(secs) * time.Second
-	if c.MinSimilarity, err = floatEnv("QUARRY_MIN_SIMILARITY", 0); err != nil {
-		return c, err
-	}
-	ttl, err := intEnv("QUARRY_QUERY_CACHE_TTL_SECS", 3600)
-	if err != nil {
-		return c, err
-	}
-	if ttl < 0 || c.QueryCacheSize < 0 {
-		return c, fmt.Errorf("QUARRY_QUERY_CACHE_SIZE and QUARRY_QUERY_CACHE_TTL_SECS must be 0 or more")
-	}
-	c.QueryCacheTTL = time.Duration(ttl) * time.Second
-	c.Fusion = os.Getenv("QUARRY_FUSION")
-	if c.HybridAlpha, err = floatEnv("QUARRY_HYBRID_ALPHA", 0.5); err != nil {
-		return c, err
-	}
-	if c.RequireBM25, err = boolEnv("QUARRY_SEARCH_REQUIRE_BM25", false); err != nil {
-		return c, err
-	}
-	if c.AllowCustomEndpts, err = boolEnv("QUARRY_ALLOW_CUSTOM_ENDPOINTS", false); err != nil {
 		return c, err
 	}
 	return c, c.validate()
 }
 
-func (c Config) validate() error {
-	if (c.AssistURL == "") != (c.AssistModel == "") || (c.AssistKey != "" && c.AssistURL == "") {
-		return fmt.Errorf("set both QUARRY_ASSIST_URL and QUARRY_ASSIST_MODEL (and QUARRY_ASSIST_KEY if it needs one), or none")
+// Read is Load without the checks that the settings make sense together:
+// defaults, then the file, then the environment.
+func Read(path string) (Config, error) {
+	c := Defaults()
+	if path = strings.TrimSpace(path); path != "" {
+		if err := c.readFile(path); err != nil {
+			return c, err
+		}
 	}
-	if err := httpURL("QUARRY_ASSIST_URL", c.AssistURL, "https://api.openai.com/v1"); err != nil {
+	if err := c.readEnv(); err != nil {
+		return c, err
+	}
+	return c, nil
+}
+
+// readFile applies a settings file. Unknown keys and values of the wrong
+// type are errors that name the key: a misspelt setting would otherwise
+// quietly keep its default, which can be the wider one.
+func (c *Config) readFile(path string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("settings file: %w", err)
+	}
+	c.File = path
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return fmt.Errorf("settings file %s: %w", path, err)
+	}
+	if len(doc.Content) > 0 {
+		if err := c.applyNode(path, doc.Content[0], reflect.ValueOf(c).Elem(), ""); err != nil {
+			return err
+		}
+	}
+	// The walk above gives the clearer message; decoding once more with
+	// known fields only is a second guard against a key slipping by.
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	var check Config
+	if err := dec.Decode(&check); err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("settings file %s: %w", path, err)
+	}
+	if c.holdsSecret() {
+		if info, err := os.Stat(path); err == nil && runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+			c.Notes = append(c.Notes, fmt.Sprintf("settings file %s holds secrets and can be read by other users (mode %04o); make it private with chmod 600, or keep secrets in the environment instead", path, info.Mode().Perm()))
+		}
+	}
+	return nil
+}
+
+// applyNode sets the fields of v (a settings struct) from a YAML mapping.
+func (c *Config) applyNode(path string, n *yaml.Node, v reflect.Value, prefix string) error {
+	if n.Kind == yaml.ScalarNode && n.Tag == "!!null" {
+		return nil // a section with every key commented out
+	}
+	if n.Kind != yaml.MappingNode {
+		where := "the settings file"
+		if prefix != "" {
+			where = strings.TrimSuffix(prefix, ".")
+		}
+		return fmt.Errorf("settings file %s line %d: %s must be a mapping of settings", path, n.Line, where)
+	}
+	t := v.Type()
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		k, val := n.Content[i], n.Content[i+1]
+		field := -1
+		var known []string
+		for j := range t.NumField() {
+			tag := t.Field(j).Tag.Get("yaml")
+			if tag == "" || tag == "-" {
+				continue
+			}
+			known = append(known, tag)
+			if tag == k.Value {
+				field = j
+			}
+		}
+		key := prefix + k.Value
+		if field < 0 {
+			return fmt.Errorf("settings file %s line %d: unknown setting %q; %s takes %s (see docs/settings.md)", path, k.Line, key, sectionName(prefix), strings.Join(known, ", "))
+		}
+		fv := v.Field(field)
+		if fv.Kind() == reflect.Struct {
+			if err := c.applyNode(path, val, fv, key+"."); err != nil {
+				return err
+			}
+			continue
+		}
+		if val.Kind == yaml.ScalarNode && val.Tag == "!!null" {
+			continue // "key:" with no value: the default stands
+		}
+		if fv.Kind() == reflect.Slice && val.Kind == yaml.ScalarNode {
+			// A single value, or a comma-separated list as in the variable.
+			if err := set(fv, val.Value); err != nil {
+				return fmt.Errorf("settings file %s line %d: %s: %v", path, val.Line, key, err)
+			}
+		} else {
+			if val.Kind != yaml.ScalarNode && fv.Kind() != reflect.Slice {
+				return fmt.Errorf("settings file %s line %d: %s takes a single value", path, val.Line, key)
+			}
+			if fv.Kind() == reflect.String && val.Tag != "!!str" {
+				// Not a quoted or plain string: a number or true/false
+				// meant as text is taken as written.
+				fv.SetString(val.Value)
+			} else if err := decodeNode(val, fv); err != nil {
+				return fmt.Errorf("settings file %s line %d: %s: %v", path, val.Line, key, err)
+			}
+		}
+		if fv.Kind() == reflect.Int && fv.Int() < 0 {
+			return fmt.Errorf("settings file %s line %d: %s must be 0 or more", path, val.Line, key)
+		}
+		c.Sources[key] = SourceFile
+	}
+	return nil
+}
+
+func sectionName(prefix string) string {
+	if prefix == "" {
+		return "the file's top level"
+	}
+	return strings.TrimSuffix(prefix, ".")
+}
+
+// decodeNode decodes a YAML value into fv, with a message in plain words
+// for a value of the wrong type.
+func decodeNode(n *yaml.Node, fv reflect.Value) error {
+	p := reflect.New(fv.Type())
+	if err := n.Decode(p.Interface()); err != nil {
+		switch fv.Kind() {
+		case reflect.Int:
+			return fmt.Errorf("must be a whole number, not %q", n.Value)
+		case reflect.Float64:
+			return fmt.Errorf("must be a number, not %q", n.Value)
+		case reflect.Bool:
+			return fmt.Errorf("must be true or false, not %q", n.Value)
+		case reflect.Slice:
+			return fmt.Errorf("must be a list of text values")
+		}
 		return err
 	}
-	if c.AssistURL != "" && c.AssistConcurrency < 1 {
-		return fmt.Errorf("QUARRY_ASSIST_CONCURRENCY must be 1 or more")
+	fv.Set(p.Elem())
+	return nil
+}
+
+// readEnv applies QUARRY_* variables, and notes any that look like
+// settings but are not: the environment is shared with other software, so
+// an unknown name is a warning, not an error.
+func (c *Config) readEnv() error {
+	known := map[string]bool{}
+	for _, s := range Settings() {
+		known[s.Env] = true
+		raw, ok := os.LookupEnv(s.Env)
+		if !ok || strings.TrimSpace(raw) == "" {
+			continue
+		}
+		v := raw
+		if s.Secret != "true" {
+			v = strings.TrimSpace(raw)
+		}
+		if err := set(s.Value(c), v); err != nil {
+			return fmt.Errorf("%s %v", s.Env, err)
+		}
+		c.Sources[s.Key] = SourceEnv
 	}
-	if c.EmbeddingsConcurrency < 1 {
-		return fmt.Errorf("QUARRY_EMBEDDINGS_CONCURRENCY must be 1 or more")
+	var unknown []string
+	for _, kv := range os.Environ() {
+		k, v, _ := strings.Cut(kv, "=")
+		if !strings.HasPrefix(k, "QUARRY_") || known[k] || notSetting(k) || strings.TrimSpace(v) == "" {
+			continue
+		}
+		unknown = append(unknown, k)
 	}
-	if c.HashDims < 1 {
-		return fmt.Errorf("QUARRY_HASH_DIMS must be 1 or more")
+	slices.Sort(unknown)
+	for _, k := range unknown {
+		c.Notes = append(c.Notes, fmt.Sprintf("%s is set but is not a Quarry setting; check its spelling against docs/settings.md", k))
 	}
-	if c.DatabaseURL == "" {
-		return fmt.Errorf("QUARRY_DATABASE_URL is required")
+	return nil
+}
+
+// notSetting says whether a QUARRY_ variable is one Quarry reads for
+// something other than a setting, or reports on its own.
+func notSetting(k string) bool {
+	switch k {
+	case FileEnv, "QUARRY_SEARCH": // QUARRY_SEARCH: validate names it
+		return true
+	}
+	for _, p := range []string{
+		"QUARRY_SOURCE_",   // values for env: references in source configs
+		"QUARRY_TEST_",     // the test suite
+		"QUARRY_BENCH_",    // quarry-bench
+		"QUARRY_TYPESENSE", // removed; validate names it
+	} {
+		if strings.HasPrefix(k, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// set parses s into v by v's type. Whole numbers are never negative.
+func set(v reflect.Value, s string) error {
+	switch v.Kind() {
+	case reflect.String:
+		v.SetString(s)
+	case reflect.Int:
+		if s == "" {
+			v.SetInt(0)
+			return nil
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(s))
+		if err != nil || n < 0 {
+			return fmt.Errorf("must be a whole number, 0 or more, not %q", s)
+		}
+		v.SetInt(int64(n))
+	case reflect.Float64:
+		if s == "" {
+			v.SetFloat(0)
+			return nil
+		}
+		f, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+		if err != nil {
+			return fmt.Errorf("must be a number, not %q", s)
+		}
+		v.SetFloat(f)
+	case reflect.Bool:
+		if s == "" {
+			v.SetBool(false)
+			return nil
+		}
+		b, err := strconv.ParseBool(strings.TrimSpace(s))
+		if err != nil {
+			return fmt.Errorf("must be true or false, not %q", s)
+		}
+		v.SetBool(b)
+	case reflect.Slice:
+		var list []string
+		for _, item := range strings.Split(s, ",") {
+			if item = strings.TrimSpace(item); item != "" {
+				list = append(list, item)
+			}
+		}
+		v.Set(reflect.ValueOf(list))
+	default:
+		return fmt.Errorf("unsupported setting type %s", v.Type())
+	}
+	return nil
+}
+
+// holdsSecret says whether the settings file set a secret.
+func (c *Config) holdsSecret() bool {
+	for _, s := range Settings() {
+		if c.Sources[s.Key] != SourceFile {
+			continue
+		}
+		switch s.Secret {
+		case "true":
+			return true
+		case "url":
+			if u, err := url.Parse(s.Value(c).String()); err == nil && u.User != nil {
+				if _, ok := u.User.Password(); ok {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// IsSet says whether a setting was given in the file or the environment,
+// rather than left at its default.
+func (c *Config) IsSet(key string) bool {
+	src, ok := c.Sources[key]
+	return ok && src != SourceDefault
+}
+
+func (c *Config) validate() error {
+	c.Database.URL = strings.TrimSpace(c.Database.URL)
+	c.Embeddings.URL = strings.TrimSpace(c.Embeddings.URL)
+	c.Assist.URL = strings.TrimSpace(c.Assist.URL)
+	c.Assist.Model = strings.TrimSpace(c.Assist.Model)
+	c.Rerank.URL = strings.TrimSpace(c.Rerank.URL)
+	if c.Database.PoolSize > maxPoolSize {
+		return fmt.Errorf("%s must be at most %d", name("database.pool_size"), maxPoolSize)
+	}
+	var err error
+	if c.SQLitePath, err = SQLitePath(c.Database.URL); err != nil {
+		return err
+	}
+	if c.SQLitePath != "" {
+		// An absolute path, so the server and the CLI open the same file
+		// from any directory, and the logs say which.
+		if c.SQLitePath, err = filepath.Abs(c.SQLitePath); err != nil {
+			return fmt.Errorf("QUARRY_DATABASE_URL: %w", err)
+		}
+		if !c.IsSet("database.pool_size") {
+			c.Database.PoolSize = 0 // the SQLite default: a few read connections
+		}
+	}
+	if c.Sync.IntervalSecs == 0 {
+		// The runner would read 0 as its own default, 15 minutes; say so
+		// rather than quietly sync on another schedule than the one set.
+		return fmt.Errorf("%s must be 1 or more; scheduled syncs cannot be turned off, only spaced out", name("sync.interval_secs"))
+	}
+	if (c.Assist.URL == "") != (c.Assist.Model == "") || (c.Assist.Key != "" && c.Assist.URL == "") {
+		return fmt.Errorf("set both QUARRY_ASSIST_URL and QUARRY_ASSIST_MODEL (assist.url and assist.model, and assist.key if it needs one), or none")
+	}
+	if err := httpURL("assist.url", c.Assist.URL, "https://api.openai.com/v1"); err != nil {
+		return err
+	}
+	if c.Assist.URL != "" && c.Assist.Concurrency < 1 {
+		return fmt.Errorf("%s must be 1 or more", name("assist.concurrency"))
+	}
+	for _, k := range []string{"embeddings.concurrency", "embeddings.hash_dims", "search.default_limit", "search.max_limit",
+		"search.passages_per_document", "assist.rewrite_timeout_secs", "assist.pick_timeout_secs", "assist.max_candidates",
+		"rerank.timeout_secs", "limits.max_query_bytes", "limits.max_filter_values", "fetch.reader_ttl_secs",
+		"parse.max_file_bytes", "parse.max_text_bytes", "parse.pdf_timeout_secs", "connectors.http_timeout_secs"} {
+		s, _ := Lookup(k)
+		if s.Value(c).Int() < 1 {
+			return fmt.Errorf("%s must be 1 or more", s.Name())
+		}
+	}
+	if c.Search.MaxLimit > MaxSearchLimit {
+		return fmt.Errorf("%s must be at most %d", name("search.max_limit"), MaxSearchLimit)
+	}
+	if c.Search.DefaultLimit > c.Search.MaxLimit {
+		return fmt.Errorf("%s must be at most %s, %d", name("search.default_limit"), name("search.max_limit"), c.Search.MaxLimit)
+	}
+	if c.Search.PassagesPerDocument > 10 {
+		return fmt.Errorf("%s must be at most 10", name("search.passages_per_document"))
+	}
+	if c.Assist.MaxCandidates > 50 {
+		return fmt.Errorf("%s must be at most 50: the model reads every candidate's passages", name("assist.max_candidates"))
+	}
+	if c.Limits.SearchBodyBytes < 1024 {
+		return fmt.Errorf("%s must be at least 1024", name("limits.search_body_bytes"))
+	}
+	if c.Limits.MaxBodyBytes < 64<<10 {
+		return fmt.Errorf("%s must be at least 65536", name("limits.max_body_bytes"))
+	}
+	if c.Parse.PDFMemoryBytes < 64<<20 {
+		return fmt.Errorf("%s must be at least 67108864 (64 MiB): the parser itself needs that much", name("parse.pdf_memory_bytes"))
+	}
+	if c.Connectors.Intercom.ReconcileHours > 24*365 {
+		return fmt.Errorf("%s must be at most 8760", name("connectors.intercom.reconcile_hours"))
+	}
+	if c.Database.URL == "" {
+		return fmt.Errorf("%s is required", name("database.url"))
 	}
 	// Typesense was removed; an install still asking for it should hear so
 	// rather than quietly search in Postgres.
 	if s := os.Getenv("QUARRY_SEARCH"); s != "" && s != "postgres" {
 		return fmt.Errorf("QUARRY_SEARCH=%s is no longer supported: Quarry searches in its database (Postgres or SQLite); unset QUARRY_SEARCH and the QUARRY_TYPESENSE_* settings", s)
 	}
-	if (c.EmbeddingsURL == "") != (c.EmbeddingsModel == "") || (c.EmbeddingsKey != "" && c.EmbeddingsURL == "") {
-		return fmt.Errorf("set both QUARRY_EMBEDDINGS_URL and QUARRY_EMBEDDINGS_MODEL (and QUARRY_EMBEDDINGS_KEY if it needs one), or none for the offline hashing embedder")
+	if (c.Embeddings.URL == "") != (c.Embeddings.Model == "") || (c.Embeddings.Key != "" && c.Embeddings.URL == "") {
+		return fmt.Errorf("set both QUARRY_EMBEDDINGS_URL and QUARRY_EMBEDDINGS_MODEL (embeddings.url and embeddings.model, and embeddings.key if it needs one), or none for the offline hashing embedder")
 	}
-	if err := httpURL("QUARRY_EMBEDDINGS_URL", c.EmbeddingsURL, "https://api.openai.com/v1"); err != nil {
+	if err := httpURL("embeddings.url", c.Embeddings.URL, "https://api.openai.com/v1"); err != nil {
 		return err
 	}
-	if c.RerankProvider == "" && (c.RerankURL != "" || c.RerankKey != "" || c.RerankModel != "") {
-		return fmt.Errorf("QUARRY_RERANK_URL, _KEY and _MODEL need QUARRY_RERANK_PROVIDER")
+	if c.Rerank.Provider == "" && (c.Rerank.URL != "" || c.Rerank.Key != "" || c.Rerank.Model != "") {
+		return fmt.Errorf("QUARRY_RERANK_URL, _KEY and _MODEL (rerank.url, key and model) need QUARRY_RERANK_PROVIDER (rerank.provider)")
 	}
-	if _, known := rerank.Providers[c.RerankProvider]; c.RerankProvider != "" && !known && c.RerankURL == "" {
-		return fmt.Errorf("QUARRY_RERANK_PROVIDER must be cohere, voyage or jina, or set QUARRY_RERANK_URL")
+	if _, known := rerank.Providers[c.Rerank.Provider]; c.Rerank.Provider != "" && !known && c.Rerank.URL == "" {
+		return fmt.Errorf("%s must be cohere, voyage or jina, or set QUARRY_RERANK_URL (rerank.url)", name("rerank.provider"))
 	}
-	if err := httpURL("QUARRY_RERANK_URL", c.RerankURL, "https://api.cohere.com/v2"); err != nil {
+	if err := httpURL("rerank.url", c.Rerank.URL, "https://api.cohere.com/v2"); err != nil {
 		return err
 	}
-	if c.MinSimilarity < 0 || c.MinSimilarity >= 1 {
-		return fmt.Errorf("QUARRY_MIN_SIMILARITY must be at least 0 and below 1")
+	if c.Search.MinSimilarity < 0 || c.Search.MinSimilarity >= 1 {
+		return fmt.Errorf("%s must be at least 0 and below 1", name("search.min_similarity"))
 	}
-	if c.HybridAlpha <= 0 || c.HybridAlpha > 1 {
-		return fmt.Errorf("QUARRY_HYBRID_ALPHA must be above 0 and at most 1")
+	if c.Search.HybridAlpha <= 0 || c.Search.HybridAlpha > 1 {
+		return fmt.Errorf("%s must be above 0 and at most 1", name("search.hybrid_alpha"))
 	}
-	if c.AdminToken != "" && len(c.AdminToken) < 24 {
-		return fmt.Errorf("QUARRY_ADMIN_TOKEN must be at least 24 characters")
+	if c.Auth.AdminToken != "" && len(c.Auth.AdminToken) < 24 {
+		return fmt.Errorf("%s must be at least 24 characters", name("auth.admin_token"))
 	}
 	return nil
 }
 
+// MaxSearchLimit is the most search.max_limit may be: each document
+// returned costs index candidates and a stored-document check.
+const MaxSearchLimit = 200
+
 // httpURL checks that an endpoint setting, when set, is an http(s) URL
 // with a host, so a typo fails at start rather than at the first request.
-func httpURL(name, value, example string) error {
+func httpURL(key, value, example string) error {
 	if value == "" {
 		return nil
 	}
 	u, err := url.Parse(value)
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-		return fmt.Errorf("%s must be an http(s) URL, such as %s", name, example)
+		return fmt.Errorf("%s must be an http(s) URL, such as %s", name(key), example)
 	}
 	return nil
 }
@@ -263,47 +565,4 @@ func SQLitePath(dbURL string) (string, error) {
 func isDrive(path string) bool {
 	return len(path) >= 4 && path[0] == '/' && path[2] == ':' && (path[3] == '/' || path[3] == '\\') &&
 		('a' <= path[1]|0x20 && path[1]|0x20 <= 'z')
-}
-
-func env(name, def string) string {
-	if v := strings.TrimSpace(os.Getenv(name)); v != "" {
-		return v
-	}
-	return def
-}
-
-func intEnv(name string, def int) (int, error) {
-	v := strings.TrimSpace(os.Getenv(name))
-	if v == "" {
-		return def, nil
-	}
-	n, err := strconv.Atoi(v)
-	if err != nil || n < 0 {
-		return 0, fmt.Errorf("%s must be a whole number, not %q", name, v)
-	}
-	return n, nil
-}
-
-func floatEnv(name string, def float64) (float64, error) {
-	v := strings.TrimSpace(os.Getenv(name))
-	if v == "" {
-		return def, nil
-	}
-	f, err := strconv.ParseFloat(v, 64)
-	if err != nil {
-		return 0, fmt.Errorf("%s must be a number, not %q", name, v)
-	}
-	return f, nil
-}
-
-func boolEnv(name string, def bool) (bool, error) {
-	v := strings.TrimSpace(os.Getenv(name))
-	if v == "" {
-		return def, nil
-	}
-	b, err := strconv.ParseBool(v)
-	if err != nil {
-		return false, fmt.Errorf("%s must be true or false, not %q", name, v)
-	}
-	return b, nil
 }

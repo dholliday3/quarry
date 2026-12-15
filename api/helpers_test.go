@@ -101,7 +101,8 @@ func testRegistry() *connector.Registry {
 	return reg
 }
 
-func newEnv(t *testing.T) *env {
+// newEnv starts the API; opts change its Deps, as settings would.
+func newEnv(t *testing.T, opts ...func(*Deps)) *env {
 	t.Helper()
 	e := testenv.Engine(t)
 	reg := testRegistry()
@@ -112,7 +113,11 @@ func newEnv(t *testing.T) *env {
 	runner := &syncer.Runner{Engine: e, Registry: reg, Secrets: sec, Lease: time.Minute}
 	e.LiveFetch = runner.Fetcher
 	logs := &logBuffer{}
-	h := New(Deps{Engine: e, Runner: runner, Secrets: sec, Log: slogTo(logs), Tenant: testenv.Tenant})
+	d := Deps{Engine: e, Runner: runner, Secrets: sec, Log: slogTo(logs), Tenant: testenv.Tenant}
+	for _, o := range opts {
+		o(&d)
+	}
+	h := New(d)
 	t.Cleanup(h.Close) // after the server below stops
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)

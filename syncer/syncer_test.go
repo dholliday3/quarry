@@ -397,3 +397,30 @@ func TestStoredConfigWithAnUnknownKeyStillBuilds(t *testing.T) {
 		t.Error("a key of the wrong type is refused")
 	}
 }
+
+// fetch.reader_ttl_secs: a reader older than Runner.FetchTTL is built
+// again.
+func TestFetcherTTL(t *testing.T) {
+	e := testenv.Engine(t)
+	ctx := context.Background()
+	var builds atomic.Int64
+	reg := connector.NewRegistry()
+	reg.Register("live", func(json.RawMessage, connector.Env) (connector.Connector, error) {
+		return live{id: builds.Add(1)}, nil
+	})
+	sec, _ := secrets.New(e.Store, "")
+	r := &syncer.Runner{Engine: e, Registry: reg, Secrets: sec, FetchTTL: time.Nanosecond}
+	src, err := e.Store.CreateSource(ctx, model.Source{TenantID: testenv.Tenant, Kind: "live", Name: "l", ContentMode: model.IndexOnly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		if _, err := r.Fetcher(ctx, src); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if builds.Load() != 3 {
+		t.Errorf("%d builds for 3 fetches past the reader's TTL", builds.Load())
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 // pdfChildArg makes the test binary act as the PDF child.
@@ -59,5 +60,23 @@ func TestIsolatedPDF(t *testing.T) {
 	}
 	if _, err := Extract("b.pdf", []byte("%PDF-1.4 not really")); err == nil {
 		t.Error("a broken PDF fails in the child")
+	}
+}
+
+// parse.pdf_timeout_secs and parse.pdf_memory_bytes reach the child.
+func TestPDFLimits(t *testing.T) {
+	defer func(f func([]byte) (string, error)) { PDF = f }(PDF)
+	defer SetPDFLimits(DefaultPDFMemory, DefaultPDFTimeout)
+	SetPDFLimits(DefaultPDFMemory, time.Nanosecond)
+	if err := IsolatePDF(pdfChildArg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Extract("a.pdf", onePagePDF("slow")); err == nil || !strings.Contains(err.Error(), "too long") {
+		t.Errorf("a PDF past the time limit: %v", err)
+	}
+	// A child given a bad limit fails rather than running unlimited.
+	t.Setenv(childLimits, "lots,1")
+	if err := PDFChild(); err == nil {
+		t.Error("the child accepted a bad limit")
 	}
 }

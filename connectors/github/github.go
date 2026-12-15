@@ -174,6 +174,9 @@ func New(config json.RawMessage, env connector.Env) (connector.Connector, error)
 		}
 		c.emails[strings.ToLower(login)] = acl.NormalizeEmail(email)
 	}
+	if cfg.ReconcileHours == nil {
+		cfg.ReconcileHours = env.GitHubReconcileHours
+	}
 	if cfg.ReconcileHours != nil {
 		if *cfg.ReconcileHours < 0 {
 			return nil, errors.New("github source config: reconcile_hours must be 0 or more")
