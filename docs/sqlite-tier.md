@@ -239,8 +239,8 @@ go run ./cmd/quarry-advise -dims 1536 -growth 3 -json ~/shared-drive-export
 ```
 
 1. **Scan**: lists files and their sizes, kinds and modification times,
-   by the files connector's rules (hidden files, size cap, symlinks inside
-   the folder only, folders a `.quarry-acl` closes). Nothing is read or
+   by the files connector's rules (hidden files, size cap, symlinks followed only
+   inside the folder and between folders with the same ACL, folders a `.quarry-acl` closes). Nothing is read or
    stored. (`advisor.Scanner` is the interface a connector can implement to
    scan without reading content; `advisor.Dir` is the folder version.)
 2. **Estimate**: text per kind (PDFs and slides hold little text for their

@@ -32,6 +32,7 @@ import (
 	"github.com/dholliday3/quarry/embed"
 	"github.com/dholliday3/quarry/engine"
 	"github.com/dholliday3/quarry/model"
+	"github.com/dholliday3/quarry/parse"
 	"github.com/dholliday3/quarry/rerank"
 	"github.com/dholliday3/quarry/search"
 	pgsearch "github.com/dholliday3/quarry/search/postgres"
@@ -70,7 +71,7 @@ func main() {
 	case "healthcheck":
 		err = healthcheck(ctx)
 	case "extract-pdf":
-		err = extractPDF()
+		err = parse.PDFChild()
 	case "version", "--version", "-version", "-v":
 		fmt.Println(version)
 	default:
@@ -268,7 +269,7 @@ func loopback(addr string) bool {
 }
 
 func serve(ctx context.Context, stop context.CancelFunc) error {
-	if err := isolatePDF(); err != nil {
+	if err := parse.IsolatePDF("extract-pdf"); err != nil {
 		return err
 	}
 	a, err := open(ctx, true)

@@ -14,7 +14,7 @@ Every built-in connector passes the same conformance suite
 
 | Field | Meaning |
 | --- | --- |
-| `external_id` | The source's own id. Stable for the document's life, unique within the source. |
+| `external_id` | The source's own id. Stable for the document's life, unique within the source. At most 1024 bytes of UTF-8 with no NUL; a document with an id outside that is skipped and counted as failed. |
 | `title` | Shown in results, and searched as the start of the text. |
 | `text` | Plain text. Or send `file` (`name`, `content_base64`) and Quarry extracts the text from PDF, Word, PowerPoint, Excel, HTML, Markdown or plain text. |
 | `url`, `author`, `updated_at` | Optional. `updated_at` is Unix seconds. |
