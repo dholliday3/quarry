@@ -171,6 +171,7 @@ setting (such as `reconcile_hours`), the source's own value wins.
 | `connectors.files.root` | `QUARRY_FILES_ROOT` | (none) | Folder that `files` sources must live under; unset disables them. | |
 | `connectors.files.default_acl` | `QUARRY_FILES_DEFAULT_ACL` | (none) | Who may read the files of a `files` source that sets no `acl` (a list in the file; comma-separated in the variable). Unset, such a source is refused: each must say who may read its folder. Setting it, for example to `["public"]`, shares every such folder that widely. | **opt-in** |
 | `connectors.github.reconcile_hours` | `QUARRY_GITHUB_RECONCILE_HOURS` | `6` | How often a GitHub source lists every issue and pull request to remove deleted ones (0: every run). A source's `reconcile_hours` overrides it. | |
+| `connectors.intercom.conversation_access` | `QUARRY_INTERCOM_CONVERSATION_ACCESS` | `assigned` | Who may read an Intercom conversation, for sources that do not set `conversation_access`: `assigned` limits it to the team and teammate it is assigned to (unassigned ones stay with every teammate); `workspace` lets every teammate read every conversation. A source's own setting wins; a source that sets `workspace` is warned about whenever it is made, changed or synced. | **opt-in** (`workspace`) |
 | `connectors.intercom.reconcile_hours` | `QUARRY_INTERCOM_RECONCILE_HOURS` | `24` | How often an Intercom source lists every conversation to remove deleted ones (0: every run, at most 8760). A source's `reconcile_hours` overrides it. | |
 
 ## Fixed on purpose

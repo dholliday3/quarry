@@ -98,4 +98,6 @@ connectors:
   github:
     # reconcile_hours: 6
   intercom:
+    # Security opt-in: workspace lets every teammate read every conversation.
+    # conversation_access: assigned
     # reconcile_hours: 24

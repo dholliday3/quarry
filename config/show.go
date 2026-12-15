@@ -87,6 +87,9 @@ func (c *Config) SecurityOptIns() []OptIn {
 	if len(c.Connectors.Files.DefaultACL) > 0 {
 		add("connectors.files.default_acl", fmt.Sprintf("is %s: files sources that set no acl share their files with these readers", strings.Join(c.Connectors.Files.DefaultACL, ",")))
 	}
+	if c.Connectors.Intercom.ConversationAccess == "workspace" {
+		add("connectors.intercom.conversation_access", "is workspace: every Intercom teammate may read every conversation of sources that do not set their own, not just those assigned to them or their teams")
+	}
 	if c.Connectors.AllowCustomEndpoints {
 		add("connectors.allow_custom_endpoints", "is on: source configs may send their credentials to any API base URL; meant for tests and proxies only")
 	}

@@ -178,7 +178,7 @@ that system's permissions.
 | `google_drive` | Google Drive, My Drive and shared drives | File permissions, read as the owner when needed | Changes feed | No; scheduled |
 | `google_groups` | Google Workspace groups | Directory membership, nested groups flattened | Full membership each run | No; scheduled |
 | `github` | Issues and pull requests, with comments, in one owner's repositories | Repository visibility: public to everyone, internal to the organization's members, private to its collaborators | Full listing every `reconcile_hours`; removed repositories every run | No; scheduled |
-| `intercom` | Intercom conversations (with replies and internal notes) and Help Center articles | Conversations: the workspace's teammates, or with `conversation_access: assigned` the assigned team or teammate; articles: published to everyone, drafts to teammates | Conversations: a full listing every `reconcile_hours`, removed page by page; articles: every run | No; scheduled |
+| `intercom` | Intercom conversations (with replies and internal notes) and Help Center articles | Conversations: the assigned team or teammate (unassigned ones: every teammate), or with `conversation_access: workspace` every teammate; articles: published to everyone, drafts to teammates | Conversations: a full listing every `reconcile_hours`, removed page by page; articles: every run | No; scheduled |
 | `push` | Anything | Whatever the sender maps | Any | Whenever the sender sends |
 
 Every built-in connector refuses a config key it doesn't read when the source
@@ -225,14 +225,14 @@ Ported from the shape of Onyx's MIT-licensed GitHub connector (Copyright (c) 202
 
 ```json
 {"token": "env:QUARRY_SOURCE_INTERCOM_TOKEN", "region": "us",
- "conversation_access": "workspace"}
+ "conversation_access": "assigned"}
 ```
 
 - Intercom has no Go SDK and Onyx has no Intercom connector, so this one is written against Intercom's REST API (version 2.11).
 - `region` is `us` (default), `eu` or `au`. `conversations` and `articles` default to true.
 - The token is an access token from an Intercom app with read access to conversations, teammates, teams and articles.
-- Conversations are never visible to customers. By default every teammate sees every conversation, as in Intercom's default permissions. `conversation_access: "assigned"` limits each conversation to its assigned team and teammate (unassigned ones stay with everyone). Intercom's API doesn't say which teammates may see everything regardless, so this setting can hide a conversation from someone who could open it in Intercom, never the other way round.
-- Changing `conversation_access` makes the next run read every conversation again; switching to `"assigned"` hides them until each is read. A teammate who leaves Intercom loses access at the next run.
+- Conversations are never visible to customers. By default (`conversation_access: "assigned"`) each conversation is limited to its assigned team and teammate; unassigned ones stay with every teammate. Intercom's API doesn't say which teammates may see everything regardless, so this can hide a conversation from someone who could open it in Intercom, never the other way round. `"workspace"` lets every teammate see every conversation, as in Intercom's default permissions; it is a security opt-in, logged as a warning whenever such a source is made, changed or synced. The server's `connectors.intercom.conversation_access` setting (`QUARRY_INTERCOM_CONVERSATION_ACCESS`) applies to sources that don't set it.
+- Changing `conversation_access` makes the next run read every conversation again; switching to `"assigned"` hides them until each is read. So does any config change (`PATCH /v1/sources/{id}`) on an assigned source, since it starts the source over. A teammate who leaves Intercom loses access at the next run.
 - Every teammate Intercom lists counts, including those without an inbox seat. Published articles are treated as public; if your Help Center is private, set `"articles": false` or expect them to be readable by everyone in Quarry.
 - Each run reads conversations updated since the last one, with their newest 500 parts. Every `reconcile_hours` (24 by default) a run lists every conversation by creation time and removes deleted ones a page at a time. Articles are listed in full every run; an article indexed before but missing from the listing is read directly before it is removed.
 - Rate limits (429) are waited out, up to 15 minutes.

@@ -83,6 +83,8 @@ func TestValidate(t *testing.T) {
 		{name: "rerank key alone", env: map[string]string{"QUARRY_RERANK_KEY": "k"}, bad: "QUARRY_RERANK_PROVIDER"},
 		{name: "pool too large", env: map[string]string{"QUARRY_DATABASE_POOL_SIZE": "3000000000"}, bad: "QUARRY_DATABASE_POOL_SIZE"},
 		{name: "pool 0", env: map[string]string{"QUARRY_DATABASE_POOL_SIZE": "0"}},
+		{name: "intercom access", env: map[string]string{"QUARRY_INTERCOM_CONVERSATION_ACCESS": "everyone"}, bad: "QUARRY_INTERCOM_CONVERSATION_ACCESS"},
+		{name: "intercom workspace", env: map[string]string{"QUARRY_INTERCOM_CONVERSATION_ACCESS": "workspace"}},
 		{name: "assist url", env: map[string]string{"QUARRY_ASSIST_URL": "localhost:8080", "QUARRY_ASSIST_MODEL": "m"}, bad: "QUARRY_ASSIST_URL (assist.url) must be an http(s) URL"},
 	} {
 		t.Run(c.name, func(t *testing.T) {

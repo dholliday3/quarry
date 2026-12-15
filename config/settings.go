@@ -137,5 +137,6 @@ type GitHub struct {
 }
 
 type Intercom struct {
-	ReconcileHours int `yaml:"reconcile_hours" env:"QUARRY_INTERCOM_RECONCILE_HOURS" default:"24"`
+	ConversationAccess string `yaml:"conversation_access" env:"QUARRY_INTERCOM_CONVERSATION_ACCESS" default:"assigned"`
+	ReconcileHours     int    `yaml:"reconcile_hours" env:"QUARRY_INTERCOM_RECONCILE_HOURS" default:"24"`
 }

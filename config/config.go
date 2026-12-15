@@ -472,6 +472,9 @@ func (c *Config) validate() error {
 	if c.Parse.PDFMemoryBytes < 64<<20 {
 		return fmt.Errorf("%s must be at least 67108864 (64 MiB): the parser itself needs that much", name("parse.pdf_memory_bytes"))
 	}
+	if a := c.Connectors.Intercom.ConversationAccess; a != "assigned" && a != "workspace" {
+		return fmt.Errorf("%s must be assigned or workspace, not %q", name("connectors.intercom.conversation_access"), a)
+	}
 	if c.Connectors.Intercom.ReconcileHours > 24*365 {
 		return fmt.Errorf("%s must be at most 8760", name("connectors.intercom.reconcile_hours"))
 	}

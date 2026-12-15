@@ -178,6 +178,16 @@ side, and an existing install may notice them:
   `["public"]`, to keep sharing it with everyone), or set
   `connectors.files.default_acl` for every files source, a security
   opt-in that Quarry warns about at start.
+- **Intercom conversations default to `assigned`.** An Intercom source
+  that never set `conversation_access` used to let every teammate read
+  every conversation (`workspace`). Now each conversation is for the team
+  and teammate it is assigned to; unassigned ones stay with every
+  teammate. Its next run hides the conversations it indexed and reads
+  them again with the narrower access, so they are missing from search
+  until each is read. To keep the old behaviour, set
+  `"conversation_access": "workspace"` on the source, or
+  `connectors.intercom.conversation_access: workspace` for every source;
+  both are security opt-ins that Quarry warns about.
 
 A database written by a pre-release build needs no manual steps: the
 server upgrades it on start. It may first rebuild the BM25 index (searches

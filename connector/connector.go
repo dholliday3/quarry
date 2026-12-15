@@ -121,6 +121,10 @@ type Env struct {
 	// defaults for those sources' reconcile_hours (connectors.* settings);
 	// a source's own config wins, and nil means the connector's own default.
 	GitHubReconcileHours, IntercomReconcileHours *int
+	// IntercomConversationAccess is the conversation_access of Intercom
+	// sources that set none (connectors.intercom.conversation_access);
+	// empty means "assigned".
+	IntercomConversationAccess string
 	// StoredConfig says the config was accepted when its source was made
 	// and is now read again for a sync or a live read. Env.DecodeConfig
 	// then logs unknown keys and ignores them instead of refusing them: a
