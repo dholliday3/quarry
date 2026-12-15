@@ -11,6 +11,8 @@ import (
 
 	"github.com/dholliday3/quarry/advisor"
 	"github.com/dholliday3/quarry/embed"
+	"github.com/dholliday3/quarry/engine"
+	"github.com/dholliday3/quarry/model"
 	"github.com/dholliday3/quarry/search"
 )
 
@@ -196,5 +198,31 @@ func TestDirScanFollowsTheFilesConnectorsACLs(t *testing.T) {
 	}
 	if strings.Join(got, ",") != "open/sub/alias.md,open/sub/one.md,open/sub/three.md,open/sub/two.md,other/o.md" {
 		t.Fatalf("scanned %v", got)
+	}
+}
+
+// recording keeps the passage texts it was asked to embed.
+type recording struct {
+	embed.Hash
+	inputs []string
+}
+
+func (r *recording) EmbedPassages(ctx context.Context, texts []string) ([][]float32, error) {
+	r.inputs = append(r.inputs, texts...)
+	return r.Hash.EmbedPassages(ctx, texts)
+}
+
+// The sample is indexed as the engine indexes a push source, so what it
+// measures is what Quarry would do.
+func TestSampleBuildsPassagesAsTheEngineDoes(t *testing.T) {
+	text := strings.Repeat("parking garage permits ", 200)
+	rec := &recording{Hash: embed.Hash{Dims: 32}}
+	docs := []advisor.SampleDoc{{ID: "a.md", Title: "Parking", Text: text, Kind: "md"}}
+	if _, err := advisor.Sample(context.Background(), docs, advisor.SampleOptions{Embedder: rec}); err != nil {
+		t.Fatal(err)
+	}
+	_, want := engine.Passages(model.Source{Kind: "push"}, "Parking", text)
+	if strings.Join(rec.inputs, "\x00") != strings.Join(want, "\x00") {
+		t.Fatalf("embedded %d inputs, the engine would embed %d:\n%q\n%q", len(rec.inputs), len(want), rec.inputs, want)
 	}
 }

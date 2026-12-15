@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -72,12 +73,28 @@ func Open(ctx context.Context, pool *pgxpool.Pool, requireBM25 bool) (*Index, er
 				updated_at)`); err != nil {
 				return fmt.Errorf("bm25 index: %w", err)
 			}
+			// The full-text index of a server that had no pg_search is no
+			// longer read, but every write would still maintain it.
+			if _, err := tx.Exec(ctx, `DROP INDEX IF EXISTS passages_fts`); err != nil {
+				return err
+			}
 			ix.BM25 = true
 		} else if requireBM25 {
 			return fmt.Errorf("pg_search is not installed on this Postgres; use the paradedb/paradedb image or set QUARRY_SEARCH_REQUIRE_BM25=false")
-		} else if _, err := tx.Exec(ctx, `CREATE INDEX IF NOT EXISTS passages_fts ON passages
+		} else {
+			if _, err := tx.Exec(ctx, `CREATE INDEX IF NOT EXISTS passages_fts ON passages
 				USING gin (to_tsvector('english', title || ' ' || text))`); err != nil {
-			return err
+				return err
+			}
+			// Likewise a BM25 index left from a server with pg_search. Without
+			// the extension it may not drop; that is no reason to stop, so it
+			// is tried apart from the rest of the setup.
+			if err := pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error {
+				_, err := sp.Exec(ctx, `DROP INDEX IF EXISTS passages_bm25`)
+				return err
+			}); err != nil && ctx.Err() != nil {
+				return err
+			}
 		}
 		// Lets the planner see how few passages a narrow permission set
 		// covers and search those exactly: a filtered HNSW walk loses
@@ -91,7 +108,34 @@ func Open(ctx context.Context, pool *pgxpool.Pool, requireBM25 bool) (*Index, er
 		}
 		ix.iterative = versionAtLeast(version, 0, 8)
 		ix.halfvec = versionAtLeast(version, 0, 7)
-		rows, err := tx.Query(ctx, `SELECT DISTINCT dims FROM passages WHERE dims > 0`)
+		// The vector indexes are named by size, so their names say which
+		// sizes are indexed without reading the passages table. A size not
+		// listed is indexed by EnsureDims before its first write.
+		rows, err := tx.Query(ctx, `SELECT indexname FROM pg_indexes
+			WHERE schemaname = current_schema() AND tablename = 'passages' AND indexname LIKE 'passages\_hnsw\_%'`)
+		if err != nil {
+			return err
+		}
+		names, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return err
+		}
+		for _, name := range names {
+			if d, err := strconv.Atoi(strings.TrimPrefix(name, "passages_hnsw_")); err == nil && d > 0 {
+				ix.dims[d] = true
+			}
+		}
+		if len(names) > 0 {
+			return nil
+		}
+		// No vector index but vectors stored, as in a database restored
+		// without its indexes: every vector search would be an exact scan
+		// of the table. Index the sizes stored, which takes reading them.
+		var stored bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM passages WHERE dims > 0)`).Scan(&stored); err != nil || !stored {
+			return err
+		}
+		rows, err = tx.Query(ctx, `SELECT DISTINCT dims FROM passages WHERE dims > 0`)
 		if err != nil {
 			return err
 		}
@@ -320,7 +364,7 @@ func (ix *Index) vector(ctx context.Context, q search.Query, n int) ([]search.Hi
 				FROM passages
 				WHERE dims = %[1]d AND model = $2 AND tenant_id = $3 AND acl && $4%[3]s
 				ORDER BY embedding::%[2]s(%[1]d) <=> $1::vector::%[2]s(%[1]d) LIMIT $5
-			) t WHERE 1 - distance >= $6 AND distance = distance ORDER BY distance`, dims, vectorType(dims, ix.halfvec), filter)
+			) t WHERE ($6::float8 = 0 OR 1 - distance >= $6::float8) AND distance = distance ORDER BY distance`, dims, vectorType(dims, ix.halfvec), filter)
 		var err error
 		hits, err = collect(tx.Query(ctx, sql, args...))
 		return err

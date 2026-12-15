@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -22,6 +23,33 @@ var ErrNotFound = errors.New("not found")
 // ErrFenced is returned when a sync run lost its lease; its writes are
 // refused so a newer run is not undone.
 var ErrFenced = errors.New("sync lease lost")
+
+// ErrInvalidData marks a write refused because of what it holds (a value
+// the database will not take, a broken constraint), rather than because
+// the database is busy, gone or out of time. See IsDataError.
+var ErrInvalidData = errors.New("invalid data")
+
+// IsDataError reports whether a write failed because of the data written:
+// ErrInvalidData, a Postgres data exception (SQLSTATE class 22) or
+// constraint violation (class 23), or a value past one of Postgres's limits
+// (54000, such as a key too long for its index). Retrying such a write
+// cannot succeed; any other failure, such as a deadlock, a serialization
+// failure or a timeout, may.
+func IsDataError(err error) bool {
+	if errors.Is(err, ErrInvalidData) {
+		return true
+	}
+	var pe *pgconn.PgError
+	return errors.As(err, &pe) && (strings.HasPrefix(pe.Code, "22") || strings.HasPrefix(pe.Code, "23") || pe.Code == "54000")
+}
+
+// IsConflict reports whether a write lost to a concurrent one: a deadlock
+// or a serialization failure. Postgres rolled it back, and the same write
+// tried again usually succeeds.
+func IsConflict(err error) bool {
+	var pe *pgconn.PgError
+	return errors.As(err, &pe) && (pe.Code == "40P01" || pe.Code == "40001")
+}
 
 type Store struct {
 	Pool *pgxpool.Pool

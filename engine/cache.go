@@ -9,7 +9,14 @@ import (
 // Permissions are checked on every fetch, against the cached ACL too.
 const LiveCacheTTL = 60 * time.Second
 
-const liveCacheSize = 512
+const (
+	liveCacheSize = 512
+	// liveCacheBytes caps the memory the cache holds; bodies can be large.
+	liveCacheBytes = 64 << 20
+	// maxCachedBody is the largest document cached. Big documents are
+	// rarely fetched twice in a minute, and a few would crowd out the rest.
+	maxCachedBody = 256 << 10
+)
 
 type cached struct {
 	acl   []string
@@ -18,9 +25,19 @@ type cached struct {
 	at    time.Time
 }
 
+// size is roughly what an entry holds in memory.
+func (c cached) size() int {
+	n := len(c.title) + len(c.body)
+	for _, t := range c.acl {
+		n += len(t)
+	}
+	return n
+}
+
 type liveCache struct {
 	mu      sync.Mutex
 	entries map[string]cached
+	bytes   int
 }
 
 func (c *liveCache) get(id string) (cached, bool) {
@@ -34,18 +51,39 @@ func (c *liveCache) get(id string) (cached, bool) {
 }
 
 func (c *liveCache) put(id string, e cached) {
+	size := e.size()
+	if len(e.body) > maxCachedBody || size > liveCacheBytes {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.entries == nil {
 		c.entries = map[string]cached{}
 	}
-	if len(c.entries) >= liveCacheSize {
+	c.remove(id)
+	full := func() bool { return len(c.entries) >= liveCacheSize || c.bytes+size > liveCacheBytes }
+	if full() {
 		for k, v := range c.entries {
-			if time.Since(v.at) > LiveCacheTTL || len(c.entries) >= liveCacheSize {
-				delete(c.entries, k)
+			if time.Since(v.at) > LiveCacheTTL {
+				c.remove(k)
 			}
+		}
+		// Then any entries, until the new one fits.
+		for k := range c.entries {
+			if !full() {
+				break
+			}
+			c.remove(k)
 		}
 	}
 	e.at = time.Now()
 	c.entries[id] = e
+	c.bytes += size
+}
+
+func (c *liveCache) remove(id string) {
+	if old, ok := c.entries[id]; ok {
+		c.bytes -= old.size()
+		delete(c.entries, id)
+	}
 }

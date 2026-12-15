@@ -5,18 +5,25 @@ import (
 	"fmt"
 
 	"github.com/dholliday3/quarry/connector"
+	"github.com/dholliday3/quarry/embed"
 	"github.com/dholliday3/quarry/model"
 	"github.com/dholliday3/quarry/store"
 )
 
-// metaPassageFormat records, per tenant, the passage format its index holds.
+// metaPassageFormat records, per tenant, the passage format its index holds
+// and the embedding model its vectors came from.
 func metaPassageFormat(tenantID string) string { return "passage_format:" + tenantID }
+
+// indexFormat is what metaPassageFormat holds: a new passage format or a
+// new embedding model both mean every passage must be rebuilt, because
+// vector search only compares vectors of the model it embeds queries with.
+func (e *Engine) indexFormat() string { return passageFormat + " " + e.Embedder.Model() }
 
 // upgradeBatch is how many documents are re-embedded per write.
 const upgradeBatch = 100
 
 // Upgrade brings a tenant's passages to the current format after an
-// upgrade changed how passages are built. Sources that keep full text are
+// upgrade changed how passages are built, or the embedding model changed. Sources that keep full text are
 // re-embedded from what Postgres holds, without calling the source. Index-
 // only sources are crawled again from the start. An index-only push source
 // cannot be rebuilt here; its documents keep their older passages until
@@ -29,8 +36,24 @@ func (e *Engine) Upgrade(ctx context.Context, tenantID string) error {
 	}
 	key := metaPassageFormat(tenantID)
 	have, err := m.Meta(ctx, key)
-	if err != nil || have == passageFormat {
+	if err != nil {
 		return err
+	}
+	want := e.indexFormat()
+	switch have {
+	case want:
+		return nil
+	case passageFormat:
+		// Recorded before the marker named the model. The passages say
+		// which model embedded them: if it is this one, nothing needs
+		// rebuilding.
+		other, err := m.OtherModels(ctx, tenantID, e.Embedder.Model())
+		if err != nil {
+			return err
+		}
+		if !other {
+			return m.SetMeta(ctx, key, want)
+		}
 	}
 	counts, err := e.Store.DocumentCounts(ctx, tenantID)
 	if err != nil {
@@ -60,12 +83,14 @@ func (e *Engine) Upgrade(ctx context.Context, tenantID string) error {
 			e.Log.Info("upgrade: rebuilt passages from stored text", "source", src.Name, "documents", n)
 		}
 	}
-	return m.SetMeta(ctx, key, passageFormat)
+	return m.SetMeta(ctx, key, want)
 }
 
 // reembed rewrites a full-text source's passages from its stored
-// documents. Writes are unfenced, like pushes: a sync running alongside
-// writes the same documents with the same result.
+// documents. It runs while syncs and pushes write the same source, so each
+// rewrite is conditional (store.DocumentWrite.Expect): a document deleted,
+// rewritten or given new permissions since it was read is left to that
+// newer change.
 func (e *Engine) reembed(ctx context.Context, src model.Source) (int, error) {
 	ids, err := e.Store.ExternalIDs(ctx, src.ID)
 	if err != nil {
@@ -82,20 +107,27 @@ func (e *Engine) reembed(ctx context.Context, src model.Source) (int, error) {
 		if err != nil {
 			return done, err
 		}
-		events := make([]connector.Event, 0, len(docs))
+		rewrite := make([]connector.Document, 0, len(docs))
+		expect := make(map[string]store.DocState, len(docs))
 		for _, id := range docIDs {
 			d, ok := docs[id]
 			if !ok {
 				continue // deleted since the listing
 			}
-			events = append(events, connector.Upsert{Doc: connector.Document{ExternalID: d.ExternalID, Title: d.Title, Text: d.Body,
-				URL: d.URL, Author: d.Author, UpdatedAt: d.UpdatedAt, ACL: d.ACL}})
+			expect[id] = store.DocState{ContentHash: d.ContentHash, ACL: d.ACL}
+			rewrite = append(rewrite, connector.Document{ExternalID: d.ExternalID, Title: d.Title, Text: d.Body,
+				URL: d.URL, Author: d.Author, UpdatedAt: d.UpdatedAt, ACL: d.ACL})
 		}
-		st, err := e.Apply(ctx, store.Fence{}, src.TenantID, src.ID, events)
-		if err != nil {
-			return done, err
+		// In chunks the size of a sync's, so embedding requests batch alike.
+		for len(rewrite) > 0 {
+			n := min(len(rewrite), embed.Batch)
+			up, _, _, err := e.upsertExpecting(ctx, store.Fence{}, src, rewrite[:n], expect)
+			if err != nil {
+				return done, err
+			}
+			done += up
+			rewrite = rewrite[n:]
 		}
-		done += st.Upserted
 	}
 	return done, nil
 }

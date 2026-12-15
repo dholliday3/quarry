@@ -38,12 +38,6 @@ type Usage struct {
 	CompletionTokens int
 }
 
-func (u *Usage) add(o Usage) {
-	u.Calls += o.Calls
-	u.PromptTokens += o.PromptTokens
-	u.CompletionTokens += o.CompletionTokens
-}
-
 // Doc is a candidate document shown to the model.
 type Doc struct {
 	Title string
@@ -246,6 +240,8 @@ func clip(s string, n int) string {
 
 // Add sums usage, for callers that combine steps.
 func Add(a, b Usage) Usage {
-	a.add(b)
+	a.Calls += b.Calls
+	a.PromptTokens += b.PromptTokens
+	a.CompletionTokens += b.CompletionTokens
 	return a
 }
