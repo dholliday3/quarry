@@ -53,6 +53,12 @@ type fakeSlack struct {
 	// failHistory, when set, fails a history call with the Slack error it
 	// returns, if not ""; "ratelimited" answers 429 every time.
 	failHistory func(r *http.Request) string
+	// emptyHistory, when set and ok, answers a history call with no
+	// messages and next as its cursor to go on.
+	emptyHistory func(r *http.Request) (next string, ok bool)
+	// failReplies, when set, fails a replies call with the Slack error it
+	// returns, if not "".
+	failReplies func(r *http.Request) string
 	srv         *httptest.Server
 }
 
@@ -145,6 +151,18 @@ func (f *fakeSlack) serve(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusTooManyRequests)
 			return
 		default:
+			fail(w, code)
+			return
+		}
+	}
+	if method == "conversations.history" && f.emptyHistory != nil {
+		if next, ok := f.emptyHistory(r); ok {
+			reply(w, map[string]any{"messages": []any{}, "has_more": next != "", "response_metadata": map[string]any{"next_cursor": next}})
+			return
+		}
+	}
+	if method == "conversations.replies" && f.failReplies != nil {
+		if code := f.failReplies(r); code != "" {
 			fail(w, code)
 			return
 		}

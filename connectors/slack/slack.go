@@ -31,16 +31,24 @@
 // so none stays readable by the workspace until its own batch.
 //
 // Every prune_hours (168 by default; 0 means every run) a channel is also
-// pruned after its read: its history older than the lookback window, back
-// to max_history_days, is listed a few pages per batch, and each stretch
+// pruned: its history older than the lookback window, back to
+// max_history_days, is listed a few pages per batch, and each stretch
 // listed in full ends with RetainRange over it, so threads deleted at
-// Slack are removed and threads older than max_history_days dropped.
-// Threads whose root was edited, or that got a reply, since the channel's
-// last complete listing are read again on the way. A channel whose listing
-// fails (an error, a rate limit given up on, the bot removed meanwhile)
-// keeps what is not yet listed and is pruned again at the next run; the
-// bot leaving a channel is seen in the directory batch, which removes the
-// channel whole, never on a failed read.
+// Slack are removed and threads older than max_history_days dropped. Only
+// a page with no cursor to go on ends a listing. Threads whose root was
+// edited, or that got a reply, since the channel's last complete listing
+// are read again on the way; one that cannot be read is left as it is and
+// read at the next prune. Prunes come after the run's channel reads and
+// spend at most PruneRunCalls API calls a run; what is left goes on in
+// the next runs, so new messages keep coming in every sync interval. Each
+// channel keeps its own schedule, first set at a point spread over the
+// interval so channels do not all come due together. A channel whose
+// listing fails (an error, a rate limit given up on, the bot removed
+// meanwhile) keeps what is not yet listed, and its prune goes on from
+// there after a backoff (an hour, doubling to the prune interval); the bot
+// leaving a channel is seen in the directory batch, which removes the
+// channel whole, never on a failed read. A prune taken up later than its
+// run's directory checks the channel with conversations.info first.
 //
 // Bot token scopes: channels:read, channels:history, users:read,
 // users:read.email, and for private channels groups:read, groups:history.
@@ -51,6 +59,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"log/slog"
 	"net/http"
 	"sort"
@@ -79,6 +88,17 @@ const DefaultPruneHours = 168
 // large channel is pruned over several batches.
 const prunePages = 5
 
+// PruneRunCalls is how many Slack API calls (history pages, replies pages
+// and channel checks) one run may spend on prunes, about two minutes at
+// Slack's Tier 3 rate. A run that reaches it ends, keeping the prunes left
+// in its cursor for the next runs, so new messages keep being read every
+// sync interval however large the history to prune.
+const PruneRunCalls = 100
+
+// maxEmptyPages is how many history pages in a row may come back empty
+// with a cursor to go on before a prune stops trusting the listing.
+const maxEmptyPages = 20
+
 // Config is a slack source's config.
 type Config struct {
 	Token          string   `json:"token"`
@@ -99,8 +119,10 @@ type Connector struct {
 	maxHistory int64
 	// prune is how often each channel's whole history is listed.
 	prune time.Duration
-	api   *slack.Client
-	log   *slog.Logger
+	// pruneCalls is PruneRunCalls; tests lower it.
+	pruneCalls int
+	api        *slack.Client
+	log        *slog.Logger
 	// now is replaceable in tests.
 	now func() time.Time
 
@@ -137,7 +159,7 @@ func New(config json.RawMessage, env connector.Env) (connector.Connector, error)
 	if err != nil {
 		return nil, fmt.Errorf("slack source config: %w", err)
 	}
-	c := &Connector{cfg: cfg, lookback: 7, maxHistory: 365, log: env.Log, now: time.Now}
+	c := &Connector{cfg: cfg, lookback: 7, maxHistory: 365, log: env.Log, now: time.Now, pruneCalls: PruneRunCalls}
 	if cfg.LookbackDays != nil {
 		c.lookback = *cfg.LookbackDays
 	}
@@ -188,11 +210,24 @@ type cursorState struct {
 	// Pending channels are still to read in this run.
 	Pending []channel `json:"pending,omitempty"`
 	// Checked is, per channel, when its last complete listing began (Unix):
-	// a full read or a prune. Its next prune is due prune_hours later, and
-	// it re-reads the threads changed since.
+	// a full read or a prune. Its next prune re-reads the threads changed
+	// since.
 	Checked map[string]int64 `json:"checked,omitempty"`
-	// Prunes are the channel prunes left in this run, the first going on.
+	// Sched is, per channel, when its prune schedule last started (Unix):
+	// its next prune is due prune_hours after. A channel seen without one
+	// gets a time spread over the interval (spread), so channels read
+	// together, or all of them after an upgrade, do not come due together.
+	Sched map[string]int64 `json:"sched,omitempty"`
+	// Stale is, per channel, the time from which its next prune must re-read
+	// changed threads although Checked is later: a re-read failed in its
+	// last prune.
+	Stale map[string]int64 `json:"stale,omitempty"`
+	// Prunes are the channel prunes not finished yet. They outlive a run:
+	// one that spends its Budget leaves the rest to the next runs.
 	Prunes []pruneTask `json:"prunes,omitempty"`
+	// Budget is how many API calls this run may still spend on prunes; 0
+	// once the run has ended, so the next one starts with the directory.
+	Budget int `json:"budget,omitempty"`
 	// Pruned says this run pruned; PruneFailed names the channels whose
 	// prune failed in it.
 	Pruned      bool     `json:"pruned,omitempty"`
@@ -218,10 +253,25 @@ type pruneTask struct {
 	Channel channel `json:"channel"`
 	Upper   string  `json:"upper"`
 	Floor   int64   `json:"floor"`
+	// Page is a history cursor to go on from, when the last batch saw
+	// only empty pages and so could not move Upper down.
+	Page string `json:"page,omitempty"`
+	// Empty counts history pages in a row that came back empty.
+	Empty int `json:"empty,omitempty"`
 	// Started is when the prune began; Since when the channel was last
 	// listed in full (0: not known), so threads changed since are re-read.
 	Started int64 `json:"started"`
 	Since   int64 `json:"since,omitempty"`
+	// Info is when the channel's privacy was last confirmed: by a run's
+	// directory, or by conversations.info when a prune goes on later.
+	Info int64 `json:"info,omitempty"`
+	// RetryAt is when a prune whose listing failed is tried again (Unix),
+	// after Fails failures in a row.
+	RetryAt int64 `json:"retry_at,omitempty"`
+	Fails   int   `json:"fails,omitempty"`
+	// Reread says a thread's re-read failed: the next prune re-reads the
+	// threads changed since this one's Since.
+	Reread bool `json:"reread,omitempty"`
 }
 
 var skipSubtypes = map[string]bool{
@@ -247,6 +297,12 @@ func (c *Connector) NextBatch(ctx context.Context, cursor string) (connector.Bat
 	if st.Checked == nil {
 		st.Checked = map[string]int64{}
 	}
+	if st.Sched == nil {
+		st.Sched = map[string]int64{}
+	}
+	if st.Stale == nil {
+		st.Stale = map[string]int64{}
+	}
 	var events []connector.Event
 	var err error
 	switch {
@@ -254,7 +310,7 @@ func (c *Connector) NextBatch(ctx context.Context, cursor string) (connector.Bat
 		ch := st.Pending[0]
 		st.Pending = st.Pending[1:]
 		events, err = c.channel(ctx, &st, ch)
-	case len(st.Prunes) > 0:
+	case c.pruning(&st):
 		events, err = c.pruneStep(ctx, &st)
 	default:
 		events, err = c.directory(ctx, &st)
@@ -262,7 +318,7 @@ func (c *Connector) NextBatch(ctx context.Context, cursor string) (connector.Bat
 	if err != nil {
 		return connector.Batch{}, err
 	}
-	more := len(st.Pending) > 0 || len(st.Prunes) > 0
+	more := len(st.Pending) > 0 || c.pruning(&st)
 	if !more {
 		c.endRun(&st)
 	}
@@ -273,9 +329,40 @@ func (c *Connector) NextBatch(ctx context.Context, cursor string) (connector.Bat
 	return connector.Batch{Events: events, Cursor: string(out), More: more}, nil
 }
 
+// pruning says whether this run goes on with a prune: it has calls left
+// to spend and a prune not waiting to be retried.
+func (c *Connector) pruning(st *cursorState) bool {
+	return st.Budget > 0 && c.nextPrune(st) >= 0
+}
+
+// nextPrune is the index of the first prune that may run now, or -1.
+func (c *Connector) nextPrune(st *cursorState) int {
+	now := c.now().Unix()
+	for i, p := range st.Prunes {
+		if p.RetryAt <= now {
+			return i
+		}
+	}
+	return -1
+}
+
+// spread is how far into the prune interval a channel's schedule is put
+// when first seen, from a hash of its id, so channels spread evenly.
+func (c *Connector) spread(id string) int64 {
+	secs := int64(c.prune / time.Second)
+	if secs <= 0 {
+		return 0
+	}
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(id))
+	return int64(h.Sum64() % uint64(secs))
+}
+
 // endRun records, for the status page, how far the channels' prunes go
-// back and what failed in this run's.
+// back and what failed in this run's. Prunes not finished stay for the
+// next runs, which start with the directory.
 func (c *Connector) endRun(st *cursorState) {
+	st.Budget = 0
 	now := c.now()
 	var oldest int64
 	for id := range st.Latest {
@@ -396,13 +483,16 @@ func (c *Connector) directory(ctx context.Context, st *cursorState) ([]connector
 	}
 	sort.Slice(channels, func(i, j int) bool { return channels[i].ID < channels[j].ID })
 
-	st.Pending, st.Prunes, st.Pruned, st.PruneFailed = nil, nil, false, nil
+	st.Pending, st.Pruned, st.PruneFailed = nil, false, nil
+	st.Budget = c.pruneCalls
 	kept := map[string]bool{}
+	fresh := map[string]channel{}
 	for _, ch := range channels {
 		if !ch.IsMember || !c.wanted(ch) || kept[ch.ID] {
 			continue
 		}
 		kept[ch.ID] = true
+		fresh[ch.ID] = channel{ID: ch.ID, Name: ch.Name, Private: ch.IsPrivate}
 		if ch.IsPrivate {
 			var members []string
 			for page := ""; ; {
@@ -457,8 +547,21 @@ func (c *Connector) directory(ctx context.Context, st *cursorState) ([]connector
 		delete(st.Latest, id)
 		delete(st.Private, id)
 		delete(st.Checked, id)
+		delete(st.Sched, id)
+		delete(st.Stale, id)
 		events = append(events, connector.RetainRange{From: id + "/", To: id + "/~"})
 	}
+	// Prunes left by earlier runs go on with what the directory just said
+	// of their channel; those of channels no longer read are dropped.
+	now := c.now().Unix()
+	prunes := st.Prunes[:0]
+	for _, p := range st.Prunes {
+		if ch, ok := fresh[p.Channel.ID]; ok {
+			p.Channel, p.Info = ch, now
+			prunes = append(prunes, p)
+		}
+	}
+	st.Prunes = prunes
 	return events, nil
 }
 
@@ -534,35 +637,76 @@ func (c *Connector) channel(ctx context.Context, st *cursorState, ch channel) ([
 	}
 	st.Latest[ch.ID] = newest
 	st.Private[ch.ID] = ch.Private
-	switch checked, ok := st.Checked[ch.ID]; {
+	_, scheduled := st.Sched[ch.ID]
+	if !scheduled {
+		// First seen (or first since upgrading): put its schedule somewhere
+		// in the interval, so channels do not all come due together.
+		st.Sched[ch.ID] = now - c.spread(ch.ID)
+	}
+	running := -1
+	for i, p := range st.Prunes {
+		if p.Channel.ID == ch.ID {
+			running = i
+		}
+	}
+	switch {
 	case full:
-		// A full read lists the whole channel: a prune in itself.
+		// A full read lists the whole channel: a prune in itself, and one
+		// going on (with the old ACL) is no longer needed.
 		st.Checked[ch.ID] = now
-	case !ok || c.now().Sub(time.Unix(checked, 0)) >= c.prune:
+		delete(st.Stale, ch.ID)
+		if scheduled {
+			st.Sched[ch.ID] = now
+		}
+		if running >= 0 {
+			st.Prunes = append(st.Prunes[:running], st.Prunes[running+1:]...)
+		}
+	case running >= 0:
+		// Its prune goes on from where an earlier run stopped.
+	case c.now().Sub(time.Unix(st.Sched[ch.ID], 0)) >= c.prune:
 		// The window was just read; the prune lists what is older.
+		since := st.Checked[ch.ID]
+		if s, ok := st.Stale[ch.ID]; ok && s < since {
+			since = s
+		}
 		st.Prunes = append(st.Prunes, pruneTask{Channel: ch, Upper: strconv.FormatInt(oldest, 10), Floor: floor,
-			Started: now, Since: checked})
+			Started: now, Since: since, Info: now})
 		st.Pruned = true
 	}
 	return events, nil
 }
 
-// pruneStep lists a few pages of the first pruned channel's history, from
-// the newest not yet listed down, and removes what that stretch no longer
-// holds. A failure removes nothing more from the channel: its prune is
-// dropped for this run, named in the prune's error, and due again at the
-// next run.
+// pruneStep lists a few pages of the first runnable prune's channel
+// history, from the newest not yet listed down, and removes what that
+// stretch no longer holds. A listing that fails removes nothing more from
+// the channel: its prune keeps its place and is tried again after a
+// backoff, so a failing channel is not listed again on every run.
 func (c *Connector) pruneStep(ctx context.Context, st *cursorState) ([]connector.Event, error) {
-	task := &st.Prunes[0]
+	i := c.nextPrune(st)
+	task := &st.Prunes[i]
+	st.Pruned = true
+	if c.now().Unix()-task.Info >= int64(workspaceTTL/time.Second) {
+		// Taken up later than the run that read the directory (a restart,
+		// a failed run): check the channel is still read, and as it was.
+		ok, err := c.confirm(ctx, st, task)
+		if err != nil {
+			return c.pruneFailed(ctx, st, i, fmt.Errorf("conversations.info: %w", err))
+		}
+		if !ok {
+			st.Prunes = append(st.Prunes[:i], st.Prunes[i+1:]...)
+			return nil, nil
+		}
+	}
 	ch := task.Channel
 	var messages []slack.Message
-	lowest, page, done := "", "", false
-	for range prunePages {
+	lowest, page, done, empty := "", task.Page, false, task.Empty
+	for n := 0; n < prunePages && st.Budget > 0; n++ {
+		st.Budget--
 		h, err := c.api.GetConversationHistoryContext(ctx, &slack.GetConversationHistoryParameters{
 			ChannelID: ch.ID, Latest: task.Upper, Oldest: strconv.FormatInt(task.Floor, 10), Limit: 200, Cursor: page,
 		})
 		if err != nil {
-			return c.pruneFailed(ctx, st, fmt.Errorf("conversations.history: %w", err))
+			return c.pruneFailed(ctx, st, i, fmt.Errorf("conversations.history: %w", err))
 		}
 		messages = append(messages, h.Messages...)
 		for _, m := range h.Messages {
@@ -570,68 +714,153 @@ func (c *Connector) pruneStep(ctx context.Context, st *cursorState) ([]connector
 				lowest = m.Timestamp
 			}
 		}
-		if h.ResponseMetaData.NextCursor == "" || len(h.Messages) == 0 {
+		next := h.ResponseMetaData.NextCursor
+		if next == "" {
+			// Only the end of the listing ends it; an empty page with a
+			// cursor to go on is not the end.
 			done = true
 			break
 		}
-		page = h.ResponseMetaData.NextCursor
+		if len(h.Messages) == 0 {
+			empty++
+		} else {
+			empty = 0
+		}
+		if next == page || empty > maxEmptyPages {
+			return c.pruneFailed(ctx, st, i, fmt.Errorf("conversations.history keeps returning empty pages without getting further"))
+		}
+		page = next
 	}
 	// Every message from lowest up to Upper was listed; at the end, every
 	// message down to the floor, and below it nothing is kept.
-	from := ch.ID + "/" + lowest
-	if done {
-		from = ch.ID + "/"
-	}
-	listing := connector.NewListing(from, ch.ID+"/"+task.Upper)
 	var events []connector.Event
-	for _, m := range messages {
-		if !isRoot(m) {
-			continue
+	if done || lowest != "" {
+		from := ch.ID + "/" + lowest
+		if done {
+			from = ch.ID + "/"
 		}
-		listing.Add(ch.ID + "/" + m.Timestamp)
-		if !changedSince(m, task.Since) {
-			continue
-		}
-		// Edited, or replied to, since the channel was last listed in
-		// full: read again, as the lookback window no longer reaches it.
-		thread := []slack.Message{m}
-		if m.ReplyCount > 0 {
-			replies, err := c.replies(ctx, ch.ID, m.Timestamp)
-			if err != nil {
-				return c.pruneFailed(ctx, st, err)
+		listing := connector.NewListing(from, ch.ID+"/"+task.Upper)
+		for _, m := range messages {
+			if !isRoot(m) {
+				continue
 			}
-			if len(replies) > 0 {
-				thread = replies
+			listing.Add(ch.ID + "/" + m.Timestamp)
+			if !changedSince(m, task.Since) {
+				continue
+			}
+			// Edited, or replied to, since the channel was last listed in
+			// full: read again, as the lookback window no longer reaches it.
+			// The listing is complete without it, so a thread that cannot be
+			// read is left as it is and read again at the next prune.
+			thread := []slack.Message{m}
+			if m.ReplyCount > 0 {
+				replies, err := c.pruneReplies(ctx, st, ch.ID, m.Timestamp)
+				if err != nil {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					c.log.Warn("slack: could not read again a thread changed since the channel's last prune; it is read at the next prune",
+						"channel", ch.ID, "thread", m.Timestamp, "error", err)
+					task.Reread = true
+					continue
+				}
+				if len(replies) > 0 {
+					thread = replies
+				}
+			}
+			if doc, _, ok := c.document(ch, st, thread); ok {
+				events = append(events, connector.Upsert{Doc: doc})
 			}
 		}
-		if doc, _, ok := c.document(ch, st, thread); ok {
-			events = append(events, connector.Upsert{Doc: doc})
+		if ev := listing.Complete(); ev != nil && from < listing.To {
+			events = append(events, ev)
 		}
 	}
-	if ev := listing.Complete(); ev != nil && from < listing.To {
-		events = append(events, ev)
-	}
-	if done {
+	task.Fails, task.RetryAt = 0, 0
+	switch {
+	case done:
 		st.Checked[ch.ID] = task.Started
-		st.Prunes = st.Prunes[1:]
-	} else {
-		task.Upper = lowest
+		st.Sched[ch.ID] = task.Started
+		if task.Reread {
+			st.Stale[ch.ID] = task.Since
+		} else {
+			delete(st.Stale, ch.ID)
+		}
+		st.Prunes = append(st.Prunes[:i], st.Prunes[i+1:]...)
+	case lowest != "":
+		task.Upper, task.Page, task.Empty = lowest, "", 0
+	default:
+		// Only empty pages: go on from the cursor.
+		task.Page, task.Empty = page, empty
 	}
 	return events, nil
 }
 
-// pruneFailed drops the first pruned channel's prune for this run. A
-// cancelled run fails instead, and goes on from here next time.
-func (c *Connector) pruneFailed(ctx context.Context, st *cursorState, err error) ([]connector.Event, error) {
+// confirm checks with conversations.info that a prune's channel is still
+// one this source reads, with the privacy its prune has; ok is false when
+// the prune should be dropped (the next run's directory removes a channel
+// no longer read, and reads again in full one whose privacy changed).
+func (c *Connector) confirm(ctx context.Context, st *cursorState, task *pruneTask) (bool, error) {
+	st.Budget--
+	info, err := c.api.GetConversationInfoContext(ctx, &slack.GetConversationInfoInput{ChannelID: task.Channel.ID})
+	if err != nil {
+		if gone(err) {
+			c.log.Info("slack: dropping the prune of a channel the bot can no longer read", "channel", task.Channel.ID)
+			return false, nil
+		}
+		return false, err
+	}
+	if !info.IsMember || info.IsArchived || !c.wanted(*info) {
+		c.log.Info("slack: dropping the prune of a channel no longer read", "channel", task.Channel.ID)
+		return false, nil
+	}
+	if info.IsPrivate != task.Channel.Private {
+		c.log.Info("slack: dropping the prune of a channel whose privacy changed; the next run reads it again in full",
+			"channel", task.Channel.ID)
+		return false, nil
+	}
+	task.Channel.Name, task.Info = info.Name, c.now().Unix()
+	return true, nil
+}
+
+// pruneFailed leaves the i-th prune where it was, to be tried again after a
+// backoff that doubles with each failure in a row (PruneRetry, then twice
+// that, up to the prune interval). A cancelled run fails instead, and goes
+// on from here next time.
+func (c *Connector) pruneFailed(ctx context.Context, st *cursorState, i int, err error) ([]connector.Event, error) {
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	ch := st.Prunes[0].Channel
-	c.log.Warn("slack: could not list a channel's history to prune it; removing nothing more from it until the next run",
-		"channel", ch.ID, "error", err)
+	task := &st.Prunes[i]
+	ch := task.Channel
+	task.Fails++
+	wait := connector.PruneRetry << min(task.Fails-1, 10)
+	wait = min(wait, max(c.prune, connector.PruneRetry))
+	task.RetryAt = c.now().Add(wait).Unix()
+	c.log.Warn("slack: could not list a channel's history to prune it; removing nothing more from it until it is tried again",
+		"channel", ch.ID, "retry_in", wait, "error", err)
 	st.PruneFailed = append(st.PruneFailed, fmt.Sprintf("channel %s (#%s): %v", ch.ID, ch.Name, err))
-	st.Prunes = st.Prunes[1:]
 	return nil, nil
+}
+
+// pruneReplies reads a thread for a prune, each page spending a call of
+// the run's prune budget.
+func (c *Connector) pruneReplies(ctx context.Context, st *cursorState, channelID, ts string) ([]slack.Message, error) {
+	var out []slack.Message
+	for page := ""; ; {
+		st.Budget--
+		msgs, _, next, err := c.api.GetConversationRepliesContext(ctx, &slack.GetConversationRepliesParameters{
+			ChannelID: channelID, Timestamp: ts, Limit: 200, Cursor: page,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("slack conversations.replies %s %s: %w", channelID, ts, err)
+		}
+		out = append(out, msgs...)
+		if next == "" {
+			return out, nil
+		}
+		page = next
+	}
 }
 
 // changedSince says whether a thread's root was edited, or the thread got

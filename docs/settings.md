@@ -222,6 +222,9 @@ how fast a deletion shows against what a listing costs:
   (Tier 3, about 50 calls a minute), and a prune reads every channel back
   to `max_history_days`. Messages in the lookback window (7 days) are
   checked on every run anyway, so only older deletions wait for the prune.
+  A run spends at most 100 calls on prunes and leaves the rest to the next
+  runs, and channels come due spread over the week, so a large workspace's
+  prune never holds up new messages.
 
 `reconcile_hours` is the older name of `prune_hours` on GitHub and Intercom
 (the settings and a source's config both still accept it). Set alone, it

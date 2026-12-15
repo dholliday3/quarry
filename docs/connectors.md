@@ -290,25 +290,46 @@ failing prune never stops a source's normal sync.
 
 Per connector:
 
-- **Slack.** After a channel's normal read, a due prune lists its history
-  older than the lookback window, newest first, five pages (about 1,000
-  messages) per batch, so a large workspace is pruned over many batches
-  and never held in memory at once. Each stretch listed in full ends with
-  `RetainRange` over it; the last reaches the start of the channel, so
-  threads older than `max_history_days` are dropped as a first full read
-  drops them. Slack has no listing without message bodies, so the prune
-  uses what it is sent: a thread whose root was edited, or whose latest
-  reply is newer than the channel's last complete listing, is read again
-  (one `conversations.replies` call); unchanged threads are not. A reply
-  edited or deleted inside an old thread, with its root unchanged, is not
-  seen. Each channel keeps its own schedule, so a channel whose prune
-  failed is tried again at the next run while the others wait their turn.
+- **Slack.** After a run's channel reads, due prunes list each channel's
+  history older than the lookback window, newest first, five pages (about
+  1,000 messages) per batch, so a large workspace is pruned over many
+  batches and never held in memory at once. Only a page with no cursor to
+  go on ends a channel's listing; an empty page that still carries a
+  cursor is followed, and empty pages that do not get further fail the
+  listing. Each stretch listed in full ends with `RetainRange` over it;
+  the last reaches the start of the channel, so threads older than
+  `max_history_days` are dropped as a first full read drops them. Slack has
+  no listing without message bodies, so the prune uses what it is sent: a
+  thread whose root was edited, or whose latest reply is newer than the
+  channel's last complete listing, is read again (one
+  `conversations.replies` call); unchanged threads are not. A thread that
+  cannot be read again is left as it is and read at the next prune; it
+  does not stop the channel's prune, whose completeness rests on the
+  history pages alone. A reply edited or deleted inside an old thread, with
+  its root unchanged, is not seen.
+
+  Prunes never hold up new messages: a run spends at most 100 Slack calls
+  on them (history pages, thread re-reads and channel checks; about two
+  minutes at Slack's Tier 3 rate), then ends, and the next runs go on
+  where it stopped, after reading the directory and every channel's new
+  messages. Each channel keeps its own schedule. A channel seen for the
+  first time, or for the first time since upgrading, gets a point in the
+  interval picked from its id, so a workspace's channels come due spread
+  over the week instead of all at once. A channel whose listing fails
+  keeps what is not yet listed, and its prune goes on from the stretch that
+  failed after a backoff (an hour, doubling with each failure up to
+  `prune_hours`), so a failing channel is not listed again on every run. A
+  prune taken up after its run was interrupted first checks the channel
+  with `conversations.info`; one the bot can no longer read, or whose
+  privacy changed, has its prune dropped, and the next run's directory
+  removes it or reads it again in full with its new ACL.
+
   A channel the bot was removed from is acted on by the run's directory
   listing, which removes its threads whole: the bot can no longer read it,
   which Onyx also treats as gone. A failed read (including `not_in_channel`
-  mid-run) never removes anything. The first prune after upgrading reads
-  again every old thread that has replies, since when each was last read
-  is not known.
+  mid-run) never removes anything. The first prune of each channel after
+  upgrading reads again every old thread that has replies, since when each
+  was last read is not known.
 - **Google Drive.** After a run's crawls and Changes, a due prune lists
   every crawled user's files with `files.list`, asking only for ids, owners
   and permissions (up to 1,000 a page). Each file's ACL is sent with

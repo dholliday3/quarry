@@ -1,6 +1,7 @@
 package slack
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -177,13 +178,34 @@ func TestPruneFailingPartWayRemovesNothingUnlisted(t *testing.T) {
 	if status, ok := connector.PruneStatus(cur); !ok || status.Error == "" || status.Last == c.now().Unix() {
 		t.Errorf("status %+v", status)
 	}
-	// The next run tries #ops again, and only #ops.
+	// The next run, minutes later, leaves #ops alone: a failed channel
+	// waits PruneRetry, so it is not listed again on every run.
 	fake.failHistory = nil
+	pruneCalls := func() int64 { return opsPrunes.Load() }
+	before := pruneCalls()
+	fake.failHistory = func(r *http.Request) string {
+		if r.FormValue("channel") == "C_OPS" && r.FormValue("latest") != "" {
+			opsPrunes.Add(1)
+		}
+		return ""
+	}
+	_, cur, _ = s.Run(t, c, "slack", cur)
+	if pruneCalls() != before || !has(s, "old note 00") {
+		t.Errorf("a failed channel was listed again before its backoff: %d calls", pruneCalls()-before)
+	}
+	// An hour on, #ops is tried again, from the stretch that failed, and
+	// only #ops.
+	hour := week.Add(connector.PruneRetry)
+	c.now = func() time.Time { return hour }
 	_, cur, _ = s.Run(t, c, "slack", cur)
 	if has(s, "old note 00") || s.Count() != 25 {
 		t.Errorf("the next run did not finish the prune: %d left", s.Count())
 	}
-	if p := pruneState(t, cur); p.Prune.Error != "" || p.Prune.Last != c.now().Unix() {
+	if got := pruneCalls() - before; got != 7 {
+		t.Errorf("the retry made %d history calls; it should go on from the stretch that failed (7 pages of two)", got)
+	}
+	// The channel's listing that ended now began when its prune started.
+	if p := pruneState(t, cur); p.Prune.Error != "" || p.Prune.Last != week.Unix() || p.Checked["C_OPS"] != week.Unix() {
 		t.Errorf("prune state after the retry: %+v", p.Prune)
 	}
 }
@@ -291,4 +313,277 @@ func TestConformancePruningEveryRun(t *testing.T) {
 			return []connector.Connector{fake.connector(t, map[string]any{"prune_hours": 0})}
 		},
 	})
+}
+
+// An empty history page that still carries a cursor is not the end of the
+// listing: the prune goes on, and removes only what is gone. Empty pages
+// that do not get further fail the listing, removing nothing.
+func TestPruneEmptyPageWithACursorIsNotTheEnd(t *testing.T) {
+	for _, stuck := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stuck=%v", stuck), func(t *testing.T) {
+			base := time.Now().Unix()
+			sh := &shared{oldWorld(base)}
+			fake := newFake(t, sh.get)
+			c := fake.connector(t, nil)
+			s := conformance.NewSink()
+			_, cur, _ := s.Run(t, c, "slack", "")
+			fake.mu.Lock()
+			ops := sh.w.Messages["C_OPS"]
+			sh.w.Messages["C_OPS"] = append(append([]fakeMsg{}, ops[1:23]...), ops[24:]...) // 00 and 23 deleted
+			fake.mu.Unlock()
+			fake.emptyHistory = func(r *http.Request) (string, bool) {
+				if r.FormValue("channel") != "C_OPS" || r.FormValue("latest") == "" {
+					return "", false
+				}
+				switch cursor := r.FormValue("cursor"); {
+				case stuck && (cursor == "" || cursor == "again"):
+					return "again", true // the same cursor, over and over
+				case cursor == "":
+					return "0", true // an empty first page, then the listing from its start
+				}
+				return "", false
+			}
+			week := time.Now().Add(8 * 24 * time.Hour)
+			c.now = func() time.Time { return week }
+			_, cur, _ = s.Run(t, c, "slack", cur)
+			p := pruneState(t, cur)
+			if stuck {
+				if !has(s, "old note 01") || !has(s, "old note 00") || !strings.Contains(p.Prune.Error, "C_OPS") {
+					t.Errorf("a listing stuck on empty pages removed threads (%d left) or was not reported: %q", s.Count(), p.Prune.Error)
+				}
+				return
+			}
+			if has(s, "old note 00") || has(s, "old note 23") || !has(s, "old note 01") || !has(s, "plover") || s.Count() != 26 {
+				t.Errorf("after a prune whose first page was empty: %d left", s.Count())
+			}
+			if p.Prune.Error != "" || len(p.Prunes) != 0 {
+				t.Errorf("prune state %+v, %d prunes left", p.Prune, len(p.Prunes))
+			}
+		})
+	}
+}
+
+// A thread whose re-read fails does not stop its channel's prune: what was
+// deleted is removed, the thread is left as it was, and the next prune
+// reads it again.
+func TestPruneRereadFailureKeepsTheChannelsPrune(t *testing.T) {
+	base := time.Now().Unix()
+	sh := &shared{oldWorld(base)}
+	fake := newFake(t, sh.get)
+	c := fake.connector(t, nil)
+	s := conformance.NewSink()
+	_, cur, _ := s.Run(t, c, "slack", "")
+	later := time.Now().Unix() + 5
+	fake.mu.Lock()
+	ops := sh.w.Messages["C_OPS"]
+	ops[24].Replies = append(ops[24].Replies, fakeMsg{TS: fmt.Sprintf("%d.000300", later), User: "U1", Text: "a late reply about the dunlin"})
+	sh.w.Messages["C_OPS"] = ops[1:] // old note 00 deleted
+	fake.mu.Unlock()
+	fake.failReplies = func(r *http.Request) string { return "internal_error" }
+	week := time.Now().Add(8 * 24 * time.Hour)
+	c.now = func() time.Time { return week }
+	st, cur, _ := s.Run(t, c, "slack", cur)
+	if has(s, "old note 00") || st.Deleted != 1 {
+		t.Errorf("a failed re-read stopped the channel's prune: %+v", st)
+	}
+	if has(s, "dunlin") {
+		t.Error("the thread whose re-read failed changed")
+	}
+	p := pruneState(t, cur)
+	if p.Prune.Error != "" || len(p.Prunes) != 0 || p.Checked["C_OPS"] != week.Unix() {
+		t.Errorf("prune state %+v, %d prunes left, checked %v", p.Prune, len(p.Prunes), p.Checked)
+	}
+	// The next prune, a week on, reads it again though it changed before
+	// that prune's start.
+	fake.failReplies = nil
+	twoWeeks := week.Add(8 * 24 * time.Hour)
+	c.now = func() time.Time { return twoWeeks }
+	_, cur, _ = s.Run(t, c, "slack", cur)
+	if d := find(s, "plover"); d == nil || !strings.Contains(d.Text, "dunlin") {
+		t.Errorf("the next prune did not read the thread again: %+v", d)
+	}
+	if p := pruneState(t, cur); len(p.Stale) != 0 {
+		t.Errorf("stale %v after the thread was read", p.Stale)
+	}
+}
+
+// A run spends at most its prune budget; the prunes left go on in the next
+// runs, after the directory and the channels' new messages.
+func TestPruneWorkIsBoundedPerRun(t *testing.T) {
+	base := time.Now().Unix()
+	sh := &shared{oldWorld(base)}
+	fake := newFake(t, sh.get)
+	c := fake.connector(t, nil)
+	c.pruneCalls = 4
+	s := conformance.NewSink()
+	_, cur, _ := s.Run(t, c, "slack", "")
+	fake.mu.Lock()
+	ops := sh.w.Messages["C_OPS"]
+	sh.w.Messages["C_OPS"] = append(append([]fakeMsg{}, ops[1:23]...), ops[24:]...) // 00 and 23 deleted
+	sh.w.Messages["C_DEV"] = sh.w.Messages["C_DEV"][1:]                             // the gannet note
+	fake.mu.Unlock()
+	var pruneCalls atomic.Int64
+	fake.failHistory = func(r *http.Request) string {
+		if r.FormValue("latest") != "" {
+			pruneCalls.Add(1)
+		}
+		return ""
+	}
+	week := time.Now().Add(8 * 24 * time.Hour)
+	c.now = func() time.Time { return week }
+	_, cur, _ = s.Run(t, c, "slack", cur)
+	if got := pruneCalls.Load(); got != 4 {
+		t.Errorf("the first run made %d prune calls, want its budget of 4", got)
+	}
+	if p := pruneState(t, cur); len(p.Prunes) == 0 || p.Budget != 0 {
+		t.Fatalf("no prune left for the next runs: %+v", p)
+	}
+	if has(s, "old note 00") == false {
+		t.Error("the end of a channel not yet listed was pruned")
+	}
+	runs := 1
+	for ; runs < 10 && len(pruneState(t, cur).Prunes) > 0; runs++ {
+		fake.mu.Lock()
+		sh.w.Messages["C_DEV"] = append(sh.w.Messages["C_DEV"], fakeMsg{TS: fmt.Sprintf("%d.%06d", week.Unix()-30, runs), User: "U1", Text: fmt.Sprintf("dev news %d", runs)})
+		fake.mu.Unlock()
+		before := pruneCalls.Load()
+		_, cur, _ = s.Run(t, c, "slack", cur)
+		if !has(s, fmt.Sprintf("dev news %d", runs)) {
+			t.Errorf("run %d did not read the new message", runs)
+		}
+		if got := pruneCalls.Load() - before; got > 4 {
+			t.Errorf("run %d made %d prune calls", runs, got)
+		}
+	}
+	if has(s, "old note 00") || has(s, "old note 23") || has(s, "gannet") || runs < 3 {
+		t.Errorf("after %d runs the prunes did not finish", runs)
+	}
+	if p := pruneState(t, cur); p.Prune.Error != "" || p.Checked["C_OPS"] != week.Unix() {
+		t.Errorf("prune state %+v %v", p.Prune, p.Checked)
+	}
+}
+
+// Channels read for the first time together, and channels with no prune
+// schedule yet (after an upgrade), come due spread over the interval, not
+// all at once.
+func TestPruneSchedulesAreSpread(t *testing.T) {
+	base := time.Now().Unix()
+	w := &world{TeamID: "T1", URL: "https://acme.slack.com/", Users: []fakeUser{{ID: "U1", Name: "ana", Email: "ana@acme.com"}},
+		Messages: map[string][]fakeMsg{}}
+	for i := range 30 {
+		id := fmt.Sprintf("C%03d", i)
+		w.Channels = append(w.Channels, fakeChannel{ID: id, Name: fmt.Sprintf("c%d", i), Member: true})
+		w.Messages[id] = []fakeMsg{{TS: ts(base, -30*day), User: "U1", Text: "old " + id}}
+	}
+	fake := newFake(t, func() *world { return w })
+	pruned := func(c *Connector, cur string) (int, string) {
+		s := conformance.NewSink()
+		before := fake.count("conversations.history")
+		_, cur, _ = s.Run(t, c, "slack", cur)
+		// One history call per channel read; the rest are prunes.
+		return fake.count("conversations.history") - before - 30, cur
+	}
+	for _, upgrade := range []bool{false, true} {
+		t.Run(fmt.Sprintf("upgrade=%v", upgrade), func(t *testing.T) {
+			c := fake.connector(t, nil)
+			_, cur, _ := conformance.NewSink().Run(t, c, "slack", "")
+			if upgrade {
+				// A cursor from before prunes: no schedule, no listing time.
+				var raw map[string]any
+				_ = json.Unmarshal([]byte(cur), &raw)
+				delete(raw, "sched")
+				delete(raw, "checked")
+				out, _ := json.Marshal(raw)
+				cur = string(out)
+				if n, next := pruned(c, cur); n != 0 {
+					t.Errorf("%d channels pruned at once after the upgrade", n)
+				} else {
+					cur = next
+				}
+			}
+			half := time.Now().Add(84 * time.Hour)
+			c.now = func() time.Time { return half }
+			n, cur := pruned(c, cur)
+			if n < 5 || n > 25 {
+				t.Errorf("half a week on, %d of 30 channels were pruned; want about half", n)
+			}
+			full := time.Now().Add(169 * time.Hour)
+			c.now = func() time.Time { return full }
+			if m, _ := pruned(c, cur); n+m != 30 {
+				t.Errorf("a week on, %d more channels were pruned; want the other %d", m, 30-n)
+			}
+		})
+	}
+}
+
+// A prune taken up again after its run was interrupted checks the channel
+// first: one made private meanwhile is not re-read with its old, public
+// ACL; the next run reads it again in full.
+func TestResumedPruneChecksTheChannelsPrivacy(t *testing.T) {
+	base := time.Now().Unix()
+	sh := &shared{oldWorld(base)}
+	fake := newFake(t, sh.get)
+	c := fake.connector(t, nil)
+	s := conformance.NewSink()
+	_, cur, _ := s.Run(t, c, "slack", "")
+	edited := time.Now().Unix() + 5
+	fake.mu.Lock()
+	ops := sh.w.Messages["C_OPS"]
+	ops[5].Text, ops[5].Edited = "old note 05, edited to mention the avocet", fmt.Sprintf("%d.000200", edited)
+	fake.mu.Unlock()
+	week := time.Now().Add(8 * 24 * time.Hour)
+	c.now = func() time.Time { return week }
+	// Batches until #ops's prune has listed its first stretch, then stop.
+	first := ""
+	for range 10 {
+		b, err := c.NextBatch(context.Background(), cur)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Apply("slack", b.Events); err != nil {
+			t.Fatal(err)
+		}
+		cur = b.Cursor
+		p := pruneState(t, cur)
+		if len(p.Prunes) > 0 && p.Prunes[len(p.Prunes)-1].Channel.ID == "C_OPS" {
+			if upper := p.Prunes[len(p.Prunes)-1].Upper; first == "" {
+				first = upper
+			} else if upper != first {
+				break
+			}
+		}
+	}
+	if p := pruneState(t, cur); len(p.Prunes) != 1 || p.Prunes[0].Channel.ID != "C_OPS" || p.Prunes[0].Upper == first {
+		t.Fatalf("not part way through #ops's prune: %+v", p.Prunes)
+	}
+	fake.mu.Lock()
+	sh.w.Channels[1].Private = true
+	sh.w.Channels[1].Members = []string{"U1"}
+	fake.mu.Unlock()
+	again := fake.connector(t, nil)
+	resumed := week.Add(30 * time.Minute)
+	again.now = func() time.Time { return resumed }
+	for more := true; more; {
+		b, err := again.NextBatch(context.Background(), cur)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ev := range b.Events {
+			if u, ok := ev.(connector.Upsert); ok && strings.Contains(u.Doc.Text, "avocet") {
+				t.Errorf("a thread was re-read with its channel's old ACL %v", u.Doc.ACL)
+			}
+		}
+		if _, err := s.Apply("slack", b.Events); err != nil {
+			t.Fatal(err)
+		}
+		cur, more = b.Cursor, b.More
+	}
+	if p := pruneState(t, cur); len(p.Prunes) != 0 {
+		t.Errorf("the prune of a channel made private was kept: %+v", p.Prunes)
+	}
+	// The next run reads the channel again in full, as private.
+	s.Run(t, again, "slack", cur)
+	if d := find(s, "avocet"); d == nil || strings.Join(d.ACL, ",") != ChannelGroup("C_OPS") {
+		t.Errorf("after the next run: %+v", d)
+	}
 }
