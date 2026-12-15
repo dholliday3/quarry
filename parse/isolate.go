@@ -16,11 +16,18 @@ import (
 
 // PDF parsing can run in a child process: a crafted PDF can make the parser
 // allocate far more than its size, and a child with a memory and time limit
-// fails alone instead of taking its parent down.
+// fails alone instead of taking its parent down. MinPDFMemory is the
+// smallest memory limit the child reliably parses a small PDF under: the
+// runtime and the parser need some memory before the first byte is read.
 const (
 	DefaultPDFMemory  = 1 << 30
 	DefaultPDFTimeout = 60 * time.Second
+	MinPDFMemory      = 64 << 20
 )
+
+// pdfRuntimeOverhead is the writable memory the child may map beyond its
+// heap limit, for the Go runtime itself.
+const pdfRuntimeOverhead = 256 << 20
 
 // The child's limits, which SetPDFLimits changes before IsolatePDF.
 var (
@@ -34,8 +41,9 @@ func SetPDFLimits(memory int, timeout time.Duration) {
 	pdfMemoryLimit, pdfTimeout = memory, timeout
 }
 
-// childLimits passes the child its memory limit and MaxFileBytes, which
-// it cannot read from settings it never loads: "memory,maxFile".
+// childLimits passes the child its memory limit, MaxFileBytes and
+// MaxTextBytes, which it cannot read from settings it never loads:
+// "memory,maxFile,maxText".
 const childLimits = "PDF_CHILD_LIMITS"
 
 // IsolatePDF makes PDF run this program again as a child, with args, for
@@ -45,12 +53,14 @@ func IsolatePDF(args ...string) error {
 	if err != nil {
 		return err
 	}
-	timeout, limits := pdfTimeout, fmt.Sprintf("%s=%d,%d", childLimits, pdfMemoryLimit, MaxFileBytes)
+	timeout, limits := pdfTimeout, fmt.Sprintf("%s=%d,%d,%d", childLimits, pdfMemoryLimit, MaxFileBytes, MaxTextBytes)
 	PDF = func(b []byte) (string, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, self, args...)
-		cmd.Env = []string{"PATH=/usr/bin:/bin", limits}
+		// Parsing is one goroutine's work; fewer threads means fewer
+		// thread stacks counted against the child's memory.
+		cmd.Env = []string{"PATH=/usr/bin:/bin", "GOMAXPROCS=2", limits}
 		cmd.Stdin = bytes.NewReader(b)
 		var out, stderr bytes.Buffer
 		cmd.Stdout = &limitedWriter{w: &out, n: MaxTextBytes + 1}
@@ -69,18 +79,10 @@ func IsolatePDF(args ...string) error {
 // PDFChild is the child's work: it reads a PDF on stdin, under a memory
 // limit, and writes its text to stdout.
 func PDFChild() error {
-	memory, maxFile := DefaultPDFMemory, DefaultMaxFileBytes
-	if v := os.Getenv(childLimits); v != "" {
-		m, f, _ := strings.Cut(v, ",")
-		var err1, err2 error
-		memory, err1 = strconv.Atoi(m)
-		maxFile, err2 = strconv.Atoi(f)
-		if err1 != nil || err2 != nil {
-			return fmt.Errorf("bad %s %q", childLimits, v)
-		}
+	maxFile, err := childSetup()
+	if err != nil {
+		return err
 	}
-	limitMemory(uint64(memory))
-	debug.SetMemoryLimit(int64(memory / 2))
 	b, err := io.ReadAll(io.LimitReader(os.Stdin, int64(maxFile)+1))
 	if err != nil {
 		return err
@@ -96,16 +98,51 @@ func PDFChild() error {
 	return err
 }
 
+// childSetup applies the limits the parent passed, and returns the
+// largest file the child may read.
+func childSetup() (int, error) {
+	memory, maxFile, maxText := DefaultPDFMemory, DefaultMaxFileBytes, DefaultMaxTextBytes
+	if v := os.Getenv(childLimits); v != "" {
+		parts := strings.Split(v, ",")
+		var nums []int
+		for _, p := range parts {
+			n, err := strconv.Atoi(p)
+			if err != nil || n <= 0 {
+				nums = nil
+				break
+			}
+			nums = append(nums, n)
+		}
+		if len(nums) != 3 {
+			return 0, fmt.Errorf("bad %s %q", childLimits, v)
+		}
+		memory, maxFile, maxText = nums[0], nums[1], nums[2]
+	}
+	SetLimits(maxFile, maxText)
+	// The Go heap is held to the limit: the collector works harder as the
+	// heap nears it. That alone is not a cap, so the process's writable
+	// memory is capped too, with room above the heap for what the runtime
+	// maps before and beside it (its heap index alone is 32 MiB on 64-bit
+	// systems, and each thread has a stack).
+	debug.SetMemoryLimit(int64(memory))
+	limitMemory(uint64(memory) + pdfRuntimeOverhead)
+	return maxFile, nil
+}
+
+// limitedWriter keeps the first n bytes written to it and drops the rest.
+// It reports every write as whole: a short count is an error to the copy
+// feeding it, which would fail a child whose text merely ran long.
 type limitedWriter struct {
 	w io.Writer
 	n int
 }
 
 func (l *limitedWriter) Write(p []byte) (int, error) {
-	if len(p) > l.n {
-		p = p[:l.n]
+	keep := p
+	if len(keep) > l.n {
+		keep = keep[:l.n]
 	}
-	l.n -= len(p)
-	l.w.Write(p)
+	l.n -= len(keep)
+	l.w.Write(keep)
 	return len(p), nil
 }

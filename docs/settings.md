@@ -166,7 +166,7 @@ reads it live from the source.
 | --- | --- | --- | --- | --- |
 | `parse.max_file_bytes` | `QUARRY_PARSE_MAX_FILE_BYTES` | `26214400` | Largest file Quarry reads (files, Google Drive, pushed files); larger ones are skipped. Applies to files read after the change. | |
 | `parse.max_text_bytes` | `QUARRY_PARSE_MAX_TEXT_BYTES` | `4194304` | Text kept from one document; the rest is not indexed. Applies to documents read after the change. | |
-| `parse.pdf_memory_bytes` | `QUARRY_PARSE_PDF_MEMORY_BYTES` | `1073741824` | Memory limit of the child process that reads each PDF (at least 64 MiB). A crafted PDF can make the parser allocate far more than its size; the child then fails alone. | |
+| `parse.pdf_memory_bytes` | `QUARRY_PARSE_PDF_MEMORY_BYTES` | `1073741824` | Heap limit of the child process that reads each PDF (at least 64 MiB). Its Go heap is held to this; its writable memory as a whole (heap, thread stacks, the runtime's own tables) is capped at this plus 256 MiB, which is what it may actually use. A crafted PDF can make the parser allocate far more than its size; the child then fails alone. Text past `parse.max_text_bytes` is not kept here either. | |
 | `parse.pdf_timeout_secs` | `QUARRY_PARSE_PDF_TIMEOUT_SECS` | `60` | Time limit of that child process. | |
 
 ## access
