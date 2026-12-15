@@ -46,6 +46,66 @@ func (s *Store) CreateSource(ctx context.Context, src model.Source) (model.Sourc
 	return s.GetSource(ctx, src.TenantID, src.ID)
 }
 
+// UpdateSource replaces a source's name and config, and with resync
+// starts it over; see Backend. Group members the source wrote in a
+// namespace it may no longer define (model.MayDefineGroup: a namespace
+// dropped from group_namespaces, or the one named like the source after a
+// rename) are removed in the same transaction, so narrowing applies at
+// once. A push source's lease is ended too when its name or config
+// changes, so a push still running under the old permissions is fenced
+// out rather than writing members back.
+func (s *Store) UpdateSource(ctx context.Context, tenantID, id, name string, config json.RawMessage, resync bool) (model.Source, error) {
+	if len(config) == 0 {
+		config = json.RawMessage("{}")
+	}
+	err := s.Tx(ctx, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE sources SET name = $3, config = $4,
+				cursor = CASE WHEN $5 THEN '' ELSE cursor END,
+				lease_run = CASE WHEN $5 OR (kind = 'push' AND (name <> $3 OR config <> $4)) THEN lease_run + 1 ELSE lease_run END,
+				lease_until = CASE WHEN $5 OR (kind = 'push' AND (name <> $3 OR config <> $4)) THEN NULL ELSE lease_until END,
+				lease_holder = CASE WHEN $5 OR (kind = 'push' AND (name <> $3 OR config <> $4)) THEN '' ELSE lease_holder END,
+				sync_requested_at = CASE WHEN $5 AND kind <> 'push' THEN COALESCE(sync_requested_at, now()) ELSE sync_requested_at END,
+				failures = CASE WHEN $5 THEN 0 ELSE failures END,
+				failed_at = CASE WHEN $5 THEN NULL ELSE failed_at END
+			WHERE tenant_id = $1 AND id = $2`, tenantID, id, name, []byte(config), resync)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrNotFound
+		}
+		src, err := scanSource(tx.QueryRow(ctx, `SELECT `+sourceCols+` FROM sources WHERE id = $1`, id))
+		if err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, `SELECT DISTINCT grp FROM group_members WHERE source_id = $1`, id)
+		if err != nil {
+			return err
+		}
+		groups, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return err
+		}
+		var gone []string
+		for _, g := range groups {
+			if !model.MayDefineGroup(src, g) {
+				gone = append(gone, g)
+			}
+		}
+		if len(gone) > 0 {
+			_, err = tx.Exec(ctx, `DELETE FROM group_members WHERE source_id = $1 AND grp = ANY($2)`, id, gone)
+		}
+		return err
+	})
+	if isUnique(err) {
+		return model.Source{}, ErrConflict
+	}
+	if err != nil {
+		return model.Source{}, err
+	}
+	return s.GetSource(ctx, tenantID, id)
+}
+
 // ErrConflict is returned when a name is already taken.
 var ErrConflict = errorString("already exists")
 
@@ -126,6 +186,65 @@ func (s *Store) DocumentCounts(ctx context.Context, tenantID string) (map[string
 		out[id] = n
 	}
 	return out, rows.Err()
+}
+
+// ReadableProbe is how many of a source's documents ReadableSources reads
+// in index order before it looks the source up by ACL token instead.
+const ReadableProbe = 200
+
+// ReadableSources returns the sources, among those listed (all when among
+// is nil), in which some document has one of tokens in its ACL.
+//
+// It works in two steps, as neither alone is cheap for every source. Most
+// sources a person can read in have a readable document among their first
+// few, so the first step reads up to ReadableProbe documents of each. A
+// source with none there may still have one further on, but then readable
+// documents are rare in it, so the second step finds them through the ACL
+// index (documents_acl) rather than walking the whole source.
+func (s *Store) ReadableSources(ctx context.Context, tenantID string, tokens, among []string) (map[string]bool, error) {
+	out := map[string]bool{}
+	if len(tokens) == 0 || (among != nil && len(among) == 0) {
+		return out, nil
+	}
+	collect := func(rows pgx.Rows, err error) error {
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			out[id] = true
+		}
+		return rows.Err()
+	}
+	var ids []string
+	err := s.Pool.QueryRow(ctx, `SELECT coalesce(array_agg(id), '{}') FROM sources
+		WHERE tenant_id = $1 AND ($2::text[] IS NULL OR id = ANY($2))`, tenantID, among).Scan(&ids)
+	if err != nil {
+		return nil, err
+	}
+	// ids are this tenant's sources, so their documents are too.
+	if err := collect(s.Pool.Query(ctx, `SELECT s.id FROM unnest($1::text[]) AS s(id)
+		WHERE EXISTS (SELECT 1 FROM (SELECT d.acl FROM documents d WHERE d.source_id = s.id
+		    ORDER BY d.source_id, d.external_id LIMIT $3) f
+		  WHERE f.acl && $2::text[])`, ids, tokens, ReadableProbe)); err != nil {
+		return nil, err
+	}
+	var rest []string
+	for _, id := range ids {
+		if !out[id] {
+			rest = append(rest, id)
+		}
+	}
+	if len(rest) == 0 {
+		return out, nil
+	}
+	err = collect(s.Pool.Query(ctx, `SELECT DISTINCT d.source_id FROM documents d
+		WHERE d.acl && $1::text[] AND d.source_id = ANY($2)`, tokens, rest))
+	return out, err
 }
 
 // RequestSync asks for a run as soon as any server is free.

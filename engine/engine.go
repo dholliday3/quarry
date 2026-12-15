@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -49,6 +48,9 @@ type Engine struct {
 	HybridAlpha float64
 	// LiveFetch reads items of index-only sources from the source itself.
 	LiveFetch func(ctx context.Context, src model.Source) (connector.Fetcher, error)
+	// Limits a server may change (search.* and assist.* settings); zero
+	// values mean the defaults.
+	Limits Limits
 
 	cache liveCache
 }
@@ -62,43 +64,9 @@ type dimsEnsurer interface {
 // in a namespace it does not own.
 var ErrGroupNamespace = errors.New("group namespace not owned by this source")
 
-// builtinNamespaces are the group namespaces built-in connectors own.
-var builtinNamespaces = map[string][]string{
-	"slack":         {"slack"},
-	"google_drive":  {"google"},
-	"google_groups": {"google"},
-	"github":        {"github"},
-	"intercom":      {"intercom"},
-}
-
-// MayDefineGroup reports whether src may set the members of group. A
-// source owns its kind's namespace (slack, google), the namespaces its
-// config lists in "group_namespaces", and, unless that is a built-in
-// namespace, the namespace named like the source. Without this, any push
-// source could add someone to a private Slack channel's group.
-func MayDefineGroup(src model.Source, group string) bool {
-	parts := strings.SplitN(group, ":", 3)
-	if len(parts) != 3 || parts[0] != "group" || parts[1] == "" || parts[2] == "" {
-		return false
-	}
-	ns := parts[1]
-	if slices.Contains(builtinNamespaces[src.Kind], ns) {
-		return true
-	}
-	var cfg struct {
-		GroupNamespaces []string `json:"group_namespaces"`
-	}
-	json.Unmarshal(src.Config, &cfg)
-	if slices.Contains(cfg.GroupNamespaces, ns) {
-		return true
-	}
-	for _, owned := range builtinNamespaces {
-		if slices.Contains(owned, ns) {
-			return false
-		}
-	}
-	return ns == src.Name
-}
+// MayDefineGroup reports whether src may set the members of group; see
+// model.MayDefineGroup.
+func MayDefineGroup(src model.Source, group string) bool { return model.MayDefineGroup(src, group) }
 
 // Stats counts what applying events changed.
 type Stats struct {
@@ -663,18 +631,57 @@ type Result struct {
 	Passages   []Passage `json:"passages"`
 }
 
+// Defaults for Limits.
 const (
-	MaxLimit        = 50
-	passagesPerDoc  = 2
-	rerankCandidate = 50
+	DefaultLimit   = 10
+	MaxLimit       = 50
+	passagesPerDoc = 2
 )
+
+const rerankCandidate = 50
+
+// Limits are the search limits a server may change; zero values mean the
+// defaults.
+type Limits struct {
+	// DefaultLimit is how many documents a search without a limit
+	// returns; MaxLimit the most any search returns.
+	DefaultLimit, MaxLimit int
+	// PassagesPerDoc is how many passages each result shows.
+	PassagesPerDoc int
+	// AssistCandidates is how many documents the model picks from, so the
+	// most an assisted search returns.
+	AssistCandidates int
+	// AssistRewrite and AssistPick bound the two model calls.
+	AssistRewrite, AssistPick time.Duration
+}
+
+func or[T int | time.Duration](v, def T) T {
+	if v > 0 {
+		return v
+	}
+	return def
+}
+
+// DefaultResults is how many documents a search that names no limit
+// returns.
+func (e *Engine) DefaultResults() int {
+	return min(or(e.Limits.DefaultLimit, DefaultLimit), e.MaxResults())
+}
+
+// MaxResults is the most documents one search returns.
+func (e *Engine) MaxResults() int { return or(e.Limits.MaxLimit, MaxLimit) }
+
+// limit is the number of documents a search asking for n returns.
+func (e *Engine) limit(n int) int {
+	if n <= 0 {
+		n = e.DefaultResults()
+	}
+	return min(n, e.MaxResults())
+}
 
 // Search returns the documents best matching the query that p may see.
 func (e *Engine) Search(ctx context.Context, tenantID string, p acl.Principal, r Request) ([]Result, error) {
-	if r.Limit <= 0 {
-		r.Limit = 10
-	}
-	r.Limit = min(r.Limit, MaxLimit)
+	r.Limit = e.limit(r.Limit)
 	ctx = embed.WithTenant(ctx, tenantID)
 	if r.Mode == "" {
 		r.Mode = search.Hybrid
@@ -742,7 +749,7 @@ func (e *Engine) Search(ctx context.Context, tenantID string, p acl.Principal, r
 		// to find.
 		exhausted := len(hits) == prev || len(hits) < q.Limit*3/4 || q.Limit >= maxCandidates
 		prev = len(hits)
-		hits, docs := bestPerDocument(hits)
+		hits, docs := bestPerDocument(hits, or(e.Limits.PassagesPerDoc, passagesPerDoc))
 		if docs >= r.Limit || exhausted {
 			hits = hits[:min(page, len(hits))]
 			if q.Mode != search.Vector {
@@ -816,11 +823,11 @@ const maxCandidates = 2000
 
 // bestPerDocument keeps each document's best passages, in order, and counts
 // the documents.
-func bestPerDocument(hits []search.Hit) ([]search.Hit, int) {
+func bestPerDocument(hits []search.Hit, perDoc int) ([]search.Hit, int) {
 	seen := map[string]int{}
 	kept := make([]search.Hit, 0, len(hits))
 	for _, h := range hits {
-		if seen[h.DocumentID] < passagesPerDoc {
+		if seen[h.DocumentID] < perDoc {
 			kept = append(kept, h)
 		}
 		seen[h.DocumentID]++

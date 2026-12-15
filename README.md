@@ -102,7 +102,9 @@ Every request but `/healthz`, `/readyz` and the Slack webhook carries
 beyond one machine put TLS in front of it (a reverse proxy or load
 balancer): a bearer token on the wire is as good as a password. Errors,
 unknown routes and wrong methods included, are
-`{"error": {"code", "message"}}`. Token kinds:
+`{"error": {"code", "message"}}`. With `limits.requests_per_minute` set, a token over
+its limit (any kind, connector and admin tokens included) gets 429 with `Retry-After` (off by default; a proxy in front
+does real rate limiting). Token kinds:
 
 | Kind | Can |
 | --- | --- |
@@ -120,9 +122,10 @@ and another only engineering.
 | Route | |
 | --- | --- |
 | `GET /healthz`, `GET /readyz` | Liveness (the process answers) and readiness (it also reaches its database within 2 seconds; 503 otherwise, and while shutting down). No token. |
-| `POST /v1/search` | `{query, limit, mode: hybrid\|keyword\|vector, sources, updated_after, updated_before, authors, recency_boost, assist}`. The query is up to 4 KB, `sources` and `authors` up to 50 values each, the body up to 64 KB (the same limits apply to the MCP and memory search tool). Sources by id, name or kind (`slack`); dates as RFC 3339 or `2026-12-01`; `recency_boost` 0 (default) to 1 ranks newer documents higher. `assist: true` asks the configured language model to rephrase the question and pick the results; the response then carries `assist` with the model, milliseconds, model calls and tokens, and returns at most 20 documents. If a model step fails or runs out of time, it returns plain results and names the step in `assist.error`. Not offered on `/oc/memory`, whose deadline is too short. |
+| `POST /v1/search` | `{query, limit, mode: hybrid\|keyword\|vector, sources, updated_after, updated_before, authors, recency_boost, assist}`. By default the query is up to 4 KB, `sources` and `authors` up to 50 values each, the body up to 64 KB (the same limits apply to the MCP and memory search tool; see `limits.*` in [docs/settings.md](docs/settings.md)). Sources by id, name or kind (`slack`); dates as RFC 3339 or `2026-12-01`; `recency_boost` 0 (default) to 1 ranks newer documents higher. `assist: true` asks the configured language model to rephrase the question and pick the results; the response then carries `assist` with the model, milliseconds, model calls and tokens, and returns at most 20 documents (`assist.max_candidates`). If a model step fails or runs out of time, it returns plain results and names the step in `assist.error`. Not offered on `/oc/memory`, whose deadline is too short. |
 | `GET /v1/documents/{id}` | Full text, if the person may see it. |
-| `GET, POST /v1/sources`, `DELETE /v1/sources/{id}`, `POST /v1/sources/{id}/sync` | Sources. |
+| `GET, POST /v1/sources`, `DELETE /v1/sources/{id}`, `POST /v1/sources/{id}/sync` | Sources. A service or user token lists only the sources in its scope holding a document its person may read (see `access.list_all_sources`). |
+| `PATCH /v1/sources/{id}` | `{name, config}`, either or both: rename a source, or replace its config whole. A config is checked as strictly as a new source's (unknown keys refused, secrets only as `secret:` or `env:` references). A changed config starts the source over: its cursor is cleared, a run under way is stopped, and a new run reads everything again, so a permission change reaches every document as it is read again. Push sources keep no cursor; their config change applies at once: group members a push source wrote in a namespace it may no longer define (one dropped from `group_namespaces`, or the one named like it after a rename) are removed, and a push under way gets 409 and is sent again under the new config. Content mode and kind cannot change. |
 | `POST /v1/sources/{id}/documents` | Push events to a push source. |
 | `GET /v1/status` | Each source's state (ok, syncing, failing, stale, never), lag, documents, last error and last run; the search index; the last day's searches. |
 | `GET /v1/sources/{id}/runs?limit=` | A source's last sync runs, newest first: 20 by default, `limit` up to 50 (the most kept). |
@@ -136,30 +139,64 @@ and another only engineering.
 
 ## Configuration
 
-| Variable | Default | |
+Quarry runs with safe, opinionated defaults; `QUARRY_DATABASE_URL` is the
+only setting it needs. Every setting can be changed from a YAML settings
+file (`QUARRY_CONFIG=/path/quarry.yaml` or `quarry serve --config
+/path/quarry.yaml`) or from a `QUARRY_*` environment variable, which
+overrides the file. [`quarry.example.yaml`](quarry.example.yaml) lists
+every setting at its default, and [docs/settings.md](docs/settings.md)
+says what each one does. `quarry settings` prints the settings in force
+and where each came from, with secrets hidden.
+
+The ones most installs set:
+
+| Variable | File key | |
 | --- | --- | --- |
-| `QUARRY_DATABASE_URL` | (required) | Postgres with pgvector, or a SQLite file: `sqlite:///absolute/path.db` or `sqlite:relative/path.db`. |
-| `QUARRY_ADDR` | `127.0.0.1:7700` | Listen address. The Docker image sets `0.0.0.0:7700`. |
-| `QUARRY_ADMIN_TOKEN` | | Imported as an admin token when the server starts (24+ characters); changing it revokes the previous one. Every server on one database must share the value. See [Admin token](#admin-token). |
-| `QUARRY_MASTER_KEY` | | 64 hex characters; enables stored secrets. |
-| `QUARRY_FILES_ROOT` | | Folder that `files` sources must live under; unset disables them. |
-| `QUARRY_EMBEDDINGS_URL`, `_MODEL`, `_KEY` | | Any OpenAI-compatible embeddings endpoint (OpenAI, Text Embeddings Inference, Ollama, vLLM): an http(s) URL and a model name, both or neither; a key needs the URL. |
-| `QUARRY_EMBEDDINGS_QUERY_PREFIX`, `_PASSAGE_PREFIX` | | For models that expect them. |
-| `QUARRY_EMBEDDINGS_CONCURRENCY` | 4 | Embedding requests in flight per batch being indexed, so up to this times `QUARRY_SYNC_WORKERS` at once. Raise it for a hosted API with high rate limits; set 1 for a small local model. |
-| `QUARRY_FUSION`, `QUARRY_HYBRID_ALPHA` | `score`, 0.5 | How hybrid search merges keyword and vector results: `score` scales each list's scores to 0..1 and adds them, the vector list weighted by alpha (Onyx's method); `rrf` uses rank positions only. Responses carry ranks either way, never raw scores. |
-| `QUARRY_QUERY_CACHE_SIZE`, `QUARRY_QUERY_CACHE_TTL_SECS` | 2000, 3600 | Query embeddings kept in memory, so a repeated search skips the model. A size of 0 turns the cache off; a TTL of 0 keeps entries until they're pushed out. |
-| `QUARRY_MIN_SIMILARITY` | 0 (0.15 for the hash embedder) | Drop weaker vector matches. |
-| `QUARRY_SEARCH_REQUIRE_BM25` | `false` | Refuse to start without pg_search (Postgres; SQLite always ranks with BM25). |
-| `QUARRY_ASSIST_URL`, `_MODEL`, `_KEY` | | A chat model (any OpenAI-compatible endpoint, such as your gateway) for LLM-assisted search. Off unless a search asks for it with `assist: true`. The model sees only the question and the passages the person asking may read; expect a few seconds and two model calls per assisted search. |
-| `QUARRY_ASSIST_CONCURRENCY` | 4 | Assisted searches running at once; past it a search waits, then gets 429. |
-| `QUARRY_RERANK_PROVIDER`, `_KEY`, `_MODEL`, `_URL` | | `cohere`, `voyage` or `jina`, or any name with `_URL` set to a compatible endpoint. `_KEY`, `_MODEL` and `_URL` need a provider. |
-| `QUARRY_SYNC_INTERVAL_SECS`, `QUARRY_SYNC_WORKERS` | 900, 2 | Scheduled sync: seconds between runs of each source (1 or more; scheduled syncs cannot be turned off), and sources syncing at once. |
-| `QUARRY_SEARCH_LOG_DAYS` | 0 | Keep a log of searches (query up to 1,000 bytes, who, filters, results, time) this many days. 0 keeps none and deletes any kept before. |
-| `QUARRY_ALLOW_CUSTOM_ENDPOINTS` | `false` | Let source configs point API base urls elsewhere (tests, proxies). |
-| `QUARRY_DATABASE_POOL_SIZE` | 10 | Postgres connections (0 for the driver's default, at most 10000); on SQLite, connections serving searches (default: the CPU count, at most 4; writes always use one). |
-| `QUARRY_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`. Logs are JSON on stderr. |
-| `QUARRY_TENANT` | `default` | The tenant the admin token, the CLI and webhooks act in. |
-| `QUARRY_HASH_DIMS` | 256 | Vector size of the offline hashing embedder (1 or more), used when no embedding model is set. |
+| `QUARRY_DATABASE_URL` | `database.url` | Postgres with pgvector, or a SQLite file: `sqlite:///absolute/path.db`. |
+| `QUARRY_ADMIN_TOKEN` | `auth.admin_token` | Imported as an admin token at start (24+ characters). See [Admin token](#admin-token). |
+| `QUARRY_MASTER_KEY` | `auth.master_key` | 64 hex characters; enables stored secrets. |
+| `QUARRY_EMBEDDINGS_URL`, `_MODEL`, `_KEY` | `embeddings.*` | Any OpenAI-compatible embeddings endpoint; without one, an offline hashing embedder that matches shared words only. |
+| `QUARRY_FILES_ROOT` | `connectors.files.root` | Folder that `files` sources must live under; unset disables them. |
+
+A misspelt key in the settings file stops the server with a message naming
+it, so a typo cannot leave a wider default in force. Security-relevant
+settings default to the safe side; loosening one is an opt-in that Quarry
+logs a warning about at every start.
+
+## Upgrading
+
+Settings that were environment variables still are, with the same
+meaning; a settings file is optional. A few defaults changed to the safe
+side, and an existing install may notice them:
+
+- **Files sources need an `acl`.** A `files` source that set no `acl`
+  used to share every file no `.quarry-acl` covered with everyone. Now
+  creating one without `acl` is refused, and one already stored without
+  it stops syncing: its runs fail with "acl is required" in
+  `GET /v1/status` and its run history. The documents it indexed before
+  stay searchable with the access they had (public) until you fix the
+  source or delete it, so check `GET /v1/status` for files sources failing
+  this way after upgrading. Give it an `acl` with `PATCH /v1/sources/{id}` (such as
+  `["public"]`, to keep sharing it with everyone), or set
+  `connectors.files.default_acl` for every files source, a security
+  opt-in that Quarry warns about at start.
+- **Intercom conversations default to `assigned`.** An Intercom source
+  that never set `conversation_access` used to let every teammate read
+  every conversation (`workspace`). Now each conversation is for the team
+  and teammate it is assigned to; unassigned ones stay with every
+  teammate. Its next run hides the conversations it indexed and reads
+  them again with the narrower access, so they are missing from search
+  until each is read. To keep the old behaviour, set
+  `"conversation_access": "workspace"` on the source, or
+  `connectors.intercom.conversation_access: workspace` for every source;
+  both are security opt-ins that Quarry warns about.
+- **Source listings show only sources a person can read in.** A service
+  or user token's `GET /v1/sources` used to list every source in its
+  scope; now it lists those holding at least one document its person may
+  read, and a search's `sources` filter naming any other is refused as if
+  it did not exist. Admin tokens are unchanged.
+  `access.list_all_sources: true` restores the old listing (a security
+  opt-in).
 
 A database written by a pre-release build needs no manual steps: the
 server upgrades it on start. It may first rebuild the BM25 index (searches
@@ -168,15 +205,21 @@ already answers, fills passage dates and authors and rebuilds passages in
 the current format: full-text sources from the text the database holds,
 index-only sources by crawling them again (an index-only push source keeps
 its older passages until its documents are pushed again). Stop older
-servers first, since they write passages in the old format.
+servers first, since they write passages in the old format. The first
+start after this release also builds an index of document ACLs
+(`documents_acl` in Postgres, `document_acl_token` in SQLite), which
+speeds up listing the sources a person can read in; on a large database
+writes wait while it builds.
 
 Commands: `quarry serve`, `quarry token create -kind ...`, `quarry
-healthcheck` (exit 0 if the server on `QUARRY_ADDR` is ready; the Docker
-image's `HEALTHCHECK`), `quarry version` (also `--version`, `-v`).
+settings` (also `quarry config show`), `quarry healthcheck` (exit 0 if
+the server on `server.addr` is ready; the Docker image's `HEALTHCHECK`),
+`quarry version` (also `--version`, `-v`). `serve`, `token create` and
+`settings` take `--config <file>`.
 
 On SIGTERM or Ctrl-C the server stops scheduled and requested syncs
 (each releases its lease and records its run), gives requests under way
-5 seconds to finish, cancels the rest, writes the search log (waiting at
+5 seconds (`server.shutdown_grace_secs`) to finish, cancels the rest, writes the search log (waiting at
 most 3 seconds on the database) and closes the database. A second Ctrl-C ends it at once.
 
 ### Admin token

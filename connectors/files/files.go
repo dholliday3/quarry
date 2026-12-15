@@ -8,8 +8,10 @@
 //	  - path: the folder. A relative path is taken inside Env.FilesRoot; any
 //	    path must resolve, after symlinks, inside Env.FilesRoot. An empty
 //	    FilesRoot disables the connector.
-//	  - acl: the ACL of files no .quarry-acl covers (default ["public"]);
-//	    default_acl is accepted as an older name.
+//	  - acl: the ACL of files no .quarry-acl covers; default_acl is
+//	    accepted as an older name. Required unless the server sets
+//	    connectors.files.default_acl (Env.FilesDefaultACL): a folder is
+//	    never shared with everyone by default.
 //	  - url_prefix: optional; a document's URL is the prefix and its path.
 //
 // Permissions also come from .quarry-acl files: one token per line (# starts
@@ -118,7 +120,10 @@ func New(config json.RawMessage, env connector.Env) (connector.Connector, error)
 		tokens = cfg.DefaultACL
 	}
 	if tokens == nil {
-		tokens = []string{acl.Public}
+		tokens = env.FilesDefaultACL
+	}
+	if tokens == nil {
+		return nil, errors.New(`files source config: acl is required: list who may read the files no .quarry-acl covers, such as ["public"] or ["group:files:staff"] (or set connectors.files.default_acl, QUARRY_FILES_DEFAULT_ACL, for every files source)`)
 	}
 	def := acl.Normalize(tokens)
 	if len(def) == 0 {
@@ -388,7 +393,7 @@ func (c *Connector) walk(root *os.Root, base string, as *ACLs) ([]entry, error) 
 		default:
 			return nil
 		}
-		if !parse.Supported(p) || info.Size() > parse.MaxFileBytes {
+		if !parse.Supported(p) || info.Size() > int64(parse.MaxFileBytes) {
 			return nil
 		}
 		tokens := as.File(p, src)
@@ -524,7 +529,7 @@ func (c *Connector) document(root *os.Root, e entry) (connector.Document, error)
 	if info, err := f.Stat(); err != nil || !os.SameFile(info, e.info) {
 		return connector.Document{}, errChanged
 	}
-	data, err := io.ReadAll(io.LimitReader(f, parse.MaxFileBytes+1))
+	data, err := io.ReadAll(io.LimitReader(f, int64(parse.MaxFileBytes)+1))
 	if err != nil {
 		return connector.Document{}, err
 	}
@@ -600,7 +605,7 @@ func (c *Connector) Fetch(ctx context.Context, externalID string) (connector.Doc
 			return connector.Document{}, connector.ErrGone
 		}
 	}
-	if err != nil || !info.Mode().IsRegular() || info.Size() > parse.MaxFileBytes {
+	if err != nil || !info.Mode().IsRegular() || info.Size() > int64(parse.MaxFileBytes) {
 		// Missing or not a file.
 		return connector.Document{}, connector.ErrGone
 	}

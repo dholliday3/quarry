@@ -137,3 +137,16 @@ func TestLargeOfficePartsStream(t *testing.T) {
 		t.Fatalf("large sheet: %d of %d rows, %v", strings.Count(got, "North\t42"), rows, err)
 	}
 }
+
+// parse.max_file_bytes and parse.max_text_bytes.
+func TestSetLimits(t *testing.T) {
+	defer SetLimits(DefaultMaxFileBytes, DefaultMaxTextBytes)
+	SetLimits(100, 10)
+	if _, err := Extract("a.txt", make([]byte, 101)); err == nil {
+		t.Error("a file over the set size was read")
+	}
+	got, err := Extract("a.txt", []byte(strings.Repeat("word ", 10)))
+	if err != nil || len(got) > 10 {
+		t.Errorf("text %q (%d bytes), %v; want at most 10 bytes", got, len(got), err)
+	}
+}

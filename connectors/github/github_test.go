@@ -284,6 +284,7 @@ func TestConfigIsChecked(t *testing.T) {
 		`{"token": "t", "owner": "acme", "include_issues": false, "include_prs": false}`,
 		`{"token": "t", "owner": "acme", "emails": {"x": "not-an-email"}}`,
 		`{"token": "t", "owner": "acme", "reconcile_hours": -1}`,
+		`{"token": "t", "owner": "acme", "reconcile_hours": 9999999999999}`,
 		`{"token": "t", "owner": "acme", "repos": [" "]}`,
 		`{"token": "t", "owner": "acme", "api_url": "https://evil.example/"}`,
 		// A misspelt key would otherwise mean every repository.
@@ -366,5 +367,25 @@ func TestReconcilingRunWithUnreadIssuesKeepsSince(t *testing.T) {
 		if since != old {
 			t.Errorf("%s: a reconciling run with unread issues moved Since to %s", key, since)
 		}
+	}
+}
+
+// The server's reconcile_hours applies to sources that do not set their
+// own; a source's own value wins.
+func TestReconcileDefault(t *testing.T) {
+	hours := 2
+	env := connector.Env{GitHubReconcileHours: &hours}
+	for cfg, want := range map[string]time.Duration{
+		`{"token": "t", "owner": "acme"}`:                       2 * time.Hour,
+		`{"token": "t", "owner": "acme", "reconcile_hours": 0}`: 0,
+		`{"token": "t", "owner": "acme", "reconcile_hours": 9}`: 9 * time.Hour,
+	} {
+		c, err := New(json.RawMessage(cfg), env)
+		if err != nil || c.(*Connector).reconcile != want {
+			t.Errorf("%s: reconcile %v, %v; want %v", cfg, c.(*Connector).reconcile, err, want)
+		}
+	}
+	if c, err := New(json.RawMessage(`{"token": "t", "owner": "acme"}`), connector.Env{}); err != nil || c.(*Connector).reconcile != 6*time.Hour {
+		t.Errorf("no server default: %v, %v", c.(*Connector).reconcile, err)
 	}
 }

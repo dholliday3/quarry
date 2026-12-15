@@ -342,6 +342,10 @@ CREATE TABLE IF NOT EXISTS document_acl (
 	token       TEXT NOT NULL,
 	PRIMARY KEY (document_id, token)
 ) WITHOUT ROWID;
+-- Finds the documents a person may read by their ACL tokens, so the check
+-- of which sources a person can read in need not walk a source whose
+-- documents they cannot read, document by document.
+CREATE INDEX IF NOT EXISTS document_acl_token ON document_acl (token, document_id);
 
 -- AUTOINCREMENT: a passage id is never reused, as in Postgres.
 CREATE TABLE IF NOT EXISTS passages (

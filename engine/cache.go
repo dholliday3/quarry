@@ -38,6 +38,25 @@ type liveCache struct {
 	mu      sync.Mutex
 	entries map[string]cached
 	bytes   int
+	// set says SetLiveCache chose the budget below; otherwise the
+	// defaults, liveCacheBytes and maxCachedBody, apply.
+	set              bool
+	budget, maxEntry int
+}
+
+// SetLiveCache sets the memory the live-read cache may hold (0 turns it
+// off) and the largest document it keeps. Call it before serving.
+func (e *Engine) SetLiveCache(budget, maxDocument int) {
+	e.cache.mu.Lock()
+	defer e.cache.mu.Unlock()
+	e.cache.set, e.cache.budget, e.cache.maxEntry = true, budget, maxDocument
+}
+
+func (c *liveCache) limits() (budget, maxEntry int) {
+	if c.set {
+		return c.budget, c.maxEntry
+	}
+	return liveCacheBytes, maxCachedBody
 }
 
 func (c *liveCache) get(id string) (cached, bool) {
@@ -52,16 +71,17 @@ func (c *liveCache) get(id string) (cached, bool) {
 
 func (c *liveCache) put(id string, e cached) {
 	size := e.size()
-	if len(e.body) > maxCachedBody || size > liveCacheBytes {
-		return
-	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	budget, maxEntry := c.limits()
+	if len(e.body) > maxEntry || size > budget {
+		return
+	}
 	if c.entries == nil {
 		c.entries = map[string]cached{}
 	}
 	c.remove(id)
-	full := func() bool { return len(c.entries) >= liveCacheSize || c.bytes+size > liveCacheBytes }
+	full := func() bool { return len(c.entries) >= liveCacheSize || c.bytes+size > budget }
 	if full() {
 		for k, v := range c.entries {
 			if time.Since(v.at) > LiveCacheTTL {

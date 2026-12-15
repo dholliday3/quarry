@@ -133,9 +133,10 @@ func (s *server) ocRecall(ctx context.Context, w http.ResponseWriter, c *caller,
 	query := ""
 	if req.Input != nil {
 		// The input is the user's own message, which may be long. Recall
-		// searches its first 4 KB, the search limit, rather than refusing
+		// searches its first limits.max_query_bytes (4 KB by default), the
+		// search limit, rather than refusing
 		// to recall anything.
-		query = strings.TrimSpace(truncateBytes(strings.TrimSpace(req.Input.Text), maxQueryBytes))
+		query = strings.TrimSpace(truncateBytes(strings.TrimSpace(req.Input.Text), s.maxQueryBytes()))
 	}
 	if query == "" {
 		writeJSON(w, http.StatusOK, map[string]any{"text": "", "sources": []ocSource{}})

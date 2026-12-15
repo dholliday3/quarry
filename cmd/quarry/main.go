@@ -1,11 +1,14 @@
 // Command quarry runs the Quarry server and its admin tasks.
 //
-//	quarry serve                 run the API and sync runner
-//	quarry token create -kind service [-principal email] [-sources a,b] [-label text]
-//	quarry healthcheck           exit 0 if the server on QUARRY_ADDR is ready
+//	quarry serve [--config file]  run the API and sync runner
+//	quarry token create [--config file] -kind service [-principal email] [-sources a,b] [-label text]
+//	quarry settings [--config file]  print the settings in force and where each came from
+//	quarry healthcheck           exit 0 if the server on server.addr is ready
 //	quarry version               also --version or -v
 //
-// Settings come from QUARRY_* environment variables; see the README.
+// Settings come from built-in defaults, a YAML settings file (--config or
+// QUARRY_CONFIG) and QUARRY_* environment variables, each overriding the
+// one before; see docs/settings.md.
 package main
 
 import (
@@ -48,11 +51,6 @@ var version = "dev"
 // composeAdminToken is the admin token docker-compose.yml falls back to.
 const composeAdminToken = "qry_local_admin_token_change_me"
 
-// shutdownGrace is how long requests under way may take to finish once
-// shutdown starts, before they are cancelled; it leaves room within
-// Docker's default 10 second stop timeout for the rest of the shutdown.
-const shutdownGrace = 5 * time.Second
-
 func main() {
 	cmd := "serve"
 	if len(os.Args) > 1 {
@@ -63,19 +61,31 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	var err error
+	var args []string
+	if len(os.Args) > 2 {
+		args = os.Args[2:]
+	}
 	switch cmd {
 	case "serve":
-		err = serve(ctx, stop)
+		err = serve(ctx, stop, args)
 	case "token":
-		err = token(ctx, os.Args[2:])
+		err = token(ctx, args)
+	case "settings":
+		err = showSettings(args)
+	case "config":
+		if len(args) == 0 || args[0] != "show" {
+			err = errors.New("usage: quarry config show [--config file]")
+			break
+		}
+		err = showSettings(args[1:])
 	case "healthcheck":
-		err = healthcheck(ctx)
+		err = healthcheck(ctx, args)
 	case "extract-pdf":
 		err = parse.PDFChild()
 	case "version", "--version", "-version", "-v":
 		fmt.Println(version)
 	default:
-		err = fmt.Errorf("unknown command %q; expected serve, token, healthcheck or version", cmd)
+		err = fmt.Errorf("unknown command %q; expected serve, token, settings, healthcheck or version", cmd)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "quarry:", err)
@@ -95,28 +105,28 @@ type app struct {
 	runner  *syncer.Runner
 }
 
-// openDB opens the database QUARRY_DATABASE_URL names: a SQLite file, which
-// is also its own search index, or Postgres with its index. Only serve
+// openDB opens the database database.url names: a SQLite file, which is
+// also its own search index, or Postgres with its index. Only serve
 // creates a SQLite file; other commands refuse one that is missing, which
 // is most often a relative path read from another directory.
 func openDB(ctx context.Context, cfg config.Config, log *slog.Logger, create bool) (store.Backend, search.Index, func(), error) {
 	if cfg.SQLitePath != "" {
 		if !create {
 			if _, err := os.Stat(cfg.SQLitePath); errors.Is(err, fs.ErrNotExist) {
-				return nil, nil, nil, fmt.Errorf("database: there is no SQLite database at %s; check QUARRY_DATABASE_URL, or run quarry serve once to create it", cfg.SQLitePath)
+				return nil, nil, nil, fmt.Errorf("database: there is no SQLite database at %s; check QUARRY_DATABASE_URL (database.url), or run quarry serve once to create it", cfg.SQLitePath)
 			}
 		}
-		db, err := sqlite.Open(ctx, cfg.SQLitePath, sqlite.Options{ReadConns: int(cfg.DatabaseConn)})
+		db, err := sqlite.Open(ctx, cfg.SQLitePath, sqlite.Options{ReadConns: cfg.Database.PoolSize})
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("database: %w", err)
 		}
 		return db, db, func() { db.Close() }, nil
 	}
-	st, err := store.Open(ctx, cfg.DatabaseURL, cfg.DatabaseConn)
+	st, err := store.Open(ctx, cfg.Database.URL, int32(cfg.Database.PoolSize))
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("database: %w", err)
 	}
-	index, err := pgsearch.Open(ctx, st.Pool, cfg.RequireBM25)
+	index, err := pgsearch.Open(ctx, st.Pool, cfg.Search.RequireBM25)
 	if err != nil {
 		st.Close()
 		return nil, nil, nil, err
@@ -127,24 +137,67 @@ func openDB(ctx context.Context, cfg config.Config, log *slog.Logger, create boo
 	return st, index, st.Close, nil
 }
 
+// configFlag reads --config (or -config) from a command's arguments and
+// returns the rest. Without it, QUARRY_CONFIG names the file, if any.
+func configFlag(args []string) (path string, rest []string, err error) {
+	path = os.Getenv(config.FileEnv)
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		name, value, hasValue := strings.Cut(strings.TrimLeft(a, "-"), "=")
+		if !strings.HasPrefix(a, "-") || name != "config" {
+			rest = append(rest, a)
+			continue
+		}
+		if !hasValue {
+			if i+1 >= len(args) {
+				return "", nil, errors.New("--config needs a file")
+			}
+			i++
+			value = args[i]
+		}
+		path = value
+	}
+	return path, rest, nil
+}
+
+// loadSettings reads the settings and makes the logger, and logs what is
+// worth a warning: notes from loading, and every security setting
+// loosened from its safe default.
+func loadSettings(path string, serving bool) (config.Config, *slog.Logger, error) {
+	cfg, err := config.Load(path)
+	if err != nil {
+		return cfg, nil, err
+	}
+	var level slog.Level
+	if err := level.UnmarshalText([]byte(cfg.Server.LogLevel)); err != nil {
+		return cfg, nil, fmt.Errorf("QUARRY_LOG_LEVEL (server.log_level): %w", err)
+	}
+	log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+	for _, n := range cfg.Notes {
+		log.Warn(n)
+	}
+	if serving {
+		for _, o := range cfg.SecurityOptIns() {
+			log.Warn("security opt-in: "+o.Message, "setting", o.Key)
+		}
+	}
+	return cfg, log, nil
+}
+
 // open opens the database and builds the engine. serving says whether
 // this is quarry serve: only serve creates a missing SQLite file, and only
-// serve imports QUARRY_ADMIN_TOKEN, because importing it revokes any other
+// serve imports the admin token, because importing it revokes any other
 // admin token it made. A CLI command run from a shell with a stale or
 // different value must not revoke the running server's admin token.
-func open(ctx context.Context, serving bool) (*app, error) {
-	cfg, err := config.FromEnv()
+func open(ctx context.Context, path string, serving bool) (*app, error) {
+	cfg, log, err := loadSettings(path, serving)
 	if err != nil {
 		return nil, err
 	}
-	var level slog.Level
-	if err := level.UnmarshalText([]byte(cfg.LogLevel)); err != nil {
-		return nil, fmt.Errorf("QUARRY_LOG_LEVEL: %w", err)
+	if serving && cfg.Auth.AdminToken == composeAdminToken {
+		warnComposeToken(log, cfg.Server.Addr)
 	}
-	log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
-	if serving && cfg.AdminToken == composeAdminToken {
-		warnComposeToken(log, cfg.Addr)
-	}
+	parse.SetLimits(cfg.Parse.MaxFileBytes, cfg.Parse.MaxTextBytes)
 	st, index, closeDB, err := openDB(ctx, cfg, log, serving)
 	if err != nil {
 		return nil, err
@@ -156,68 +209,111 @@ func open(ctx context.Context, serving bool) (*app, error) {
 			closeDB()
 		}
 	}()
-	if err := st.EnsureTenant(ctx, cfg.Tenant, cfg.Tenant); err != nil {
+	tenant := cfg.Server.Tenant
+	if err := st.EnsureTenant(ctx, tenant, tenant); err != nil {
 		return nil, err
 	}
-	hashMin := cfg.MinSimilarity
-	if os.Getenv("QUARRY_MIN_SIMILARITY") == "" {
+	hashMin := cfg.Search.MinSimilarity
+	if !cfg.IsSet("search.min_similarity") {
 		hashMin = 0.15 // unrelated texts share a few hashed words
 	}
-	var emb embed.Embedder = embed.Hash{Dims: cfg.HashDims, MinSim: hashMin}
-	if cfg.EmbeddingsURL != "" {
-		emb = &embed.OpenAI{BaseURL: cfg.EmbeddingsURL, Name: cfg.EmbeddingsModel, APIKey: cfg.EmbeddingsKey,
-			QueryPrefix: cfg.EmbeddingsQueryPrefix, PassagePrefix: cfg.EmbeddingsPassagePrefix, MinSim: cfg.MinSimilarity,
-			Concurrency: cfg.EmbeddingsConcurrency}
+	var emb embed.Embedder = embed.Hash{Dims: cfg.Embeddings.HashDims, MinSim: hashMin}
+	if e := cfg.Embeddings; e.URL != "" {
+		emb = &embed.OpenAI{BaseURL: e.URL, Name: e.Model, APIKey: e.Key,
+			QueryPrefix: e.QueryPrefix, PassagePrefix: e.PassagePrefix, MinSim: cfg.Search.MinSimilarity,
+			Concurrency: e.Concurrency}
 		// A repeated search skips the model's round trip.
-		emb = embed.CacheQueries(emb, cfg.QueryCacheSize, cfg.QueryCacheTTL)
+		emb = embed.CacheQueries(emb, e.QueryCacheSize, secs(e.QueryCacheTTLSecs))
 	} else {
 		log.Warn("no embedding model set; using the offline hashing embedder, which finds shared words, not meaning")
 	}
 	var rr rerank.Reranker
-	if cfg.RerankProvider != "" {
+	if r := cfg.Rerank; r.Provider != "" {
 		// config checked that the provider is known or has a URL.
-		p := rerank.Providers[cfg.RerankProvider]
-		if cfg.RerankURL != "" {
-			p.BaseURL = cfg.RerankURL
+		p := rerank.Providers[r.Provider]
+		if r.URL != "" {
+			p.BaseURL = r.URL
 		}
-		if cfg.RerankModel != "" {
-			p.Model = cfg.RerankModel
+		if r.Model != "" {
+			p.Model = r.Model
 		}
-		rr = &rerank.HTTP{BaseURL: p.BaseURL, Model: p.Model, APIKey: cfg.RerankKey}
+		rr = &rerank.HTTP{BaseURL: p.BaseURL, Model: p.Model, APIKey: r.Key, Client: &http.Client{Timeout: secs(r.TimeoutSecs)}}
 	}
-	fusion, err := search.ParseFusion(cfg.Fusion)
+	fusion, err := search.ParseFusion(cfg.Search.Fusion)
 	if err != nil {
-		return nil, fmt.Errorf("QUARRY_FUSION: %w", err)
+		return nil, fmt.Errorf("QUARRY_FUSION (search.fusion): %w", err)
 	}
-	a.engine = &engine.Engine{Store: st, Index: index, Embedder: emb, Reranker: rr, Log: log, Fusion: fusion, HybridAlpha: cfg.HybridAlpha}
-	if cfg.AssistURL != "" {
-		a.engine.Assist = &assist.Client{BaseURL: cfg.AssistURL, Model: cfg.AssistModel, APIKey: cfg.AssistKey}
-		a.engine.LimitAssist(cfg.AssistConcurrency)
-		if cfg.AssistKey != "" && strings.HasPrefix(cfg.AssistURL, "http://") {
-			log.Warn("QUARRY_ASSIST_KEY is sent over plain http", "url", cfg.AssistURL)
+	a.engine = &engine.Engine{Store: st, Index: index, Embedder: emb, Reranker: rr, Log: log, Fusion: fusion, HybridAlpha: cfg.Search.HybridAlpha,
+		Limits: engine.Limits{DefaultLimit: cfg.Search.DefaultLimit, MaxLimit: cfg.Search.MaxLimit, PassagesPerDoc: cfg.Search.PassagesPerDocument,
+			AssistCandidates: cfg.Assist.MaxCandidates, AssistRewrite: secs(cfg.Assist.RewriteTimeoutSecs), AssistPick: secs(cfg.Assist.PickTimeoutSecs)}}
+	a.engine.SetLiveCache(cfg.Fetch.CacheBytes, cfg.Fetch.CacheMaxDocumentBytes)
+	if as := cfg.Assist; as.URL != "" {
+		a.engine.Assist = &assist.Client{BaseURL: as.URL, Model: as.Model, APIKey: as.Key}
+		a.engine.LimitAssist(as.Concurrency)
+		if as.Key != "" && strings.HasPrefix(as.URL, "http://") {
+			log.Warn("QUARRY_ASSIST_KEY is sent over plain http", "url", as.URL)
 		}
-		log.Info("LLM-assisted search available on request", "model", cfg.AssistModel)
+		log.Info("LLM-assisted search available on request", "model", as.Model)
 	}
-	if a.secrets, err = secrets.New(st, cfg.MasterKey); err != nil {
+	if a.secrets, err = secrets.New(st, cfg.Auth.MasterKey); err != nil {
 		return nil, err
 	}
 	reg := connector.NewRegistry()
 	all.Register(reg)
+	conns := cfg.Connectors
 	a.runner = &syncer.Runner{
-		Engine: a.engine, Registry: reg, Secrets: a.secrets, Interval: cfg.SyncInterval, Workers: cfg.SyncWorkers,
-		Env: connector.Env{HTTP: &http.Client{Timeout: 2 * time.Minute}, Log: log,
-			AllowCustomEndpoints: cfg.AllowCustomEndpts, FilesRoot: cfg.FilesRoot},
+		Engine: a.engine, Registry: reg, Secrets: a.secrets, Interval: secs(cfg.Sync.IntervalSecs), Workers: cfg.Sync.Workers,
+		FetchTTL: secs(cfg.Fetch.ReaderTTLSecs),
+		Env: connector.Env{HTTP: &http.Client{Timeout: secs(conns.HTTPTimeoutSecs)}, Log: log,
+			AllowCustomEndpoints: conns.AllowCustomEndpoints, FilesRoot: conns.Files.Root, FilesDefaultACL: conns.Files.DefaultACL,
+			GitHubReconcileHours: &conns.GitHub.ReconcileHours, IntercomReconcileHours: &conns.Intercom.ReconcileHours,
+			IntercomConversationAccess: conns.Intercom.ConversationAccess},
 	}
 	a.engine.LiveFetch = a.runner.Fetcher
-	if serving && cfg.AdminToken != "" {
+	if serving && cfg.Auth.AdminToken != "" {
 		// Importing under this label revokes the token a previous
 		// QUARRY_ADMIN_TOKEN made, so changing the variable rotates it.
-		if _, err := st.ImportToken(ctx, model.Token{TenantID: cfg.Tenant, Kind: model.Admin, Label: "QUARRY_ADMIN_TOKEN"}, cfg.AdminToken); err != nil {
-			return nil, fmt.Errorf("QUARRY_ADMIN_TOKEN: %w", err)
+		if _, err := st.ImportToken(ctx, model.Token{TenantID: tenant, Kind: model.Admin, Label: "QUARRY_ADMIN_TOKEN"}, cfg.Auth.AdminToken); err != nil {
+			return nil, fmt.Errorf("QUARRY_ADMIN_TOKEN (auth.admin_token): %w", err)
 		}
 	}
 	opened = true
 	return a, nil
+}
+
+func secs(n int) time.Duration { return time.Duration(n) * time.Second }
+
+// showSettings is quarry settings: the settings in force, where each came
+// from, secrets hidden. It reads no database.
+func showSettings(args []string) error {
+	path, rest, err := configFlag(args)
+	if err != nil {
+		return err
+	}
+	if len(rest) > 0 {
+		return fmt.Errorf("usage: quarry settings [--config file]")
+	}
+	// Settings that do not work together are still shown, with what serve
+	// would say about them: the point is to see them.
+	cfg, invalid := config.Load(path)
+	if invalid != nil {
+		if cfg, err = config.Read(path); err != nil {
+			return err
+		}
+	}
+	if err := cfg.Show(os.Stdout); err != nil {
+		return err
+	}
+	if invalid != nil {
+		fmt.Printf("\nquarry serve would refuse these settings: %v\n", invalid)
+	}
+	for _, n := range cfg.Notes {
+		fmt.Printf("\nwarning: %s\n", n)
+	}
+	for _, o := range cfg.SecurityOptIns() {
+		fmt.Printf("\nsecurity opt-in: %s\n", o.Message)
+	}
+	return nil
 }
 
 // upgrade finishes data upgrades in the background, while the server
@@ -237,7 +333,7 @@ func (a *app) upgrade(ctx context.Context) {
 			a.log.Info("upgrade: filled passage dates and authors", "passages", n, "took", time.Since(start))
 		}
 	}
-	if err := a.engine.Upgrade(ctx, a.cfg.Tenant); err != nil && ctx.Err() == nil {
+	if err := a.engine.Upgrade(ctx, a.cfg.Server.Tenant); err != nil && ctx.Err() == nil {
 		a.log.Error("upgrade: rebuilding passages failed; it is retried on the next start", "error", err)
 	}
 }
@@ -268,12 +364,21 @@ func loopback(addr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-func serve(ctx context.Context, stop context.CancelFunc) error {
-	if err := parse.IsolatePDF("extract-pdf"); err != nil {
+func serve(ctx context.Context, stop context.CancelFunc, args []string) error {
+	path, rest, err := configFlag(args)
+	if err != nil {
 		return err
 	}
-	a, err := open(ctx, true)
+	if len(rest) > 0 {
+		return fmt.Errorf("usage: quarry serve [--config file]")
+	}
+	a, err := open(ctx, path, true)
 	if err != nil {
+		return err
+	}
+	parse.SetPDFLimits(a.cfg.Parse.PDFMemoryBytes, secs(a.cfg.Parse.PDFTimeoutSecs))
+	if err := parse.IsolatePDF("extract-pdf"); err != nil {
+		a.close()
 		return err
 	}
 	// Deferred calls run last to first: the store closes only after the
@@ -289,11 +394,15 @@ func serve(ctx context.Context, stop context.CancelFunc) error {
 	defer stopBG()
 	reqs, cancelReqs := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancelReqs()
-	h := api.New(api.Deps{Engine: a.engine, Runner: a.runner, Secrets: a.secrets, Log: a.log, Tenant: a.cfg.Tenant,
-		SearchLogDays: a.cfg.SearchLogDays, Context: bg})
+	lim := a.cfg.Limits
+	h := api.New(api.Deps{Engine: a.engine, Runner: a.runner, Secrets: a.secrets, Log: a.log, Tenant: a.cfg.Server.Tenant,
+		SearchLogDays: a.cfg.Search.LogDays, Context: bg, MaxBody: int64(lim.MaxBodyBytes),
+		RequestsPerMinute: lim.RequestsPerMinute, AssistRequestsPerMinute: a.cfg.Assist.RequestsPerMinute,
+		ListAllSources: a.cfg.Access.ListAllSources,
+		Limits:         api.Limits{MaxQueryBytes: lim.MaxQueryBytes, MaxFilterValues: lim.MaxFilterValues, SearchBodyBytes: int64(lim.SearchBodyBytes)}})
 	defer h.Close()
 	srv := &http.Server{
-		Addr:              a.cfg.Addr,
+		Addr:              a.cfg.Server.Addr,
 		Handler:           h,
 		BaseContext:       func(net.Listener) context.Context { return reqs },
 		ReadHeaderTimeout: 10 * time.Second,
@@ -303,7 +412,7 @@ func serve(ctx context.Context, stop context.CancelFunc) error {
 	}
 	// Bind before starting background work, so a taken port stops the
 	// server before any sync takes a lease.
-	l, err := net.Listen("tcp", a.cfg.Addr)
+	l, err := net.Listen("tcp", a.cfg.Server.Addr)
 	if err != nil {
 		return err
 	}
@@ -326,6 +435,9 @@ func serve(ctx context.Context, stop context.CancelFunc) error {
 		a.log.Info("shutting down")
 	}
 	stopBG()
+	// server.shutdown_grace_secs: the default, 5 seconds, leaves room
+	// within Docker's 10 second stop timeout for the rest of the shutdown.
+	shutdownGrace := secs(a.cfg.Server.ShutdownGraceSecs)
 	grace, cancel := context.WithTimeout(context.Background(), shutdownGrace)
 	defer cancel()
 	if err := srv.Shutdown(grace); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -338,10 +450,22 @@ func serve(ctx context.Context, stop context.CancelFunc) error {
 	return serveErr
 }
 
-// healthcheck asks the server on QUARRY_ADDR whether it is ready; it is the
-// container's HEALTHCHECK, so it reads only that one setting.
-func healthcheck(ctx context.Context) error {
+// healthcheck asks the server on server.addr whether it is ready; it is
+// the container's HEALTHCHECK, so it reads only that one setting: from
+// QUARRY_ADDR, else from the settings file if there is one.
+func healthcheck(ctx context.Context, args []string) error {
+	path, _, err := configFlag(args)
+	if err != nil {
+		return err
+	}
 	addr := strings.TrimSpace(os.Getenv("QUARRY_ADDR"))
+	if addr == "" && path != "" {
+		cfg, err := config.Read(path)
+		if err != nil {
+			return err
+		}
+		addr = cfg.Server.Addr
+	}
 	if addr == "" {
 		addr = config.DefaultAddr
 	}
@@ -383,9 +507,10 @@ func readyURL(addr string) (string, error) {
 
 func token(ctx context.Context, args []string) error {
 	if len(args) == 0 || args[0] != "create" {
-		return errors.New("usage: quarry token create -kind admin|service|user|connector [-principal email] [-source id] [-sources ids or names] [-label text]")
+		return errors.New("usage: quarry token create [--config file] -kind admin|service|user|connector [-principal email] [-source id] [-sources ids or names] [-label text]")
 	}
 	fs := flag.NewFlagSet("token create", flag.ContinueOnError)
+	cfgPath := fs.String("config", os.Getenv(config.FileEnv), "the settings file")
 	kind := fs.String("kind", "", "admin, service, user or connector")
 	principal := fs.String("principal", "", "the person, for user tokens")
 	source := fs.String("source", "", "the push source, for connector tokens")
@@ -404,13 +529,13 @@ func token(ctx context.Context, args []string) error {
 	if (k == model.Connector) != (*source != "") {
 		return errors.New("-source is required for connector tokens and only for them")
 	}
-	a, err := open(ctx, false)
+	a, err := open(ctx, *cfgPath, false)
 	if err != nil {
 		return err
 	}
 	defer a.close()
 	if k == model.Connector {
-		src, err := a.store.GetSource(ctx, a.cfg.Tenant, *source)
+		src, err := a.store.GetSource(ctx, a.cfg.Server.Tenant, *source)
 		if err != nil {
 			return fmt.Errorf("source %s: %w", *source, err)
 		}
@@ -423,7 +548,7 @@ func token(ctx context.Context, args []string) error {
 		if k != model.Service && k != model.User {
 			return errors.New("-sources is only for service and user tokens")
 		}
-		all, err := a.store.ListSources(ctx, a.cfg.Tenant)
+		all, err := a.store.ListSources(ctx, a.cfg.Server.Tenant)
 		if err != nil {
 			return err
 		}
@@ -432,7 +557,7 @@ func token(ctx context.Context, args []string) error {
 			return fmt.Errorf("no source with the id or exact name %q", unmatched)
 		}
 	}
-	_, secret, err := a.store.CreateToken(ctx, model.Token{TenantID: a.cfg.Tenant, Kind: k, Principal: *principal, SourceID: *source, Sources: scope, Label: *label})
+	_, secret, err := a.store.CreateToken(ctx, model.Token{TenantID: a.cfg.Server.Tenant, Kind: k, Principal: *principal, SourceID: *source, Sources: scope, Label: *label})
 	if err != nil {
 		return err
 	}

@@ -195,6 +195,10 @@ CREATE TABLE IF NOT EXISTS documents (
 	indexed_at   timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS documents_source ON documents (source_id, external_id);
+-- Finds the documents a person may read by their ACL tokens, so the check
+-- of which sources a person can read in need not walk a source whose
+-- documents they cannot read, document by document.
+CREATE INDEX IF NOT EXISTS documents_acl ON documents USING gin (acl);
 
 -- Passages carry the document's tenant, source, title and ACL so a search
 -- index can filter without joins.

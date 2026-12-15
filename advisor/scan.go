@@ -179,7 +179,7 @@ func (d Dir) walk(ctx context.Context, fn func(Item) error) (int, error) {
 			Kind:       parse.Ext(p),
 			Bytes:      info.Size(),
 			UpdatedAt:  info.ModTime().Unix(),
-			Supported:  parse.Supported(p) && info.Size() <= parse.MaxFileBytes,
+			Supported:  parse.Supported(p) && info.Size() <= int64(parse.MaxFileBytes),
 		})
 	})
 	return unreadable, err
@@ -226,7 +226,7 @@ func readCapped(root *os.Root, name string) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, parse.MaxFileBytes+1))
+	data, err := io.ReadAll(io.LimitReader(f, int64(parse.MaxFileBytes)+1))
 	if err == nil && len(data) > parse.MaxFileBytes {
 		err = fmt.Errorf("%s is over %d bytes", name, parse.MaxFileBytes)
 	}

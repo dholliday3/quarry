@@ -82,12 +82,10 @@ func (e *Engine) AssistedSearch(ctx context.Context, tenantID string, p acl.Prin
 	}
 	start := time.Now()
 	info := AssistInfo{Model: e.Assist.Model}
-	if r.Limit <= 0 {
-		r.Limit = 10
-	}
-	limit := min(r.Limit, MaxLimit, assistCandidates)
+	candidates := or(e.Limits.AssistCandidates, assistCandidates)
+	limit := min(e.limit(r.Limit), candidates)
 	var usage assist.Usage
-	rctx, cancel := stepContext(ctx, rewriteTimeout, pickReserve)
+	rctx, cancel := stepContext(ctx, or(e.Limits.AssistRewrite, rewriteTimeout), pickReserve)
 	queries, u, err := e.Assist.Rewrite(rctx, r.Query)
 	cancel()
 	usage = assist.Add(usage, u)
@@ -112,7 +110,7 @@ func (e *Engine) AssistedSearch(ctx context.Context, tenantID string, p acl.Prin
 		go func() {
 			defer wg.Done()
 			sub := r
-			sub.Query, sub.Limit = q, max(limit, assistCandidates)
+			sub.Query, sub.Limit = q, max(limit, candidates)
 			lists[i], errs[i] = e.Search(ctx, tenantID, p, sub)
 		}()
 	}
@@ -128,16 +126,16 @@ func (e *Engine) AssistedSearch(ctx context.Context, tenantID string, p acl.Prin
 	}
 	merged := fuseResults(lists)
 
-	candidates := merged[:min(len(merged), assistCandidates)]
-	info.Candidates = len(candidates)
+	picks := merged[:min(len(merged), candidates)]
+	info.Candidates = len(picks)
 	// The model sees the stretches of each document that match the question
 	// or its rewrites, not just how the document begins.
-	docs := make([]assist.Doc, len(candidates))
-	for i, res := range candidates {
+	docs := make([]assist.Doc, len(picks))
+	for i, res := range picks {
 		docs[i] = assist.Doc{Title: res.Title, Text: snippet(res.Passages, all)}
 	}
 	out := merged
-	pctx, cancel := stepContext(ctx, pickTimeout, pickReserve)
+	pctx, cancel := stepContext(ctx, or(e.Limits.AssistPick, pickTimeout), pickReserve)
 	picked, u, err := e.Assist.Pick(pctx, r.Query, docs)
 	cancel()
 	usage = assist.Add(usage, u)
@@ -154,14 +152,14 @@ func (e *Engine) AssistedSearch(ctx context.Context, tenantID string, p acl.Prin
 		// The picks come first; the rest keep their merged order below
 		// them, so a pick that misses something doesn't cost recall.
 		out = make([]Result, 0, len(merged))
-		isPicked := make([]bool, len(candidates))
+		isPicked := make([]bool, len(picks))
 		for _, i := range picked {
-			out = append(out, candidates[i])
+			out = append(out, picks[i])
 			isPicked[i] = true
 		}
 		info.Picked = len(out)
 		for i, res := range merged {
-			if i >= len(candidates) || !isPicked[i] {
+			if i >= len(picks) || !isPicked[i] {
 				out = append(out, res)
 			}
 		}

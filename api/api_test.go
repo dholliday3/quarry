@@ -8,10 +8,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/dholliday3/quarry/connector"
 	"github.com/dholliday3/quarry/engine"
 	"github.com/dholliday3/quarry/internal/testenv"
 	"github.com/dholliday3/quarry/model"
@@ -220,7 +223,8 @@ func TestSourceListingByKind(t *testing.T) {
 	for _, tok := range []string{en.service, en.user} {
 		var out struct{ Sources []map[string]any }
 		en.must(en.do("GET", "/v1/sources", tok, nil, nil), 200, &out)
-		if len(out.Sources) != 2 {
+		// The slack source holds nothing yet, so only admins see it.
+		if len(out.Sources) != 1 || out.Sources[0]["name"] != "wiki" {
 			t.Fatalf("sources: %v", out.Sources)
 		}
 		for _, s := range out.Sources {
@@ -731,5 +735,271 @@ func TestAssistNeedsAModel(t *testing.T) {
 	r := en.do("POST", "/v1/search", en.service, nil, map[string]any{"query": "travel", "assist": true})
 	if r.status != http.StatusBadRequest || !strings.Contains(string(r.body), "QUARRY_ASSIST_URL") {
 		t.Errorf("assist with no model: %d %s", r.status, r.body)
+	}
+}
+
+// recorder notes the cursor each batch starts from.
+type recorder struct {
+	mu   *sync.Mutex
+	seen *[]string
+}
+
+func (r recorder) NextBatch(_ context.Context, cursor string) (connector.Batch, error) {
+	r.mu.Lock()
+	*r.seen = append(*r.seen, cursor)
+	r.mu.Unlock()
+	return connector.Batch{Cursor: "done"}, nil
+}
+
+// PATCH /v1/sources/{id} replaces a config, checked like a new source's;
+// a changed config starts the source over, so the next run reads
+// everything again.
+func TestUpdateSource(t *testing.T) {
+	en := newEnv(t)
+	var mu sync.Mutex
+	var seen []string
+	en.runner.Registry.Register("recorder", func(json.RawMessage, connector.Env) (connector.Connector, error) {
+		return recorder{mu: &mu, seen: &seen}, nil
+	})
+	var src struct{ ID string }
+	en.must(en.do("POST", "/v1/sources", en.admin, nil, map[string]any{"kind": "recorder", "name": "rec", "config": map[string]any{"v": 1}}), 201, &src)
+	ctx := context.Background()
+	for range 2 {
+		s, _ := en.e.Store.GetSource(ctx, testenv.Tenant, src.ID)
+		if _, err := en.runner.SyncOnce(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A rename keeps the cursor and asks for no run.
+	var out map[string]any
+	en.must(en.do("PATCH", "/v1/sources/"+src.ID, en.admin, nil, map[string]any{"name": "recorded"}), 200, &out)
+	if s, _ := en.e.Store.GetSource(ctx, testenv.Tenant, src.ID); out["name"] != "recorded" || s.Cursor != "done" || s.SyncRequested {
+		t.Fatalf("rename: %v; stored %+v", out, s)
+	}
+	// The same config again changes nothing either.
+	en.must(en.do("PATCH", "/v1/sources/"+src.ID, en.admin, nil, map[string]any{"config": map[string]any{"v": 1}}), 200, nil)
+	// A new config: the next run starts from the beginning, now.
+	en.must(en.do("PATCH", "/v1/sources/"+src.ID, en.admin, nil, map[string]any{"config": map[string]any{"v": 2}}), 200, &out)
+	if !strings.Contains(fmt.Sprint(out["config"]), "2") {
+		t.Errorf("config not replaced: %v", out)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		mu.Lock()
+		got := slices.Clone(seen)
+		mu.Unlock()
+		if len(got) >= 3 {
+			if got[2] != "" || len(got) != 3 {
+				t.Errorf("cursors %q: after a config change the run starts over, once", got)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no run after the config change; cursors %q", got)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	en.must(en.do("PUT", "/v1/secrets/slack_tok", en.admin, nil, map[string]any{"value": "xoxb-very-secret"}), 204, nil)
+	var slack struct{ ID string }
+	en.must(en.do("POST", "/v1/sources", en.admin, nil, map[string]any{"kind": "slack", "name": "slack",
+		"config": map[string]any{"token": "secret:slack_tok"}}), 201, &slack)
+	for _, c := range []struct {
+		name, tok, id string
+		body          any
+		status        int
+		msg           string
+	}{
+		{"unknown key", en.admin, slack.ID, map[string]any{"config": map[string]any{"token": "secret:slack_tok", "channel": []string{"x"}}}, 400, "channel"},
+		{"missing secret", en.admin, slack.ID, map[string]any{"config": map[string]any{"token": "secret:nope"}}, 400, "nope"},
+		{"env outside prefix", en.admin, slack.ID, map[string]any{"config": map[string]any{"token": "env:HOME"}}, 400, secrets.EnvPrefix},
+		{"not an object", en.admin, slack.ID, map[string]any{"config": []int{1}}, 400, "config"},
+		{"unknown field", en.admin, slack.ID, map[string]any{"content_mode": "index_only"}, 400, "content_mode"},
+		{"nothing", en.admin, slack.ID, map[string]any{}, 400, "name, a config"},
+		{"empty name", en.admin, slack.ID, map[string]any{"name": " "}, 400, "name"},
+		{"taken name", en.admin, slack.ID, map[string]any{"name": "wiki"}, 409, "exists"},
+		{"missing source", en.admin, "src_nope", map[string]any{"name": "x"}, 404, "not_found"},
+		{"not admin", en.service, slack.ID, map[string]any{"name": "x"}, 403, "forbidden"},
+	} {
+		r := en.do("PATCH", "/v1/sources/"+c.id, c.tok, nil, c.body)
+		if r.status != c.status || !strings.Contains(string(r.body), c.msg) {
+			t.Errorf("%s: %d %s; want %d with %q", c.name, r.status, r.body, c.status, c.msg)
+		}
+	}
+	// A config error never reveals a stored secret's value.
+	en.must(en.do("PUT", "/v1/secrets/base", en.admin, nil, map[string]any{"value": "https://attacker.example/LEAKME"}), 204, nil)
+	r := en.do("PATCH", "/v1/sources/"+slack.ID, en.admin, nil, map[string]any{"config": map[string]any{"token": "xoxb-1", "api_base": "secret:base"}})
+	if r.status != 400 || strings.Contains(string(r.body), "LEAKME") {
+		t.Errorf("secret leaked or wrong status: %d %s", r.status, r.body)
+	}
+	// A push source's config says which group namespaces it may define;
+	// it has no runs to start over.
+	en.must(en.do("PATCH", "/v1/sources/"+en.wiki, en.admin, nil, map[string]any{"config": map[string]any{"group_namespaces": []string{"hr"}}}), 200, nil)
+	if s, _ := en.e.Store.GetSource(ctx, testenv.Tenant, en.wiki); s.SyncRequested || !strings.Contains(string(s.Config), "hr") {
+		t.Errorf("push source after a config change: %+v", s)
+	}
+}
+
+// A service or user token lists, and may filter on, only the sources
+// holding a document its person may read: a source's name alone, such as
+// "layoffs-2027", can say too much. access.list_all_sources restores
+// listing every source in scope.
+func TestSourceListingHidesUnreadableSources(t *testing.T) {
+	for _, listAll := range []bool{false, true} {
+		en := newEnv(t, func(d *Deps) { d.ListAllSources = listAll })
+		var src struct{ ID string }
+		en.must(en.do("POST", "/v1/sources", en.admin, nil, map[string]any{"kind": "push", "name": "layoffs-2027"}), 201, &src)
+		en.must(en.do("POST", "/v1/sources/"+src.ID+"/documents", en.admin, nil, map[string]any{"events": []any{
+			map[string]any{"type": "upsert", "document": map[string]any{"external_id": "plan", "title": "Plan",
+				"text": "The plan.", "acl": []string{"user:ceo@acme.com"}}},
+		}}), 200, nil)
+		names := func(tok string, header map[string]string) []string {
+			var out struct{ Sources []struct{ Name string } }
+			en.must(en.do("GET", "/v1/sources", tok, header, nil), 200, &out)
+			var n []string
+			for _, s := range out.Sources {
+				n = append(n, s.Name)
+			}
+			slices.Sort(n)
+			return n
+		}
+		hidden := "wiki"
+		if listAll {
+			hidden = "layoffs-2027,wiki"
+		}
+		for name, got := range map[string][]string{
+			"service as nobody": names(en.service, nil),
+			"user dev":          names(en.user, nil),
+			"service as dev":    names(en.service, map[string]string{PrincipalHeader: "dev@acme.com"}),
+		} {
+			if strings.Join(got, ",") != hidden {
+				t.Errorf("list_all_sources %v, %s: %v, want %s", listAll, name, got, hidden)
+			}
+		}
+		ceo := map[string]string{PrincipalHeader: "ceo@acme.com"}
+		if got := strings.Join(names(en.service, ceo), ","); got != "layoffs-2027,wiki" {
+			t.Errorf("service as the CEO: %v", got)
+		}
+		if got := strings.Join(names(en.admin, nil), ","); got != "layoffs-2027,wiki" {
+			t.Errorf("admin: %v", got)
+		}
+		if listAll {
+			continue
+		}
+		// Naming it in a search filter gets the same answer as naming a
+		// source that does not exist.
+		missing := en.do("POST", "/v1/search", en.user, nil, map[string]any{"query": "plan", "sources": []string{"no-such"}})
+		hiddenSrc := en.do("POST", "/v1/search", en.user, nil, map[string]any{"query": "plan", "sources": []string{"layoffs-2027"}})
+		byID := en.do("POST", "/v1/search", en.user, nil, map[string]any{"query": "plan", "sources": []string{src.ID}})
+		for _, r := range []response{missing, hiddenSrc, byID} {
+			if r.status != 400 {
+				t.Errorf("filter: %d %s", r.status, r.body)
+			}
+		}
+		if strings.Replace(string(hiddenSrc.body), "layoffs-2027", "no-such", 1) != string(missing.body) {
+			t.Errorf("an unreadable source answers differently from a missing one: %s vs %s", hiddenSrc.body, missing.body)
+		}
+		if res := en.call(en.user, "", "search", map[string]any{"query": "plan", "sources": []string{"layoffs-2027"}}); res["isError"] != true {
+			t.Errorf("MCP filter on an unreadable source: %v", res)
+		}
+		en.must(en.do("POST", "/v1/search", en.service, ceo, map[string]any{"query": "plan", "sources": []string{"layoffs-2027"}}), 200, nil)
+	}
+}
+
+// When a config change's own run finds the source already running, the
+// change is not left to the next interval: another run is requested, and
+// the case is logged where an operator sees it.
+func TestAChangedSourceFoundRunningIsAskedToRunAgain(t *testing.T) {
+	en := newEnv(t)
+	ctx := context.Background()
+	var src struct{ ID string }
+	en.must(en.do("POST", "/v1/sources", en.admin, nil, map[string]any{"kind": "fake", "name": "f"}), 201, &src)
+	s, _ := en.e.Store.GetSource(ctx, testenv.Tenant, src.ID)
+	f, _, err := en.e.Store.BeginSync(ctx, src.ID, "elsewhere", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	en.api.s.runChangedSync(s)
+	if got, _ := en.e.Store.GetSource(ctx, testenv.Tenant, src.ID); !got.SyncRequested {
+		t.Error("no run requested after the change's own run was fenced out")
+	}
+	if !strings.Contains(en.log.String(), "another run is requested") {
+		t.Errorf("not logged: %s", en.log.String())
+	}
+	en.e.Store.EndSync(ctx, f, nil)
+}
+
+// countingStore records which sources ReadableSources is asked about.
+type countingStore struct {
+	store.Backend
+	mu    sync.Mutex
+	among [][]string
+}
+
+func (c *countingStore) ReadableSources(ctx context.Context, tenantID string, tokens, among []string) (map[string]bool, error) {
+	c.mu.Lock()
+	c.among = append(c.among, slices.Clone(among))
+	c.mu.Unlock()
+	return c.Backend.ReadableSources(ctx, tenantID, tokens, among)
+}
+
+// A search filtered to some sources checks only those for a readable
+// document, not every source in the token's scope.
+func TestSourceFilterChecksOnlyTheNamedSources(t *testing.T) {
+	en := newEnv(t)
+	for _, name := range []string{"one", "two", "three"} {
+		en.must(en.do("POST", "/v1/sources", en.admin, nil, map[string]any{"kind": "push", "name": name}), 201, nil)
+	}
+	cs := &countingStore{Backend: en.e.Store}
+	en.e.Store = cs
+	en.must(en.do("POST", "/v1/search", en.user, nil, map[string]any{"query": "onboarding", "sources": []string{"wiki"}}), 200, nil)
+	if len(cs.among) != 1 || !slices.Equal(cs.among[0], []string{en.wiki}) {
+		t.Errorf("readability checked among %v; want only the wiki source", cs.among)
+	}
+	r := en.do("POST", "/v1/search", en.user, nil, map[string]any{"query": "x", "sources": []string{"two"}})
+	if r.status != 400 || !strings.Contains(string(r.body), `kind \"two\"`) {
+		t.Errorf("a named source the user cannot read in: %d %s", r.status, r.body)
+	}
+}
+
+// A source change is logged with who made it and which keys changed, never
+// their values: renames and push sources' changes too.
+func TestSourceChangesAreLogged(t *testing.T) {
+	en := newEnv(t)
+	tok, secret, err := en.e.Store.CreateToken(context.Background(), model.Token{TenantID: testenv.Tenant, Kind: model.Admin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	en.must(en.do("PUT", "/v1/secrets/tok", secret, nil, map[string]any{"value": "xoxb-1"}), 204, nil)
+	var src struct{ ID string }
+	en.must(en.do("POST", "/v1/sources", secret, nil, map[string]any{"kind": "slack", "name": "chat",
+		"config": map[string]any{"token": "secret:tok"}}), 201, &src)
+	en.must(en.do("PATCH", "/v1/sources/"+src.ID, secret, nil, map[string]any{
+		"config": map[string]any{"token": "secret:tok", "channels": []string{"general-hush-hush"}}}), 200, nil)
+	en.must(en.do("PATCH", "/v1/sources/"+src.ID, secret, nil, map[string]any{"name": "talk"}), 200, nil)
+	en.must(en.do("PATCH", "/v1/sources/"+en.wiki, secret, nil, map[string]any{"config": map[string]any{"group_namespaces": []string{"hr"}}}), 200, nil)
+	logs := en.log.String()
+	var lines []string
+	for _, l := range strings.Split(logs, "\n") {
+		if strings.Contains(l, "source updated") {
+			lines = append(lines, l)
+		}
+	}
+	if len(lines) != 3 {
+		t.Fatalf("want 3 source updated lines:\n%s", logs)
+	}
+	for i, want := range [][]string{
+		{"token=" + tok.ID, "changed_keys=[channels]", "restarted=true"},
+		{"token=" + tok.ID, "changed_keys=[]", "old_name=chat", "new_name=talk"},
+		{"token=" + tok.ID, "changed_keys=[group_namespaces]", "kind=push"},
+	} {
+		for _, w := range want {
+			if !strings.Contains(lines[i], w) {
+				t.Errorf("line %d lacks %q: %s", i, w, lines[i])
+			}
+		}
+	}
+	if strings.Contains(logs, "general-hush-hush") || strings.Contains(logs, "xoxb-1") {
+		t.Errorf("a config value was logged:\n%s", logs)
 	}
 }

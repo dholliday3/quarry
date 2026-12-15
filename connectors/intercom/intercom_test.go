@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"slices"
 	"sort"
 	"strconv"
@@ -251,8 +252,13 @@ func TestAccessModeChange(t *testing.T) {
 	m := newWorld(base)
 	f := newFake(t, m.get)
 	sink := conformance.NewSink()
-	_, cur := runAll(t, f.connector(t, nil), sink, "")
-	c := f.connector(t, map[string]any{"conversation_access": "assigned"})
+	_, cur := runAll(t, f.connector(t, map[string]any{"conversation_access": "workspace"}), sink, "")
+	if d := doc(sink, "2"); d == nil || !sink.Principal("alice@acme.com").CanSee(d.ACL) {
+		t.Fatalf("workspace access: %+v", d)
+	}
+	// A source that never set conversation_access ran as workspace before
+	// assigned became the default; its next run narrows.
+	c := f.connector(t, nil)
 	b, err := c.NextBatch(context.Background(), cur)
 	if err != nil {
 		t.Fatal(err)
@@ -395,5 +401,90 @@ func TestConversationGoneWhenReadIsRemoved(t *testing.T) {
 	st, _ := runAll(t, c, sink, cur)
 	if doc(sink, "4") != nil || st.Deleted != 1 {
 		t.Errorf("a conversation gone when read stays: %+v, %v", st, ids(sink))
+	}
+}
+
+// The server's reconcile_hours applies to sources that do not set their
+// own; a source's own value wins.
+func TestReconcileDefault(t *testing.T) {
+	hours := 3
+	env := connector.Env{IntercomReconcileHours: &hours}
+	for cfg, want := range map[string]time.Duration{
+		`{"token": "t"}`:                       3 * time.Hour,
+		`{"token": "t", "reconcile_hours": 0}`: 0,
+		`{"token": "t", "reconcile_hours": 7}`: 7 * time.Hour,
+	} {
+		c, err := New(json.RawMessage(cfg), env)
+		if err != nil || c.(*Connector).reconcile != want {
+			t.Errorf("%s: reconcile %v, %v; want %v", cfg, c.(*Connector).reconcile, err, want)
+		}
+	}
+	if c, err := New(json.RawMessage(`{"token": "t"}`), connector.Env{}); err != nil || c.(*Connector).reconcile != 24*time.Hour {
+		t.Errorf("no server default: %v, %v", c.(*Connector).reconcile, err)
+	}
+}
+
+// Assigned is the default; the server's setting applies to sources that
+// set none, and a source's own workspace setting is warned about.
+func TestAccessDefaults(t *testing.T) {
+	base := time.Now().Unix() - 3600
+	m := newWorld(base)
+	f := newFake(t, m.get)
+	sink := conformance.NewSink()
+	runAll(t, f.connector(t, nil), sink, "")
+	if d := doc(sink, "2"); !slices.Equal(d.ACL, []string{TeamGroup("app1", "10")}) {
+		t.Errorf("default access: %v", d.ACL)
+	}
+	build := func(cfg string, access string) (*Connector, string) {
+		var logs strings.Builder
+		env := connector.Env{HTTP: f.srv.Client(), AllowCustomEndpoints: true, IntercomConversationAccess: access,
+			Log: slog.New(slog.NewTextHandler(&logs, nil))}
+		c, err := New(json.RawMessage(`{"token": "tok", "api_url": "`+f.srv.URL+`/"`+cfg+`}`), env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c.(*Connector), logs.String()
+	}
+	for _, c := range []struct {
+		cfg, server string
+		assigned    bool
+		warned      bool
+	}{
+		{"", "", true, false},
+		{"", "assigned", true, false},
+		{"", "workspace", false, false}, // the server warns once, at start
+		{`, "conversation_access": "workspace"`, "assigned", false, true},
+		{`, "conversation_access": "assigned"`, "workspace", true, false},
+	} {
+		got, logs := build(c.cfg, c.server)
+		if got.assigned != c.assigned || strings.Contains(logs, "security opt-in") != c.warned {
+			t.Errorf("config %q, server %q: assigned %v, logs %q", c.cfg, c.server, got.assigned, logs)
+		}
+	}
+}
+
+// A source started over (its config changed, its cursor cleared) in
+// assigned mode hides what it indexed before until it is read again, as
+// those conversations may carry an earlier config's wider ACL.
+func TestStartedOverHidesConversations(t *testing.T) {
+	base := time.Now().Unix() - 3600
+	m := newWorld(base)
+	f := newFake(t, m.get)
+	sink := conformance.NewSink()
+	runAll(t, f.connector(t, map[string]any{"conversation_access": "workspace"}), sink, "")
+	c := f.connector(t, nil)
+	b, err := c.NextBatch(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sink.Apply("ic", b.Events); err != nil {
+		t.Fatal(err)
+	}
+	if d := doc(sink, "2"); d != nil && sink.Principal("alice@acme.com").CanSee(d.ACL) {
+		t.Fatal("after starting over in assigned mode, the billing conversation is still open to everyone")
+	}
+	runAll(t, c, sink, b.Cursor)
+	if d := doc(sink, "2"); d == nil || !slices.Equal(d.ACL, []string{TeamGroup("app1", "10")}) {
+		t.Errorf("after the run: %+v", d)
 	}
 }

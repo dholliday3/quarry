@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -20,13 +21,31 @@ import (
 	"github.com/dholliday3/quarry/store"
 )
 
-// Search request limits: a question, not a document; a filter, not a
-// list of everything. They bound the work one request can ask for.
+// Search request limits, unless Deps.Limits says otherwise: a question,
+// not a document; a filter, not a list of everything. They bound the work
+// one request can ask for.
 const (
 	searchMaxBody   = 64 << 10
 	maxQueryBytes   = 4 << 10
 	maxFilterValues = 50
 )
+
+// Limits bounds what one request can ask for (the limits.* settings).
+// Zero values mean the defaults above.
+type Limits struct {
+	MaxQueryBytes   int
+	MaxFilterValues int
+	SearchBodyBytes int64
+}
+
+func orDefault[T int | int64](v, def T) T {
+	if v > 0 {
+		return v
+	}
+	return def
+}
+
+func (s *server) maxQueryBytes() int { return orDefault(s.Limits.MaxQueryBytes, maxQueryBytes) }
 
 // searchBody is POST /v1/search, and the search tool's arguments over MCP
 // and /oc/memory.
@@ -45,7 +64,7 @@ type searchBody struct {
 	Assist bool `json:"assist"`
 }
 
-func (b searchBody) request() (engine.Request, error) {
+func (s *server) request(b searchBody) (engine.Request, error) {
 	mode := search.Mode(strings.TrimSpace(b.Mode))
 	switch mode {
 	case "", search.Hybrid, search.Keyword, search.Vector:
@@ -55,11 +74,11 @@ func (b searchBody) request() (engine.Request, error) {
 	if b.Limit < 0 {
 		return engine.Request{}, badRequest("limit must be 1 or more")
 	}
-	if len(b.Query) > maxQueryBytes {
-		return engine.Request{}, badRequest("query is over %d bytes", maxQueryBytes)
+	if n := s.maxQueryBytes(); len(b.Query) > n {
+		return engine.Request{}, badRequest("query is over %d bytes", n)
 	}
-	if len(b.Sources) > maxFilterValues || len(b.Authors) > maxFilterValues {
-		return engine.Request{}, badRequest("sources and authors take up to %d values each", maxFilterValues)
+	if n := orDefault(s.Limits.MaxFilterValues, maxFilterValues); len(b.Sources) > n || len(b.Authors) > n {
+		return engine.Request{}, badRequest("sources and authors take up to %d values each", n)
 	}
 	if _, err := engine.ParseTime("updated_after", b.UpdatedAfter); err != nil {
 		return engine.Request{}, badRequest("%s", err.Error())
@@ -75,23 +94,37 @@ func (b searchBody) request() (engine.Request, error) {
 }
 
 // resolveSources turns source ids, names and kinds into ids, among the
-// sources the caller may read. A value that names none is an error, so a
-// typo (or a source outside a token's scope) does not quietly search
-// everything or nothing.
+// sources the caller may see (visibleSources). A value that names none is
+// an error, so a typo (or a source outside a token's scope) does not
+// quietly search everything or nothing; the error is the same for a
+// source that does not exist and one the caller may not see, so it
+// reveals neither.
 func (s *server) resolveSources(ctx context.Context, c *caller, values []string) ([]string, error) {
-	tenantID := c.tenant
 	if len(values) == 0 {
 		return nil, nil
 	}
-	all, err := s.Engine.Store.ListSources(ctx, tenantID)
+	scoped, err := s.scopedSources(ctx, c)
 	if err != nil {
 		return nil, err
 	}
-	var visible []model.Source
-	for _, src := range all {
-		if c.principal.InScope(src.ID) {
-			visible = append(visible, src)
+	// Only the sources the values name are checked for a readable
+	// document: the check costs a lookup per source, and a search names
+	// few of the sources in scope.
+	var named []model.Source
+	for _, v := range values {
+		ids, unmatched := model.MatchSources(scoped, []string{v})
+		if unmatched != "" {
+			return nil, badRequest("no source with the id, name or kind %q", unmatched)
 		}
+		for _, src := range scoped {
+			if slices.Contains(ids, src.ID) && !slices.ContainsFunc(named, func(n model.Source) bool { return n.ID == src.ID }) {
+				named = append(named, src)
+			}
+		}
+	}
+	visible, err := s.readableOnly(ctx, c, named)
+	if err != nil {
+		return nil, err
 	}
 	ids, unmatched := model.MatchSources(visible, values)
 	if unmatched != "" {
@@ -100,12 +133,63 @@ func (s *server) resolveSources(ctx context.Context, c *caller, values []string)
 	return ids, nil
 }
 
+// visibleSources lists the sources a caller may know of. Admins know
+// every source; another token, those in its scope, and of those, unless
+// access.list_all_sources is on, only the ones holding a document its
+// person may read.
+func (s *server) visibleSources(ctx context.Context, c *caller) ([]model.Source, error) {
+	scoped, err := s.scopedSources(ctx, c)
+	if err != nil {
+		return nil, err
+	}
+	return s.readableOnly(ctx, c, scoped)
+}
+
+// scopedSources lists the sources in the caller's token scope.
+func (s *server) scopedSources(ctx context.Context, c *caller) ([]model.Source, error) {
+	all, err := s.Engine.Store.ListSources(ctx, c.tenant)
+	if err != nil {
+		return nil, err
+	}
+	var scoped []model.Source
+	for _, src := range all {
+		if c.principal.InScope(src.ID) {
+			scoped = append(scoped, src)
+		}
+	}
+	return scoped, nil
+}
+
+// readableOnly keeps, of srcs, those the caller may know of: all of them
+// for an admin or with access.list_all_sources, else those holding a
+// document the caller's person may read.
+func (s *server) readableOnly(ctx context.Context, c *caller, srcs []model.Source) ([]model.Source, error) {
+	if c.kind == model.Admin || s.ListAllSources {
+		return srcs, nil
+	}
+	ids := make([]string, 0, len(srcs))
+	for _, src := range srcs {
+		ids = append(ids, src.ID)
+	}
+	readable, err := s.Engine.Store.ReadableSources(ctx, c.tenant, c.principal.Tokens, ids)
+	if err != nil {
+		return nil, err
+	}
+	var out []model.Source
+	for _, src := range srcs {
+		if readable[src.ID] {
+			out = append(out, src)
+		}
+	}
+	return out, nil
+}
+
 func (s *server) search(w http.ResponseWriter, r *http.Request, c *caller) error {
 	var body searchBody
 	if err := decode(r, &body, true); err != nil {
 		return err
 	}
-	req, err := body.request()
+	req, err := s.request(body)
 	if err != nil {
 		return err
 	}
@@ -114,6 +198,9 @@ func (s *server) search(w http.ResponseWriter, r *http.Request, c *caller) error
 	}
 	start := time.Now()
 	if body.Assist {
+		if ok, wait := s.assistRate.allow(c.token.ID); !ok {
+			return rateLimited("assist_rate_limited", "assisted searches", wait)
+		}
 		results, info, err := s.Engine.AssistedSearch(r.Context(), c.tenant, c.principal, req)
 		if errors.Is(err, engine.ErrAssistOff) {
 			return badRequest("assist: %s (set QUARRY_ASSIST_URL and QUARRY_ASSIST_MODEL)", err.Error())
@@ -197,15 +284,9 @@ func viewSource(src model.Source, admin bool, count int64) sourceView {
 }
 
 func (s *server) listSources(w http.ResponseWriter, r *http.Request, c *caller) error {
-	all, err := s.Engine.Store.ListSources(r.Context(), c.tenant)
+	srcs, err := s.visibleSources(r.Context(), c)
 	if err != nil {
 		return err
-	}
-	var srcs []model.Source
-	for _, src := range all {
-		if c.principal.InScope(src.ID) {
-			srcs = append(srcs, src)
-		}
 	}
 	admin := c.kind == model.Admin
 	var counts map[string]int64
@@ -250,24 +331,12 @@ func (s *server) createSource(w http.ResponseWriter, r *http.Request, c *caller)
 	default:
 		return badRequest("content_mode must be full or index_only")
 	}
-	cfg := body.Config
-	if len(cfg) == 0 || string(cfg) == "null" {
-		cfg = json.RawMessage("{}")
-	}
-	var tree map[string]any
-	if err := json.Unmarshal(cfg, &tree); err != nil || tree == nil {
-		return badRequest("config must be a JSON object")
-	}
 	if mode == model.IndexOnly && body.Kind == "push" {
 		return badRequest("push sources cannot be index_only: Quarry cannot read their items back")
 	}
-
-	conn, err := s.validateConfig(r.Context(), c.tenant, body.Kind, tree)
+	cfg, err := s.checkConfig(r.Context(), c.tenant, body.Kind, mode, body.Config)
 	if err != nil {
 		return err
-	}
-	if _, ok := conn.(connector.Fetcher); mode == model.IndexOnly && !ok {
-		return badRequest("%s sources cannot be index_only: they cannot read an item back from the source", body.Kind)
 	}
 	src, err := s.Engine.Store.CreateSource(r.Context(), model.Source{TenantID: c.tenant, Kind: body.Kind, Name: body.Name, Config: cfg, ContentMode: mode})
 	if errors.Is(err, store.ErrConflict) {
@@ -278,6 +347,136 @@ func (s *server) createSource(w http.ResponseWriter, r *http.Request, c *caller)
 	}
 	writeJSON(w, http.StatusCreated, viewSource(src, true, 0))
 	return nil
+}
+
+// checkConfig checks a source config given over the API, as strictly for
+// a change as for a new source, and returns it ({} for none).
+func (s *server) checkConfig(ctx context.Context, tenant, kind string, mode model.ContentMode, cfg json.RawMessage) (json.RawMessage, error) {
+	if len(cfg) == 0 || string(cfg) == "null" {
+		cfg = json.RawMessage("{}")
+	}
+	var tree map[string]any
+	if err := json.Unmarshal(cfg, &tree); err != nil || tree == nil {
+		return nil, badRequest("config must be a JSON object")
+	}
+	conn, err := s.validateConfig(ctx, tenant, kind, tree)
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := conn.(connector.Fetcher); mode == model.IndexOnly && !ok {
+		return nil, badRequest("%s sources cannot be index_only: they cannot read an item back from the source", kind)
+	}
+	return cfg, nil
+}
+
+type updateSourceBody struct {
+	Name   *string         `json:"name"`
+	Config json.RawMessage `json:"config"`
+}
+
+// updateSource is PATCH /v1/sources/{id}: a new config, a new name, or
+// both. A config is checked as strictly as a new source's and replaces
+// the old one whole. A changed config starts the source over: its cursor
+// is cleared, so the next run reads everything again and a permission
+// change reaches every document, and a run is requested now.
+func (s *server) updateSource(w http.ResponseWriter, r *http.Request, c *caller) error {
+	var body updateSourceBody
+	if err := decode(r, &body, true); err != nil {
+		return err
+	}
+	src, err := s.getSource(r.Context(), c.tenant, r.PathValue("id"))
+	if err != nil {
+		return err
+	}
+	if body.Name == nil && body.Config == nil {
+		return badRequest("give a name, a config or both")
+	}
+	name := src.Name
+	if body.Name != nil {
+		if name = strings.TrimSpace(*body.Name); name == "" || len(name) > 200 {
+			return badRequest("name is required, up to 200 characters")
+		}
+	}
+	cfg := src.Config
+	if body.Config != nil {
+		if cfg, err = s.checkConfig(r.Context(), c.tenant, src.Kind, src.ContentMode, body.Config); err != nil {
+			return err
+		}
+	}
+	changed := !sameJSON(cfg, src.Config)
+	// Push sources have no cursor and no runs: their config only says
+	// which group namespaces they may define.
+	resync := changed && src.Kind != "push"
+	if resync && !s.work.start() {
+		return newError(http.StatusServiceUnavailable, "shutting_down", "the server is shutting down")
+	}
+	updated, err := s.Engine.Store.UpdateSource(r.Context(), c.tenant, src.ID, name, cfg, resync)
+	if err != nil {
+		if resync {
+			s.work.done()
+		}
+		switch {
+		case errors.Is(err, store.ErrConflict):
+			return newError(http.StatusConflict, "conflict", "a source with that name exists")
+		case errors.Is(err, store.ErrNotFound):
+			return notFound("source")
+		}
+		return err
+	}
+	if keys := changedKeys(src.Config, cfg); len(keys) > 0 || name != src.Name {
+		// Key names only: a config's values can be credentials.
+		attrs := []any{"source", updated.ID, "kind", updated.Kind, "token", c.token.ID, "changed_keys", keys}
+		if name != src.Name {
+			attrs = append(attrs, "old_name", src.Name, "new_name", name)
+		}
+		if resync {
+			attrs = append(attrs, "restarted", true)
+		}
+		s.Log.Info("source updated", attrs...)
+	}
+	if resync {
+		go func() {
+			defer s.work.done()
+			s.runChangedSync(updated)
+		}()
+	}
+	counts, err := s.Engine.Store.DocumentCounts(r.Context(), c.tenant)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, viewSource(updated, true, counts[updated.ID]))
+	return nil
+}
+
+// changedKeys names the top-level keys of two JSON objects whose values
+// differ, or that only one has, sorted.
+func changedKeys(a, b json.RawMessage) []string {
+	var x, y map[string]any
+	json.Unmarshal(a, &x)
+	json.Unmarshal(b, &y)
+	keys := []string{}
+	for k, v := range x {
+		if w, ok := y[k]; !ok || !reflect.DeepEqual(v, w) {
+			keys = append(keys, k)
+		}
+	}
+	for k := range y {
+		if _, ok := x[k]; !ok {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// sameJSON says whether two JSON documents hold the same values, whatever
+// their key order and spacing (Postgres keeps configs normalised).
+func sameJSON(a, b json.RawMessage) bool {
+	var x, y any
+	if json.Unmarshal(a, &x) != nil || json.Unmarshal(b, &y) != nil {
+		return false
+	}
+	return reflect.DeepEqual(x, y)
 }
 
 // validateConfig builds the connector a config describes, with its
@@ -469,6 +668,23 @@ func (s *server) runSync(src model.Source) {
 	if _, err := s.Runner.SyncOnce(s.ctx, src); errors.Is(err, store.ErrFenced) {
 		s.Log.Debug("source is already syncing; the request waits for the next run", "source", src.ID)
 	}
+}
+
+// runChangedSync runs a source whose config just changed. If another run
+// holds the source, that run took the lease after the change (the change
+// cleared any earlier lease) and so reads the new config; the source is
+// asked to run again all the same, so its next run follows soon rather
+// than at the next interval.
+func (s *server) runChangedSync(src model.Source) {
+	_, err := s.Runner.SyncOnce(s.ctx, src)
+	if !errors.Is(err, store.ErrFenced) {
+		return // SyncOnce records and logs a run's outcome itself
+	}
+	if err := s.Engine.Store.RequestSync(s.ctx, src.TenantID, src.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
+		s.Log.Warn("could not request a sync after a config change", "source", src.ID, "error", err)
+		return
+	}
+	s.Log.Info("source was already syncing after its config changed; another run is requested", "source", src.ID)
 }
 
 type principalBody struct {

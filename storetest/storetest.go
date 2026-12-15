@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -54,6 +55,9 @@ func Run(t *testing.T, f Factory) {
 		{"QueryTextIsNotSyntax", queryTextIsNotSyntax},
 		{"FetchHidesWhatYouCannotSee", fetchHides},
 		{"StaleFenceIsRefused", staleFence},
+		{"UpdatingASourceStartsItOver", updatingASource},
+		{"NarrowingAPushSourceDropsItsGroups", narrowingGroups},
+		{"ReadableSources", readableSources},
 		{"WriteAfterEndSyncIsFenced", writeAfterEndSync},
 		{"SetACLStaysInTenant", setACLStaysInTenant},
 		{"Records", records},
@@ -563,6 +567,180 @@ func staleFence(t *testing.T, e *engine.Engine) {
 	got, _ := e.Store.GetSource(ctx, Tenant, src.ID)
 	if got.LastError != "boom" || got.Syncing || got.LastSyncAt == nil {
 		t.Fatalf("source after a failed run: %+v", got)
+	}
+}
+
+// updatingASource: a new config clears the cursor, takes the lease from a
+// run under way and asks for a run; a rename alone keeps the cursor.
+func updatingASource(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src, err := e.Store.CreateSource(ctx, model.Source{TenantID: Tenant, Kind: "files", Name: "files", Config: json.RawMessage(`{"path": "a"}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := source(t, e, "other")
+	f, _, err := e.Store.BeginSync(ctx, src.ID, "a", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Store.SaveCursor(ctx, f, "c1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Store.EndSync(ctx, f, nil); err != nil {
+		t.Fatal(err)
+	}
+	// A rename alone keeps the cursor and asks for nothing.
+	got, err := e.Store.UpdateSource(ctx, Tenant, src.ID, "renamed", src.Config, false)
+	if err != nil || got.Name != "renamed" || got.Cursor != "c1" || got.SyncRequested {
+		t.Fatalf("rename: %+v %v", got, err)
+	}
+	// A run is under way when the config changes.
+	f, _, err = e.Store.BeginSync(ctx, src.ID, "a", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = e.Store.UpdateSource(ctx, Tenant, src.ID, "renamed", json.RawMessage(`{"path": "b"}`), true)
+	if err != nil || !strings.Contains(string(got.Config), `"b"`) || got.Cursor != "" || !got.SyncRequested || got.Syncing {
+		t.Fatalf("new config: %+v %v", got, err)
+	}
+	if err := e.Store.SaveCursor(ctx, f, "old"); !errors.Is(err, store.ErrFenced) {
+		t.Fatalf("the earlier run saved its cursor over the cleared one: %v", err)
+	}
+	if _, err := e.Apply(ctx, f, Tenant, src.ID, []connector.Event{doc("1", "Old config", "x", acl.Public)}); !errors.Is(err, store.ErrFenced) {
+		t.Fatalf("the earlier run's write: %v", err)
+	}
+	e.Store.EndSync(ctx, f, nil) // the earlier run ends; it must not clear the request
+	f2, cursor, err := e.Store.BeginSync(ctx, src.ID, "b", time.Minute)
+	if err != nil || cursor != "" {
+		t.Fatalf("the next run: %v, cursor %q", err, cursor)
+	}
+	e.Store.EndSync(ctx, f2, nil)
+	if _, err := e.Store.UpdateSource(ctx, Tenant, src.ID, other.Name, src.Config, false); !errors.Is(err, store.ErrConflict) {
+		t.Errorf("a taken name: %v", err)
+	}
+	if _, err := e.Store.UpdateSource(ctx, Tenant, "src_missing", "x", src.Config, true); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("a missing source: %v", err)
+	}
+	if _, err := e.Store.UpdateSource(ctx, "elsewhere", src.ID, "x", src.Config, true); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("another tenant's source: %v", err)
+	}
+}
+
+// narrowingGroups: a push source that may no longer define a group
+// namespace (dropped from group_namespaces, or no longer named like it)
+// loses the members it wrote there at once, and a push under way when the
+// change commits is fenced out rather than writing them back.
+func narrowingGroups(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src, err := e.Store.CreateSource(ctx, model.Source{TenantID: Tenant, Kind: "push", Name: "wiki",
+		Config: json.RawMessage(`{"group_namespaces": ["hr"]}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := source(t, e, "other")
+	set := func(f store.Fence, s model.Source, group string) error {
+		return e.Store.SetGroup(ctx, f, Tenant, s.ID, group, []string{"ann@acme.com"})
+	}
+	for _, g := range []string{"group:wiki:execs", "group:hr:all"} {
+		if err := set(store.Fence{}, src, g); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := set(store.Fence{}, other, "group:other:x"); err != nil {
+		t.Fatal(err)
+	}
+	groups := func() []string {
+		t.Helper()
+		g, err := e.Store.GroupsOf(ctx, Tenant, "ann@acme.com")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	// The same config and name again change nothing.
+	if _, err := e.Store.UpdateSource(ctx, Tenant, src.ID, "wiki", json.RawMessage(`{"group_namespaces": ["hr"]}`), false); err != nil {
+		t.Fatal(err)
+	}
+	if got := groups(); !slices.Equal(got, []string{"group:hr:all", "group:other:x", "group:wiki:execs"}) {
+		t.Fatalf("unchanged source: %v", got)
+	}
+	f, _, err := e.Store.BeginSync(ctx, src.ID, "push", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Store.UpdateSource(ctx, Tenant, src.ID, "wiki", json.RawMessage(`{}`), false); err != nil {
+		t.Fatal(err)
+	}
+	if got := groups(); !slices.Equal(got, []string{"group:other:x", "group:wiki:execs"}) {
+		t.Errorf("after hr left group_namespaces: %v", got)
+	}
+	if err := set(f, src, "group:hr:all"); !errors.Is(err, store.ErrFenced) {
+		t.Errorf("a push from before the change wrote members back: %v", err)
+	}
+	if _, err := e.Store.UpdateSource(ctx, Tenant, src.ID, "handbook", json.RawMessage(`{}`), false); err != nil {
+		t.Fatal(err)
+	}
+	if got := groups(); !slices.Equal(got, []string{"group:other:x"}) {
+		t.Errorf("after the rename: %v", got)
+	}
+}
+
+// readableSources lists the sources holding a document a set of tokens
+// may read, and no others.
+func readableSources(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	open, private, empty := source(t, e, "open"), source(t, e, "private"), source(t, e, "empty")
+	apply(t, e, open.ID, doc("1", "Handbook", "x", acl.Public))
+	apply(t, e, private.ID, doc("1", "Salaries", "x", acl.User("cfo@acme.com")), doc("2", "Board", "x", "group:wiki:board"))
+	if err := e.Store.EnsureTenant(ctx, "elsewhere", "Elsewhere"); err != nil {
+		t.Fatal(err)
+	}
+	theirs, err := e.Store.CreateSource(ctx, model.Source{TenantID: "elsewhere", Kind: "push", Name: "theirs"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Apply(ctx, store.Fence{}, "elsewhere", theirs.ID, []connector.Event{doc("1", "Theirs", "x", acl.Public)}); err != nil {
+		t.Fatal(err)
+	}
+	// A source whose only document the token reads comes after more than
+	// store.ReadableProbe others, in both external id and insertion order.
+	deep := source(t, e, "deep")
+	var evs []connector.Event
+	for i := range store.ReadableProbe + 50 {
+		evs = append(evs, doc(fmt.Sprintf("a%04d", i), "Filler", "x", "group:wiki:other"))
+	}
+	evs = append(evs, doc("z", "Late", "x", "group:wiki:late"))
+	apply(t, e, deep.ID, evs...)
+	for _, c := range []struct {
+		tokens, among []string
+		want          []string
+	}{
+		{[]string{acl.Public}, nil, []string{open.ID}},
+		{[]string{acl.Public, acl.User("cfo@acme.com")}, nil, []string{open.ID, private.ID}},
+		{[]string{"group:wiki:board"}, nil, []string{private.ID}},
+		{[]string{acl.Public}, []string{private.ID, empty.ID}, nil},
+		{[]string{acl.Public, "group:wiki:board"}, []string{private.ID, theirs.ID}, []string{private.ID}},
+		{[]string{acl.Public}, []string{}, nil},
+		{nil, nil, nil},
+		// Past the first store.ReadableProbe documents, found by token.
+		{[]string{"group:wiki:late"}, nil, []string{deep.ID}},
+		{[]string{"group:wiki:late"}, []string{open.ID, deep.ID}, []string{deep.ID}},
+		{[]string{"group:wiki:nobody"}, nil, nil},
+	} {
+		got, err := e.Store.ReadableSources(ctx, Tenant, c.tokens, c.among)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for id := range got {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		want := slices.Clone(c.want)
+		sort.Strings(want)
+		if !slices.Equal(ids, want) {
+			t.Errorf("tokens %v among %v: %v, want %v", c.tokens, c.among, ids, want)
+		}
 	}
 }
 

@@ -161,3 +161,27 @@ func TestAssistedSearch(t *testing.T) {
 	}
 	<-done
 }
+
+// assist.max_candidates bounds what the model is shown and so what an
+// assisted search returns.
+func TestAssistCandidatesSetting(t *testing.T) {
+	e := testenv.Engine(t)
+	src := testenv.Source(t, e, "push", "docs")
+	apply(t, e, src.ID,
+		doc("1", "Meals one", "Reimburse meals with a receipt.", acl.Public),
+		doc("2", "Meals two", "Meals abroad are reimbursed.", acl.Public),
+		doc("3", "Meals three", "Team meals need approval.", acl.Public),
+	)
+	m := &chatModel{}
+	srv := httptest.NewServer(http.HandlerFunc(m.serve))
+	defer srv.Close()
+	e.Assist = &assist.Client{BaseURL: srv.URL, Model: "fake-model"}
+	e.Limits.AssistCandidates = 2
+	rs, info, err := e.AssistedSearch(context.Background(), testenv.Tenant, acl.Anonymous(), engine.Request{Query: "meals", Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rs) != 2 || info.Candidates != 2 {
+		t.Errorf("%d results from %d candidates, want 2 of 2", len(rs), info.Candidates)
+	}
+}

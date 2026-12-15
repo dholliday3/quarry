@@ -9,11 +9,13 @@
 // sort by creation; this lets a reconciling run remove deleted
 // conversations one page at a time. Each article is "article:<id>".
 //
-// Permissions: conversations are for the workspace's teammates
-// (group:intercom:workspace:<app>), never its customers. With
-// conversation_access "assigned", a conversation assigned to a team or a
-// teammate is for that team (group:intercom:team:<app>/<team>) and that
-// teammate only; an unassigned one stays with every teammate. Intercom's
+// Permissions: conversations are for the workspace's teammates, never its
+// customers. With conversation_access "assigned" (the default), a
+// conversation assigned to a team or a teammate is for that team
+// (group:intercom:team:<app>/<team>) and that teammate only; an unassigned
+// one stays with every teammate (group:intercom:workspace:<app>). With
+// "workspace", every teammate reads every conversation; that is a
+// security opt-in, logged each time such a source is built. Intercom's
 // API does not say which teammates may see every conversation regardless,
 // so "assigned" can hide conversations from people who could open them in
 // Intercom; it never shows one to someone who couldn't. Published articles
@@ -23,7 +25,7 @@
 //
 //	{"token": "secret:intercom_token", "region": "us",
 //	 "conversations": true, "articles": true,
-//	 "conversation_access": "workspace", "reconcile_hours": 24,
+//	 "conversation_access": "assigned", "reconcile_hours": 24,
 //	 "api_url": "https://intercom.example.com/"}
 //
 // region is us (default), eu or au. api_url is for tests and proxies and
@@ -147,12 +149,25 @@ func New(config json.RawMessage, env connector.Env) (connector.Connector, error)
 	if !c.conversations && !c.articles {
 		return nil, errors.New("intercom source config: conversations and articles are both off")
 	}
-	switch cfg.ConversationAccess {
-	case "", "workspace":
-	case "assigned":
+	access := cfg.ConversationAccess
+	if access == "" {
+		access = env.IntercomConversationAccess
+	}
+	switch access {
+	case "", "assigned":
 		c.assigned = true
+	case "workspace":
+		if cfg.ConversationAccess == "workspace" && env.Log != nil {
+			// The server warns once at start for its own setting; a
+			// source's own choice is warned about whenever it is built
+			// (made, changed, synced).
+			env.Log.Warn("security opt-in: this intercom source sets conversation_access to workspace: every teammate may read every conversation, not just those assigned to them or their teams")
+		}
 	default:
-		return nil, fmt.Errorf("intercom source config: conversation_access is workspace or assigned, not %q", cfg.ConversationAccess)
+		return nil, fmt.Errorf("intercom source config: conversation_access is assigned or workspace, not %q", cfg.ConversationAccess)
+	}
+	if cfg.ReconcileHours == nil {
+		cfg.ReconcileHours = env.IntercomReconcileHours
 	}
 	if cfg.ReconcileHours != nil {
 		if *cfg.ReconcileHours < 0 || *cfg.ReconcileHours > 24*365 {
@@ -378,12 +393,16 @@ func (c *Connector) start(ctx context.Context, st *cursorState) ([]connector.Eve
 	if st.Mode != mode {
 		if st.Mode != "" {
 			// Indexed conversations carry the old mode's ACL; read them all
-			// again. Going to "assigned" narrows who may read them, so they
-			// are hidden until then.
+			// again.
 			c.log.Info("intercom: conversation_access changed; reading every conversation again", "from", st.Mode, "to", mode)
-			if mode == "assigned" {
-				events = append(events, connector.RetainRange{From: convPrefix, To: convEnd})
-			}
+		}
+		// Going to "assigned" narrows who may read them, so they are
+		// hidden until read again. That holds too for a cursor with no
+		// mode: a new source, which has nothing to hide, or one started
+		// over (its config changed), whose conversations may carry the
+		// wider ACL of an earlier config.
+		if mode == "assigned" {
+			events = append(events, connector.RetainRange{From: convPrefix, To: convEnd})
 		}
 		st.Since, st.Recent, st.Mode = 0, nil, mode
 	}

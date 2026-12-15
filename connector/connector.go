@@ -113,11 +113,23 @@ type Env struct {
 	AllowCustomEndpoints bool
 	// FilesRoot confines the files connector; empty disables it.
 	FilesRoot string
+	// FilesDefaultACL is the acl of files sources that set none
+	// (connectors.files.default_acl). Empty means such a source is
+	// refused: who may read a folder is never assumed.
+	FilesDefaultACL []string
+	// GitHubReconcileHours and IntercomReconcileHours are the server's
+	// defaults for those sources' reconcile_hours (connectors.* settings);
+	// a source's own config wins, and nil means the connector's own default.
+	GitHubReconcileHours, IntercomReconcileHours *int
+	// IntercomConversationAccess is the conversation_access of Intercom
+	// sources that set none (connectors.intercom.conversation_access);
+	// empty means "assigned".
+	IntercomConversationAccess string
 	// StoredConfig says the config was accepted when its source was made
 	// and is now read again for a sync or a live read. Env.DecodeConfig
 	// then logs unknown keys and ignores them instead of refusing them: a
-	// source's config cannot be edited, so a stray key stored before keys
-	// were checked must not stop the source for good.
+	// stray key stored before keys were checked must not stop a source
+	// until an admin edits its config (PATCH /v1/sources/{id}).
 	StoredConfig bool
 }
 

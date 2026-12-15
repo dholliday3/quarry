@@ -19,11 +19,29 @@ import (
 	"golang.org/x/net/html"
 )
 
+// Defaults for MaxFileBytes and MaxTextBytes.
 const (
-	// MaxFileBytes is the largest file Quarry reads.
-	MaxFileBytes = 25 << 20
-	// MaxTextBytes caps the text kept from one document.
-	MaxTextBytes = 4 << 20
+	DefaultMaxFileBytes = 25 << 20
+	DefaultMaxTextBytes = 4 << 20
+)
+
+// MaxFileBytes is the largest file Quarry reads, and MaxTextBytes caps
+// the text kept from one document. SetLimits changes them, before any
+// file is read.
+var (
+	MaxFileBytes = DefaultMaxFileBytes
+	MaxTextBytes = DefaultMaxTextBytes
+)
+
+// SetLimits sets MaxFileBytes and MaxTextBytes (the parse.* settings).
+// Call it at start, before anything reads a file: the limits are read
+// without locking.
+func SetLimits(maxFile, maxText int) {
+	MaxFileBytes, MaxTextBytes = maxFile, maxText
+	maxToken = 2 * maxText
+}
+
+const (
 	// maxUnzipped caps what an Office file may expand to, as its parts
 	// declare; archive/zip refuses a part that holds more than it declares.
 	// Parts are streamed, so this bounds work, not memory.

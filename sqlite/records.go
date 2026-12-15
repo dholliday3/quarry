@@ -230,6 +230,68 @@ func (db *DB) sources(ctx context.Context, query string, args ...any) ([]model.S
 	return out, rows.Err()
 }
 
+// UpdateSource replaces a source's name and config, and with resync
+// starts it over; see store.Backend. As in Postgres, group members the
+// source may no longer define go in the same transaction, and a push
+// source's lease ends when its name or config changes.
+func (db *DB) UpdateSource(ctx context.Context, tenantID, id, name string, config json.RawMessage, resync bool) (model.Source, error) {
+	if len(config) == 0 {
+		config = json.RawMessage("{}")
+	}
+	r := 0
+	if resync {
+		r = 1
+	}
+	err := db.write(ctx, func(tx *sql.Tx, _ *change) error {
+		res, err := tx.ExecContext(ctx, `UPDATE sources SET name = ?3, config = ?4,
+				cursor = CASE WHEN ?5 THEN '' ELSE cursor END,
+				lease_run = CASE WHEN ?5 OR (kind = 'push' AND (name <> ?3 OR config <> ?4)) THEN lease_run + 1 ELSE lease_run END,
+				lease_until = CASE WHEN ?5 OR (kind = 'push' AND (name <> ?3 OR config <> ?4)) THEN NULL ELSE lease_until END,
+				lease_holder = CASE WHEN ?5 OR (kind = 'push' AND (name <> ?3 OR config <> ?4)) THEN '' ELSE lease_holder END,
+				sync_requested_at = CASE WHEN ?5 AND kind <> 'push' THEN COALESCE(sync_requested_at, ?6) ELSE sync_requested_at END,
+				failures = CASE WHEN ?5 THEN 0 ELSE failures END,
+				failed_at = CASE WHEN ?5 THEN NULL ELSE failed_at END
+			WHERE tenant_id = ?1 AND id = ?2`, tenantID, id, name, string(config), r, nowMS())
+		if err := affected(res, err); err != nil {
+			return err
+		}
+		src, err := scanSource(tx.QueryRowContext(ctx, `SELECT `+sourceCols+` FROM sources WHERE id = ?`, nowMS(), id))
+		if err != nil {
+			return err
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT DISTINCT grp FROM group_members WHERE source_id = ?`, id)
+		if err != nil {
+			return err
+		}
+		var gone []string
+		for rows.Next() {
+			var g string
+			if err := rows.Scan(&g); err != nil {
+				rows.Close()
+				return err
+			}
+			if !model.MayDefineGroup(src, g) {
+				gone = append(gone, g)
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if len(gone) > 0 {
+			_, err = tx.ExecContext(ctx, `DELETE FROM group_members WHERE source_id = ? AND grp IN (SELECT value FROM json_each(?))`, id, list(gone))
+		}
+		return err
+	})
+	if isUnique(err) {
+		return model.Source{}, store.ErrConflict
+	}
+	if err != nil {
+		return model.Source{}, err
+	}
+	return db.GetSource(ctx, tenantID, id)
+}
+
 // DeleteSource removes a source and everything it brought in. Its documents
 // go a chunk per transaction, so other writes go on between them; each takes
 // its passages with it (the foreign key's cascade, and the trigger for their
@@ -320,6 +382,78 @@ func (db *DB) DocumentCounts(ctx context.Context, tenantID string) (map[string]i
 		out[id] = n
 	}
 	return out, rows.Err()
+}
+
+// ReadableSources returns the sources, among those listed (all when among
+// is nil), in which some document has one of tokens in its ACL. It works
+// in two steps, as Postgres does (see store.ReadableProbe): up to
+// store.ReadableProbe documents of each source first, then the sources
+// left over through document_acl_token, by token.
+func (db *DB) ReadableSources(ctx context.Context, tenantID string, tokens, among []string) (map[string]bool, error) {
+	out := map[string]bool{}
+	if len(tokens) == 0 || (among != nil && len(among) == 0) {
+		return out, nil
+	}
+	collect := func(rows *sql.Rows, err error) error {
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			out[id] = true
+		}
+		return rows.Err()
+	}
+	all := 0
+	if among == nil {
+		all = 1
+	}
+	rows, err := db.r.QueryContext(ctx, `SELECT id FROM sources
+		WHERE tenant_id = ?1 AND (?3 OR id IN (SELECT value FROM json_each(?2)))`, tenantID, list(among), all)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// ids are this tenant's sources, so their documents are too.
+	if err := collect(db.r.QueryContext(ctx, `SELECT s.value FROM json_each(?1) s
+		WHERE EXISTS (SELECT 1 FROM (SELECT d.id FROM documents d WHERE d.source_id = s.value
+		    LIMIT ?3) f
+		  JOIN document_acl a ON a.document_id = f.id AND a.token IN (SELECT value FROM json_each(?2)))`,
+		list(ids), list(tokens), store.ReadableProbe)); err != nil {
+		return nil, err
+	}
+	var rest []string
+	for _, id := range ids {
+		if !out[id] {
+			rest = append(rest, id)
+		}
+	}
+	if len(rest) == 0 {
+		return out, nil
+	}
+	// CROSS JOIN keeps document_acl first: SQLite looks the tokens up in
+	// document_acl_token rather than walking each source's documents.
+	err = collect(db.r.QueryContext(ctx, `SELECT DISTINCT d.source_id
+		FROM document_acl a CROSS JOIN documents d
+		WHERE a.token IN (SELECT value FROM json_each(?1)) AND d.id = a.document_id
+		  AND d.source_id IN (SELECT value FROM json_each(?2))`, list(tokens), list(rest)))
+	return out, err
 }
 
 // RequestSync asks for a run as soon as the server is free.

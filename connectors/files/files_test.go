@@ -32,8 +32,16 @@ func write(t *testing.T, root, rel, text string, age time.Duration) {
 	}
 }
 
+// build makes a connector. A config that sets no acl shares the folder
+// with everyone, as these tests expect; TestACLIsRequired covers a source
+// that sets none.
 func build(t *testing.T, root string, config map[string]any) *Connector {
 	t.Helper()
+	if _, ok := config["acl"]; !ok {
+		if _, ok := config["default_acl"]; !ok {
+			config["acl"] = []string{acl.Public}
+		}
+	}
 	raw, _ := json.Marshal(config)
 	c, err := New(raw, connector.Env{FilesRoot: root})
 	if err != nil {
@@ -324,7 +332,7 @@ func TestBadConfig(t *testing.T) {
 	if _, err := New(json.RawMessage(`{"path": ".", "acl": ["public"], "old_setting": 1}`), connector.Env{FilesRoot: root, StoredConfig: true}); err != nil {
 		t.Errorf("a stored config with an unknown key: %v", err)
 	}
-	c, err := New(json.RawMessage(`{"path": "not-yet"}`), connector.Env{FilesRoot: root})
+	c, err := New(json.RawMessage(`{"path": "not-yet", "acl": ["public"]}`), connector.Env{FilesRoot: root})
 	if err != nil {
 		t.Fatalf("a folder that does not exist yet is accepted: %v", err)
 	}
@@ -547,5 +555,38 @@ func TestACLChangedDuringARunAppliesToLaterBatches(t *testing.T) {
 				t.Errorf("%d documents left in a closed folder", s.Count())
 			}
 		})
+	}
+}
+
+// A files source must say who may read its folder: with no acl, and no
+// server-wide connectors.files.default_acl, it is refused rather than
+// shared with everyone. The server's default applies where a source sets
+// none; a source's own acl wins.
+func TestACLIsRequired(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, "a.md", "# Plans\n\nThe quarterly plan.", time.Hour)
+	_, err := New(json.RawMessage(`{"path": "."}`), connector.Env{FilesRoot: root})
+	if err == nil || !strings.Contains(err.Error(), "acl is required") {
+		t.Fatalf("a source with no acl: %v", err)
+	}
+	// Stored before this check: refused too, so its sync fails and says so
+	// rather than sharing the folder.
+	if _, err := New(json.RawMessage(`{"path": "."}`), connector.Env{FilesRoot: root, StoredConfig: true}); err == nil {
+		t.Fatal("a stored source with no acl is built")
+	}
+	for cfg, want := range map[string]string{
+		`{"path": "."}`: "group:files:staff",
+		`{"path": ".", "acl": ["user:a@acme.com"]}`: "user:a@acme.com",
+		`{"path": ".", "default_acl": ["public"]}`:  "public",
+	} {
+		c, err := New(json.RawMessage(cfg), connector.Env{FilesRoot: root, FilesDefaultACL: []string{"group:files:staff"}})
+		if err != nil {
+			t.Fatalf("%s: %v", cfg, err)
+		}
+		s := conformance.NewSink()
+		s.Run(t, c, "files", "")
+		if got := strings.Join(s.Doc("files", "a.md").ACL, ","); got != want {
+			t.Errorf("%s: acl %q, want %q", cfg, got, want)
+		}
 	}
 }

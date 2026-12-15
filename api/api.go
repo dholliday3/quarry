@@ -27,8 +27,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"runtime/debug"
+	"strconv"
 	"sync"
 	"time"
 
@@ -63,8 +65,20 @@ type Deps struct {
 	// Tenant is the tenant of webhook routes, which carry no token.
 	Tenant string
 	// MaxBody limits request bodies; 0 means DefaultMaxBody. /oc/memory
-	// always allows 64 KiB.
+	// always allows 64 KiB, and searches Limits.SearchBodyBytes.
 	MaxBody int64
+	// Limits bounds what one search can ask for; zero values mean the
+	// defaults.
+	Limits Limits
+	// RequestsPerMinute limits each token's requests (limits.
+	// requests_per_minute), and AssistRequestsPerMinute its assisted
+	// searches (assist.requests_per_minute); 0 means no limit.
+	RequestsPerMinute, AssistRequestsPerMinute int
+	// ListAllSources lets every token list, and name in a search filter,
+	// every source in its scope (access.list_all_sources). Otherwise a
+	// service or user token sees only sources holding a document its
+	// person may read: a source's name can itself say too much.
+	ListAllSources bool
 	// SearchLogDays keeps a log of searches this many days, when the store
 	// keeps one; 0 keeps none.
 	SearchLogDays int
@@ -79,6 +93,9 @@ type Deps struct {
 type server struct {
 	Deps
 	searchLog *searchLogger
+	// rate and assistRate limit requests and assisted searches per token;
+	// nil allows everything.
+	rate, assistRate *rateLimiter
 	// ctx is Deps.Context, also cancelled by Close; work counts requests
 	// being served and syncs started here, so Close can wait for them.
 	ctx    context.Context
@@ -153,7 +170,7 @@ func New(d Deps) *Server {
 	if d.Context == nil {
 		d.Context = context.Background()
 	}
-	s := &server{Deps: d}
+	s := &server{Deps: d, rate: newRateLimiter(d.RequestsPerMinute), assistRate: newRateLimiter(d.AssistRequestsPerMinute)}
 	s.ctx, s.cancel = context.WithCancel(d.Context)
 	if a, ok := d.Engine.Store.(store.Activity); ok {
 		if d.SearchLogDays > 0 {
@@ -174,10 +191,11 @@ func New(d Deps) *Server {
 	// Readiness: the process answers and can reach its database.
 	mux.HandleFunc("GET /readyz", s.ready)
 
-	s.routeWith(mux, "POST /v1/search", all, searchMaxBody, defaultTimeout, s.search)
+	s.routeWith(mux, "POST /v1/search", all, orDefault(d.Limits.SearchBodyBytes, searchMaxBody), defaultTimeout, s.search)
 	s.route(mux, "GET /v1/documents/{id}", all, s.getDocument)
 	s.route(mux, "GET /v1/sources", all, s.listSources)
 	s.route(mux, "POST /v1/sources", admin, s.createSource)
+	s.route(mux, "PATCH /v1/sources/{id}", admin, s.updateSource)
 	s.route(mux, "DELETE /v1/sources/{id}", admin, s.deleteSource)
 	s.route(mux, "POST /v1/sources/{id}/sync", admin, s.syncSource)
 	s.routeWith(mux, "POST /v1/sources/{id}/documents", []model.TokenKind{model.Admin, model.Connector}, s.MaxBody, pushTimeout, s.push)
@@ -366,6 +384,8 @@ type apiError struct {
 	status  int
 	code    string
 	message string
+	// retryAfter, when set, is sent as Retry-After (whole seconds).
+	retryAfter time.Duration
 }
 
 func (e *apiError) Error() string { return e.code + ": " + e.message }
@@ -393,6 +413,9 @@ func errorBody(code, message string) map[string]any {
 func (s *server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	var ae *apiError
 	if errors.As(err, &ae) {
+		if ae.retryAfter > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(ae.retryAfter.Seconds()))))
+		}
 		if ae.status >= 500 {
 			s.Log.Error("request failed", "method", r.Method, "path", r.URL.Path, "error", err)
 			writeJSON(w, ae.status, errorBody(ae.code, http.StatusText(ae.status)))

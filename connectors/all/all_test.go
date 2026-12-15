@@ -15,7 +15,7 @@ func TestRegister(t *testing.T) {
 		t.Fatalf("kinds %s", got)
 	}
 	root := t.TempDir()
-	if _, err := r.Build("files", json.RawMessage(`{"path":"."}`), connector.Env{FilesRoot: root}); err != nil {
+	if _, err := r.Build("files", json.RawMessage(`{"path":".","acl":["public"]}`), connector.Env{FilesRoot: root}); err != nil {
 		t.Errorf("files: %v", err)
 	}
 	if _, err := r.Build("files", json.RawMessage(`{"path":"."}`), connector.Env{}); err == nil {

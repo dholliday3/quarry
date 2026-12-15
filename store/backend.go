@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 
 	"github.com/dholliday3/quarry/model"
@@ -46,7 +47,17 @@ type Backend interface {
 	GetSource(ctx context.Context, tenantID, id string) (model.Source, error)
 	ListSources(ctx context.Context, tenantID string) ([]model.Source, error)
 	DeleteSource(ctx context.Context, tenantID, id string) error
+	// UpdateSource replaces a source's name and config. With resync it
+	// also clears the cursor, takes the lease from any run under way (whose
+	// writes are then refused, so it cannot save an old cursor over the
+	// cleared one) and asks for a run: the next one reads everything again
+	// under the new config. ErrConflict: the name is taken.
+	UpdateSource(ctx context.Context, tenantID, id, name string, config json.RawMessage, resync bool) (model.Source, error)
 	DocumentCounts(ctx context.Context, tenantID string) (map[string]int64, error)
+	// ReadableSources returns the sources, among those listed (every
+	// source in the tenant when among is nil), holding at least one
+	// document whose ACL has one of tokens.
+	ReadableSources(ctx context.Context, tenantID string, tokens, among []string) (map[string]bool, error)
 	RequestSync(ctx context.Context, tenantID, id string) error
 	DueSources(ctx context.Context, interval time.Duration) ([]model.Source, error)
 	BeginSync(ctx context.Context, sourceID, holder string, ttl time.Duration) (Fence, string, error)

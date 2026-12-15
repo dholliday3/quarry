@@ -34,6 +34,9 @@ type Runner struct {
 	Lease time.Duration
 	// Workers is how many sources sync at once on this server.
 	Workers int
+	// FetchTTL is how long a source's live reader is kept; 0 means
+	// fetchTTL.
+	FetchTTL time.Duration
 
 	mu      sync.Mutex
 	running map[string]bool
@@ -44,7 +47,7 @@ type Runner struct {
 }
 
 // fetchTTL is how long a source's live reader serves Fetches before it is
-// built again. Keeping it lets the caches a connector holds for Fetch (a
+// built again, unless Runner.FetchTTL says otherwise. Keeping it lets the caches a connector holds for Fetch (a
 // workspace's people, a domain's users) serve more than one read.
 const fetchTTL = 10 * time.Minute
 
@@ -129,7 +132,11 @@ func (r *Runner) Fetcher(ctx context.Context, src model.Source) (connector.Fetch
 			delete(r.fetchers, id)
 		}
 	}
-	r.fetchers[src.ID] = cachedFetcher{f: f, config: digest, expires: now.Add(fetchTTL)}
+	ttl := r.FetchTTL
+	if ttl <= 0 {
+		ttl = fetchTTL
+	}
+	r.fetchers[src.ID] = cachedFetcher{f: f, config: digest, expires: now.Add(ttl)}
 	return f, nil
 }
 
@@ -152,7 +159,19 @@ func (r *Runner) SyncOnce(ctx context.Context, src model.Source) (Report, error)
 	defer cancel(nil)
 	go r.heartbeat(ctx, cancel, fence)
 
-	rep, runErr := r.run(ctx, src, fence, cursor)
+	// src may have been read long ago: the scheduler's copy can wait minutes
+	// for a free worker. A config change that committed since then has
+	// already cleared the cursor and the lease, so this run took both, and
+	// building the connector from the old copy would read everything under
+	// the old config and save that cursor. Read the source again now that
+	// the lease is held: a later change bumps the fence, which stops this
+	// run's writes, so what is read here is what the run may use.
+	var rep Report
+	fresh, runErr := r.Engine.Store.GetSource(ctx, src.TenantID, src.ID)
+	if runErr == nil {
+		src = fresh
+		rep, runErr = r.run(ctx, src, fence, cursor)
+	}
 	rep.Took = time.Since(start)
 	if cause := context.Cause(ctx); cause != nil && errors.Is(cause, store.ErrFenced) {
 		runErr = store.ErrFenced

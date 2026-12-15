@@ -47,6 +47,30 @@ func TestSearchLimits(t *testing.T) {
 	}
 }
 
+// The limits.* settings change the search limits, over REST and MCP.
+func TestSearchLimitSettings(t *testing.T) {
+	en := newEnv(t, func(d *Deps) {
+		d.Limits = Limits{MaxQueryBytes: 10, MaxFilterValues: 1, SearchBodyBytes: 2048}
+	})
+	for name, body := range map[string]map[string]any{
+		"long query":  {"query": strings.Repeat("a", 11)},
+		"two authors": {"query": "payroll", "authors": []string{"a", "b"}},
+		"two sources": {"query": "payroll", "sources": []string{"a", "b"}},
+	} {
+		if r := en.do("POST", "/v1/search", en.service, nil, body); r.status != http.StatusBadRequest {
+			t.Errorf("%s: %d %s", name, r.status, r.body)
+		}
+	}
+	en.must(en.do("POST", "/v1/search", en.service, nil, map[string]any{"query": strings.Repeat("a", 10), "authors": []string{"a"}}), 200, nil)
+	if res := en.call(en.service, "", "search", map[string]any{"query": strings.Repeat("a", 11)}); res["isError"] != true {
+		t.Errorf("long query over MCP: %v", res)
+	}
+	pad := `{"query": "payroll"` + strings.Repeat(" ", 2048) + `}`
+	if r := en.do("POST", "/v1/search", en.service, nil, pad); r.status != http.StatusRequestEntityTooLarge {
+		t.Errorf("a body over 2048 bytes: %d %s", r.status, r.body)
+	}
+}
+
 func TestUnknownRoutesAnswerJSON(t *testing.T) {
 	en := newEnv(t)
 	for _, c := range []struct {
@@ -57,7 +81,7 @@ func TestUnknownRoutesAnswerJSON(t *testing.T) {
 		{"GET", "/nope", 404, "not_found", ""},
 		{"GET", "/v1/nope", 404, "not_found", ""},
 		{"GET", "/v1/search", 405, "method_not_allowed", "POST"},
-		{"PATCH", "/v1/sources/x", 405, "method_not_allowed", "DELETE"},
+		{"PUT", "/v1/sources/x", 405, "method_not_allowed", "DELETE"},
 		{"POST", "/healthz", 405, "method_not_allowed", "GET"},
 	} {
 		r := en.do(c.method, c.path, en.admin, nil, nil)

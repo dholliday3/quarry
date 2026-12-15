@@ -218,8 +218,11 @@ func endToEnd(t *testing.T, bin, dbURL string) *server {
 	}
 	s.call("GET", "/readyz", "", "", nil, 200)
 
+	// A folder must say who may read it.
+	s.call("POST", "/v1/sources", admin, "", map[string]any{"kind": "files", "name": "handbook",
+		"config": map[string]any{"path": filepath.Join(root, "handbook")}}, 400)
 	folder := s.call("POST", "/v1/sources", admin, "", map[string]any{"kind": "files", "name": "handbook",
-		"config": map[string]any{"path": filepath.Join(root, "handbook")}}, 201)
+		"config": map[string]any{"path": filepath.Join(root, "handbook"), "acl": []string{"public"}}}, 201)
 	push := s.call("POST", "/v1/sources", admin, "", map[string]any{"kind": "push", "name": "wiki"}, 201)
 	s.call("POST", "/v1/sources/"+folder["id"].(string)+"/sync", admin, "", nil, 202)
 	s.call("POST", "/v1/sources/"+push["id"].(string)+"/documents", admin, "", map[string]any{"events": []any{
@@ -272,4 +275,52 @@ func endToEnd(t *testing.T, bin, dbURL string) *server {
 	s = start(t, bin, dbURL, root)
 	waitFor("gina@acme.com", "Travel budget,Expenses")
 	return s
+}
+
+// quarry settings shows each setting, where it came from, and no secret;
+// a settings file with an unknown key stops the server before it starts.
+func TestSettingsCommand(t *testing.T) {
+	bin := build(t)
+	dir := t.TempDir()
+	file := filepath.Join(dir, "quarry.yaml")
+	if err := os.WriteFile(file, []byte("sync:\n  workers: 3\nserver:\n  tenant: acme\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := []string{"PATH=" + os.Getenv("PATH"), "QUARRY_DATABASE_URL=postgres://quarry:hunter2@db/quarry",
+		"QUARRY_ADMIN_TOKEN=qry_secret_admin_token_0123456789", "QUARRY_SYNC_WORKERS=4"}
+	for _, args := range [][]string{{"settings", "--config", file}, {"settings", "--config=" + file}, {"config", "show", "-config", file}} {
+		cmd := exec.Command(bin, args...)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v: %v\n%s", args, err, out)
+		}
+		for _, secret := range []string{"hunter2", "qry_secret_admin_token"} {
+			if strings.Contains(string(out), secret) {
+				t.Fatalf("%v shows a secret:\n%s", args, out)
+			}
+		}
+		for _, want := range []string{"server.tenant", "acme", "env QUARRY_SYNC_WORKERS", "auth.admin_token", "(set, hidden)"} {
+			if !strings.Contains(string(out), want) {
+				t.Errorf("%v lacks %q:\n%s", args, want, out)
+			}
+		}
+	}
+	// QUARRY_CONFIG names the file too.
+	cmd := exec.Command(bin, "settings")
+	cmd.Env = append(env, "QUARRY_CONFIG="+file)
+	if out, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(out), "acme") {
+		t.Errorf("settings with QUARRY_CONFIG: %v\n%s", err, out)
+	}
+
+	bad := filepath.Join(dir, "bad.yaml")
+	if err := os.WriteFile(bad, []byte("server:\n  adress: 0.0.0.0:7700\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd = exec.Command(bin, "serve", "--config", bad)
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), `unknown setting "server.adress"`) {
+		t.Errorf("serve with a misspelt key: %v\n%s", err, out)
+	}
 }

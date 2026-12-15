@@ -1,0 +1,113 @@
+# Quarry settings file. Every setting is shown at its built-in default,
+# commented out: uncomment a line to change it. docs/settings.md says
+# what each one does.
+#
+# Point Quarry at this file with QUARRY_CONFIG=/path/to/quarry.yaml or
+# `quarry serve --config /path/to/quarry.yaml`. QUARRY_* environment
+# variables override what is set here (one set to empty counts as unset,
+# so it leaves the value here in force). An unknown key stops the server,
+# so a typo cannot leave a default in force unnoticed.
+#
+# Secrets (auth.*, the *.key settings, a password in database.url) are
+# better kept in the environment. If you put one here, make the file
+# private (chmod 600).
+
+server:
+  # The Docker image sets QUARRY_ADDR=0.0.0.0:7700, which wins over this.
+  # addr: 127.0.0.1:7700
+  # tenant: default
+  # log_level: info
+  # shutdown_grace_secs: 5
+
+database:
+  # Required: Postgres with pgvector, or sqlite:///absolute/path.db
+  # url: ""
+  # pool_size: 10
+
+auth:
+  # admin_token: ""
+  # master_key: ""
+
+embeddings:
+  # Unset url and model: the offline hashing embedder (shared words only).
+  # url: ""
+  # model: ""
+  # key: ""
+  # query_prefix: ""
+  # passage_prefix: ""
+  # concurrency: 4
+  # query_cache_size: 2000
+  # query_cache_ttl_secs: 3600
+  # hash_dims: 256
+
+search:
+  # fusion: score
+  # hybrid_alpha: 0.5
+  # min_similarity: 0
+  # require_bm25: false
+  # default_limit: 10
+  # max_limit: 50
+  # passages_per_document: 2
+  # log_days: 0
+
+assist:
+  # url: ""
+  # model: ""
+  # key: ""
+  # concurrency: 4
+  # requests_per_minute: 0
+  # rewrite_timeout_secs: 8
+  # pick_timeout_secs: 20
+  # max_candidates: 20
+
+rerank:
+  # provider: ""
+  # key: ""
+  # model: ""
+  # url: ""
+  # timeout_secs: 20
+
+sync:
+  # interval_secs: 900
+  # 0 means the default, 2.
+  # workers: 2
+
+limits:
+  # Per token, in this server's memory; 0 is no limit. A proxy does more.
+  # requests_per_minute: 0
+  # max_query_bytes: 4096
+  # max_filter_values: 50
+  # search_body_bytes: 65536
+  # max_body_bytes: 8388608
+
+fetch:
+  # cache_bytes: 67108864
+  # cache_max_document_bytes: 262144
+  # reader_ttl_secs: 600
+
+parse:
+  # max_file_bytes: 26214400
+  # max_text_bytes: 4194304
+  # pdf_memory_bytes: 1073741824
+  # pdf_timeout_secs: 60
+
+access:
+  # Security opt-in: list every source, not only those a person can read in.
+  # list_all_sources: false
+
+connectors:
+  # Security opt-in: lets source configs send credentials to any API URL.
+  # allow_custom_endpoints: false
+  # http_timeout_secs: 120
+  files:
+    # Unset: files sources are disabled.
+    # root: ""
+    # Security opt-in: who may read files sources that set no acl.
+    # Unset, such a source is refused.
+    # default_acl: []
+  github:
+    # reconcile_hours: 6
+  intercom:
+    # Security opt-in: workspace lets every teammate read every conversation.
+    # conversation_access: assigned
+    # reconcile_hours: 24
