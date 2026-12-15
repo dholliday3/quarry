@@ -285,6 +285,8 @@ func TestConfigIsChecked(t *testing.T) {
 		`{"token": "t", "owner": "acme", "emails": {"x": "not-an-email"}}`,
 		`{"token": "t", "owner": "acme", "reconcile_hours": -1}`,
 		`{"token": "t", "owner": "acme", "reconcile_hours": 9999999999999}`,
+		`{"token": "t", "owner": "acme", "prune_hours": 8761}`,
+		`{"token": "t", "owner": "acme", "prune_hours": -1, "reconcile_hours": 6}`,
 		`{"token": "t", "owner": "acme", "repos": [" "]}`,
 		`{"token": "t", "owner": "acme", "api_url": "https://evil.example/"}`,
 		// A misspelt key would otherwise mean every repository.
@@ -314,7 +316,7 @@ func TestReconcilingRunAdvancesSince(t *testing.T) {
 	for key := range st.Since {
 		st.Since[key] = old
 	}
-	st.LastFull = 0 // the next run reconciles
+	st.Prune = connector.PruneState{} // the next run prunes
 	b, _ := json.Marshal(st)
 	_, cur = runAll(t, c, sink, string(b))
 	st = cursorState{}
@@ -353,7 +355,7 @@ func TestReconcilingRunWithUnreadIssuesKeepsSince(t *testing.T) {
 			st.known(key, n)
 		}
 	}
-	st.LastFull = 0 // the next run reconciles
+	st.Prune = connector.PruneState{} // the next run prunes
 	b, _ := json.Marshal(st)
 	_, cur = runAll(t, c, sink, string(b))
 	st = cursorState{}
@@ -370,22 +372,24 @@ func TestReconcilingRunWithUnreadIssuesKeepsSince(t *testing.T) {
 	}
 }
 
-// The server's reconcile_hours applies to sources that do not set their
-// own; a source's own value wins.
-func TestReconcileDefault(t *testing.T) {
-	hours := 2
-	env := connector.Env{GitHubReconcileHours: &hours}
+// The server's prune_hours applies to sources that do not set their own;
+// a source's own value wins, under either name, prune_hours over
+// reconcile_hours.
+func TestPruneHoursDefault(t *testing.T) {
+	env := connector.Env{PruneHours: map[string]int{"github": 2, "slack": 99}}
 	for cfg, want := range map[string]time.Duration{
-		`{"token": "t", "owner": "acme"}`:                       2 * time.Hour,
-		`{"token": "t", "owner": "acme", "reconcile_hours": 0}`: 0,
-		`{"token": "t", "owner": "acme", "reconcile_hours": 9}`: 9 * time.Hour,
+		`{"token": "t", "owner": "acme"}`:                                         2 * time.Hour,
+		`{"token": "t", "owner": "acme", "reconcile_hours": 0}`:                   0,
+		`{"token": "t", "owner": "acme", "reconcile_hours": 9}`:                   9 * time.Hour,
+		`{"token": "t", "owner": "acme", "prune_hours": 4}`:                       4 * time.Hour,
+		`{"token": "t", "owner": "acme", "prune_hours": 4, "reconcile_hours": 9}`: 4 * time.Hour,
 	} {
 		c, err := New(json.RawMessage(cfg), env)
-		if err != nil || c.(*Connector).reconcile != want {
-			t.Errorf("%s: reconcile %v, %v; want %v", cfg, c.(*Connector).reconcile, err, want)
+		if err != nil || c.(*Connector).prune != want {
+			t.Errorf("%s: prune %v, %v; want %v", cfg, c.(*Connector).prune, err, want)
 		}
 	}
-	if c, err := New(json.RawMessage(`{"token": "t", "owner": "acme"}`), connector.Env{}); err != nil || c.(*Connector).reconcile != 6*time.Hour {
-		t.Errorf("no server default: %v, %v", c.(*Connector).reconcile, err)
+	if c, err := New(json.RawMessage(`{"token": "t", "owner": "acme"}`), connector.Env{}); err != nil || c.(*Connector).prune != 6*time.Hour {
+		t.Errorf("no server default: %v, %v", c.(*Connector).prune, err)
 	}
 }

@@ -266,7 +266,8 @@ func open(ctx context.Context, path string, serving bool) (*app, error) {
 		FetchTTL: secs(cfg.Fetch.ReaderTTLSecs),
 		Env: connector.Env{HTTP: &http.Client{Timeout: secs(conns.HTTPTimeoutSecs)}, Log: log,
 			AllowCustomEndpoints: conns.AllowCustomEndpoints, FilesRoot: conns.Files.Root, FilesDefaultACL: conns.Files.DefaultACL,
-			GitHubReconcileHours: &conns.GitHub.ReconcileHours, IntercomReconcileHours: &conns.Intercom.ReconcileHours,
+			PruneHours: map[string]int{"github": conns.GitHub.PruneHours, "google_drive": conns.GoogleDrive.PruneHours,
+				"intercom": conns.Intercom.PruneHours, "slack": conns.Slack.PruneHours},
 			IntercomConversationAccess: conns.Intercom.ConversationAccess},
 	}
 	a.engine.LiveFetch = a.runner.Fetcher

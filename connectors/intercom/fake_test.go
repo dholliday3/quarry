@@ -75,8 +75,11 @@ type fakeIntercom struct {
 	rateLimitOnce atomic.Bool
 	// onSearch runs before a search is answered.
 	onSearch func(body map[string]any)
-	mu       sync.Mutex
-	calls    map[string]int
+	// failSearch, when set, answers a search with the status it returns,
+	// if not 0.
+	failSearch func(body map[string]any) int
+	mu         sync.Mutex
+	calls      map[string]int
 }
 
 func newFake(t *testing.T, w func() *world) *fakeIntercom {
@@ -190,6 +193,12 @@ func (f *fakeIntercom) search(w http.ResponseWriter, r *http.Request) {
 	json.NewDecoder(r.Body).Decode(&body)
 	if f.onSearch != nil {
 		f.onSearch(body)
+	}
+	if f.failSearch != nil {
+		if code := f.failSearch(body); code != 0 {
+			send(w, code, map[string]any{"type": "error.list"})
+			return
+		}
 	}
 	if f.rateLimitOnce.CompareAndSwap(true, false) {
 		w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(time.Now().Add(time.Second).Unix(), 10))

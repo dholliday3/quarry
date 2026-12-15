@@ -105,9 +105,19 @@ connectors:
     # Security opt-in: who may read files sources that set no acl.
     # Unset, such a source is refused.
     # default_acl: []
+  # Each kind's prune_hours is how often its sources list everything at the
+  # source to remove what was deleted there (0: every run, at most 8760).
   github:
-    # reconcile_hours: 6
+    # prune_hours: 6
+    # Older name of prune_hours; prune_hours wins when both are set.
+    # reconcile_hours: 0
+  google_drive:
+    # prune_hours: 24
   intercom:
     # Security opt-in: workspace lets every teammate read every conversation.
     # conversation_access: assigned
-    # reconcile_hours: 24
+    # prune_hours: 24
+    # Older name of prune_hours; prune_hours wins when both are set.
+    # reconcile_hours: 0
+  slack:
+    # prune_hours: 168

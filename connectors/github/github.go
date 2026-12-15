@@ -21,7 +21,7 @@
 //
 //	{"token": "secret:github_token", "owner": "acme", "repos": ["api", "web"],
 //	 "include_issues": true, "include_prs": true, "include_comments": true,
-//	 "emails": {"octocat": "octo@acme.com"}, "reconcile_hours": 6,
+//	 "emails": {"octocat": "octo@acme.com"}, "prune_hours": 6,
 //	 "api_url": "https://github.example.com/api/v3/"}
 //
 // repos limits the run to those repositories (names without the owner);
@@ -36,9 +36,12 @@
 // Normal runs read what changed since the last run, in windows of update
 // time rather than page numbers, so an issue updated during the run is not
 // skipped, then re-read issues whose comments were edited. Every
-// reconcile_hours (6 by default; 0 means every run) a run lists every issue
-// and ends each repository with RetainRange, so deleted or transferred
-// issues are removed. Before removing an issue that a previous run indexed,
+// prune_hours (6 by default; 0 means every run; reconcile_hours is its
+// older name) a run prunes: it lists every issue, reading only those
+// changed, and ends each repository with RetainRange, so deleted or
+// transferred issues are removed. A repository whose listing fails is left
+// as it is and named in the prune's error; the next prune lists it again.
+// Before removing an issue that a previous run indexed,
 // it reads that issue directly, so a listing that shifted while it was
 // paged cannot delete a live issue. Repositories that are gone or out of
 // scope are removed on every run. A repository whose visibility changed is
@@ -80,6 +83,10 @@ const Kind = "github"
 // DefaultAPI is GitHub's REST API base.
 const DefaultAPI = "https://api.github.com/"
 
+// DefaultPruneHours is how often a source prunes when neither it nor the
+// server says (connectors.github.prune_hours).
+const DefaultPruneHours = 6
+
 // Config is a github source's config.
 type Config struct {
 	Token           string            `json:"token"`
@@ -89,8 +96,10 @@ type Config struct {
 	IncludePRs      *bool             `json:"include_prs"`
 	IncludeComments *bool             `json:"include_comments"`
 	Emails          map[string]string `json:"emails"`
-	ReconcileHours  *int              `json:"reconcile_hours"`
-	APIURL          string            `json:"api_url"`
+	PruneHours      *int              `json:"prune_hours"`
+	// ReconcileHours is prune_hours's older name; prune_hours wins.
+	ReconcileHours *int   `json:"reconcile_hours"`
+	APIURL         string `json:"api_url"`
 }
 
 // Connector reads one owner's repositories.
@@ -99,13 +108,14 @@ type Connector struct {
 	repos                 map[string]bool // lowercased names; empty means all
 	issues, prs, comments bool
 	emails                map[string]string
-	reconcile             time.Duration
-	host                  string
-	api                   *gh.Client
-	log                   *slog.Logger
-	now                   func() time.Time
-	sleep                 func(context.Context, time.Duration) error
-	perPage               int
+	// prune is how often a run lists every issue to remove deleted ones.
+	prune   time.Duration
+	host    string
+	api     *gh.Client
+	log     *slog.Logger
+	now     func() time.Time
+	sleep   func(context.Context, time.Duration) error
+	perPage int
 	// Profile lookups this run, and logins left for the next run.
 	lookups, deferred        int
 	ownerIsOrg, ownerChecked bool
@@ -141,7 +151,7 @@ func New(config json.RawMessage, env connector.Env) (connector.Connector, error)
 		return nil, errors.New("github source config: owner is a user or organization name, such as acme")
 	}
 	c := &Connector{owner: cfg.Owner, repos: map[string]bool{}, issues: true, prs: true, comments: true,
-		emails: map[string]string{}, reconcile: 6 * time.Hour, log: env.Log, now: time.Now, sleep: connutil.Sleep, perPage: defaultPerPage}
+		emails: map[string]string{}, log: env.Log, now: time.Now, sleep: connutil.Sleep, perPage: defaultPerPage}
 	for _, r := range cfg.Repos {
 		r = strings.TrimSpace(r)
 		if r == "" {
@@ -174,15 +184,9 @@ func New(config json.RawMessage, env connector.Env) (connector.Connector, error)
 		}
 		c.emails[strings.ToLower(login)] = acl.NormalizeEmail(email)
 	}
-	if cfg.ReconcileHours == nil {
-		cfg.ReconcileHours = env.GitHubReconcileHours
-	}
-	if cfg.ReconcileHours != nil {
-		if *cfg.ReconcileHours < 0 || *cfg.ReconcileHours > 24*365 {
-			// The cap keeps hours turned into a duration from overflowing.
-			return nil, errors.New("github source config: reconcile_hours must be from 0 to 8760")
-		}
-		c.reconcile = time.Duration(*cfg.ReconcileHours) * time.Hour
+	var err error
+	if c.prune, err = env.PruneEvery(Kind, cfg.PruneHours, cfg.ReconcileHours, DefaultPruneHours); err != nil {
+		return nil, fmt.Errorf("github source config: %w", err)
 	}
 	if c.log == nil {
 		c.log = slog.New(slog.DiscardHandler)
@@ -191,7 +195,7 @@ func New(config json.RawMessage, env connector.Env) (connector.Connector, error)
 	if base != "" && !strings.HasSuffix(base, "/") {
 		base += "/"
 	}
-	base, err := env.Endpoint(base, DefaultAPI)
+	base, err = env.Endpoint(base, DefaultAPI)
 	if err != nil {
 		return nil, fmt.Errorf("github source config: %w", err)
 	}
@@ -250,8 +254,13 @@ type cursorState struct {
 	// Known is, per repository, the issue numbers that may be indexed: what
 	// the last reconciling run listed, and what was read since.
 	Known map[string]numSet `json:"known,omitempty"`
-	// LastFull is when the last run that listed every issue ended (Unix).
+	// Prune is when the last prune ran and what it could not list.
+	Prune connector.PruneState `json:"prune"`
+	// LastFull is Prune.Last as cursors before prune_hours kept it; it is
+	// read once and moved there.
 	LastFull int64 `json:"last_full,omitempty"`
+	// PruneFailed names the repositories this prune could not list.
+	PruneFailed []string `json:"prune_failed,omitempty"`
 	// People caches looked-up profiles by lowercased login.
 	People map[string]person `json:"people,omitempty"`
 
@@ -420,7 +429,12 @@ func (c *Connector) start(ctx context.Context, st *cursorState) ([]connector.Eve
 	}
 	events = append(events, personEvents(people)...)
 	c.warnUnmatched(unmatched)
-	st.Full = st.LastFull == 0 || c.now().Sub(time.Unix(st.LastFull, 0)) >= c.reconcile
+	if st.LastFull != 0 && st.Prune.Last == 0 && st.Prune.Tried == 0 {
+		st.Prune.Last, st.Prune.Tried = st.LastFull, st.LastFull
+	}
+	st.LastFull = 0
+	st.Full = st.Prune.Due(c.now(), c.prune)
+	st.PruneFailed = nil
 	st.Started = c.now().Unix()
 	st.Repos, st.I = run, 0
 	c.resetRepo(st)
@@ -485,7 +499,12 @@ func (c *Connector) next(st *cursorState) {
 // finish ends a run.
 func (c *Connector) finish(st *cursorState) {
 	if st.Full {
-		st.LastFull = c.now().Unix()
+		st.Prune.Finish(c.now(), st.PruneFailed)
+		if len(st.PruneFailed) > 0 {
+			c.log.Warn("github: the prune left some repositories as they were; the next prune lists them again",
+				"owner", c.owner, "error", st.Prune.Error)
+		}
+		st.PruneFailed = nil
 	}
 	st.Repos, st.I, st.Full, st.Started = nil, 0, false, 0
 	c.resetRepo(st)
@@ -543,9 +562,13 @@ func (c *Connector) step(ctx context.Context, st *cursorState) ([]connector.Even
 	return append([]connector.Event{connector.Group{Group: repo.Access, Members: members}}, personEvents(people)...), nil
 }
 
-// skip leaves a repository the token cannot read as it is indexed.
+// skip leaves a repository the token cannot read as it is indexed. In a
+// prune, nothing of it is removed, and the prune's error names it.
 func (c *Connector) skip(st *cursorState, key string, err error) {
 	c.log.Warn("github: cannot read this repository's issues; it keeps what was indexed", "repo", key, "error", err)
+	if st.Full {
+		st.PruneFailed = append(st.PruneFailed, fmt.Sprintf("%s: %v", key, err))
+	}
 	c.next(st)
 }
 

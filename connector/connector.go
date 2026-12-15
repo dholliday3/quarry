@@ -41,7 +41,8 @@ type File struct {
 	Content []byte `json:"content_base64"`
 }
 
-// Event is one of Upsert, Delete, Retain, RetainRange, Group, Person.
+// Event is one of Upsert, Delete, Retain, RetainRange, SetACL, Group,
+// Person.
 type Event interface{ event() }
 
 // Upsert adds or replaces a document.
@@ -62,6 +63,14 @@ type RetainRange struct {
 	Keep []string
 }
 
+// SetACL replaces the ACL of a document already stored, leaving its text
+// as it is; an id not stored is ignored. It lets a prune refresh
+// permissions from a slim listing without reading any content again.
+type SetACL struct {
+	ExternalID string
+	ACL        []string
+}
+
 // Group is the full membership of a group token, as emails. It replaces what
 // this source said before about that group.
 type Group struct {
@@ -76,6 +85,7 @@ func (Upsert) event()      {}
 func (Delete) event()      {}
 func (Retain) event()      {}
 func (RetainRange) event() {}
+func (SetACL) event()      {}
 func (Group) event()       {}
 func (Person) event()      {}
 
@@ -117,10 +127,10 @@ type Env struct {
 	// (connectors.files.default_acl). Empty means such a source is
 	// refused: who may read a folder is never assumed.
 	FilesDefaultACL []string
-	// GitHubReconcileHours and IntercomReconcileHours are the server's
-	// defaults for those sources' reconcile_hours (connectors.* settings);
-	// a source's own config wins, and nil means the connector's own default.
-	GitHubReconcileHours, IntercomReconcileHours *int
+	// PruneHours is the server's default prune_hours by source kind
+	// (connectors.<kind>.prune_hours); a source's own config wins, and a
+	// kind not here uses the connector's own default. See PruneEvery.
+	PruneHours map[string]int
 	// IntercomConversationAccess is the conversation_access of Intercom
 	// sources that set none (connectors.intercom.conversation_access);
 	// empty means "assigned".

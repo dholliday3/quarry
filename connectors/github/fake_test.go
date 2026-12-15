@@ -72,8 +72,11 @@ type fakeGitHub struct {
 	forbidIssues atomic.Value
 	// onList, when set, runs before each issue listing is answered.
 	onList func(r *http.Request)
-	mu     sync.Mutex
-	calls  map[string]int
+	// failList, when set, answers an issue listing with the status it
+	// returns, if not 0; 429 is a rate limit that resets in an hour.
+	failList func(r *http.Request) int
+	mu       sync.Mutex
+	calls    map[string]int
 }
 
 func newFake(t *testing.T, w func() *world) *fakeGitHub {
@@ -216,6 +219,20 @@ func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 			if name, _ := f.forbidIssues.Load().(string); strings.EqualFold(name, rp.Name) {
 				sendStatus(w, http.StatusForbidden, "Resource not accessible by personal access token")
 				return
+			}
+			if f.failList != nil {
+				switch code := f.failList(r); code {
+				case 0:
+				case http.StatusTooManyRequests:
+					w.Header().Set("X-RateLimit-Limit", "5000")
+					w.Header().Set("X-RateLimit-Remaining", "0")
+					w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10))
+					sendStatus(w, http.StatusForbidden, "API rate limit exceeded for user.")
+					return
+				default:
+					sendStatus(w, code, "failing as the test asked")
+					return
+				}
 			}
 			if f.onList != nil {
 				f.onList(r)

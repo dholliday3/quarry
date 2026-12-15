@@ -372,6 +372,7 @@ func TestConfigIsChecked(t *testing.T) {
 		`{"token": "t", "api_url": "https://evil.example/"}`,
 		`{"token": "t", "conversation_acess": "assigned"}`,
 		`{"token": "t", "reconcile_hours": 9999999}`,
+		`{"token": "t", "prune_hours": 8761}`,
 	} {
 		if _, err := New(json.RawMessage(cfg), connector.Env{}); err == nil {
 			t.Errorf("accepted %s", cfg)
@@ -404,23 +405,25 @@ func TestConversationGoneWhenReadIsRemoved(t *testing.T) {
 	}
 }
 
-// The server's reconcile_hours applies to sources that do not set their
-// own; a source's own value wins.
-func TestReconcileDefault(t *testing.T) {
-	hours := 3
-	env := connector.Env{IntercomReconcileHours: &hours}
+// The server's prune_hours applies to sources that do not set their own;
+// a source's own value wins, under either name, prune_hours over
+// reconcile_hours.
+func TestPruneHoursDefault(t *testing.T) {
+	env := connector.Env{PruneHours: map[string]int{"intercom": 3}}
 	for cfg, want := range map[string]time.Duration{
-		`{"token": "t"}`:                       3 * time.Hour,
-		`{"token": "t", "reconcile_hours": 0}`: 0,
-		`{"token": "t", "reconcile_hours": 7}`: 7 * time.Hour,
+		`{"token": "t"}`:                                         3 * time.Hour,
+		`{"token": "t", "reconcile_hours": 0}`:                   0,
+		`{"token": "t", "reconcile_hours": 7}`:                   7 * time.Hour,
+		`{"token": "t", "prune_hours": 5}`:                       5 * time.Hour,
+		`{"token": "t", "prune_hours": 5, "reconcile_hours": 7}`: 5 * time.Hour,
 	} {
 		c, err := New(json.RawMessage(cfg), env)
-		if err != nil || c.(*Connector).reconcile != want {
-			t.Errorf("%s: reconcile %v, %v; want %v", cfg, c.(*Connector).reconcile, err, want)
+		if err != nil || c.(*Connector).prune != want {
+			t.Errorf("%s: prune %v, %v; want %v", cfg, c.(*Connector).prune, err, want)
 		}
 	}
-	if c, err := New(json.RawMessage(`{"token": "t"}`), connector.Env{}); err != nil || c.(*Connector).reconcile != 24*time.Hour {
-		t.Errorf("no server default: %v, %v", c.(*Connector).reconcile, err)
+	if c, err := New(json.RawMessage(`{"token": "t"}`), connector.Env{}); err != nil || c.(*Connector).prune != 24*time.Hour {
+		t.Errorf("no server default: %v, %v", c.(*Connector).prune, err)
 	}
 }
 

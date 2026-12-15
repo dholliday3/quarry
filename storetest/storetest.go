@@ -45,6 +45,7 @@ func Run(t *testing.T, f Factory) {
 		{"NoTokensSeeNothing", noTokensSeeNothing},
 		{"UnchangedSkippedAndACLChangesApply", unchangedSkippedAndACLChangesApply},
 		{"ACLNarrowingAppliesToEveryMode", aclNarrowing},
+		{"SetACLEventChangesOnlyTheACL", setACLEvent},
 		{"RetainRangeAndDelete", retainRangeAndDelete},
 		{"DeletingASourceLeavesNoTrace", deletingASource},
 		{"ReplacingADocumentReplacesItsPassages", replacingADocument},
@@ -233,6 +234,51 @@ func aclNarrowing(t *testing.T, e *engine.Engine) {
 		if got := indexTitles(t, e, mode, "roadmap", tokensOf(t, e, "bob@example.com")); len(got) != 0 {
 			t.Errorf("%s: after unsharing the index still shows bob %v", mode, got)
 		}
+	}
+}
+
+// A SetACL event (a prune's permission refresh) changes a stored
+// document's ACL in every search mode without re-reading its text; an
+// unchanged ACL counts as nothing, and an id not stored is ignored.
+func setACLEvent(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src := source(t, e, "docs")
+	apply(t, e, src.ID, doc("1", "Roadmap", "Next year's roadmap", acl.Public), doc("2", "Budget", "the budget", acl.Public))
+	before, err := e.Store.DocStates(ctx, []string{model.DocumentID(src.ID, "1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := apply(t, e, src.ID,
+		connector.SetACL{ExternalID: "1", ACL: []string{"user:Ana@Example.com"}},
+		connector.SetACL{ExternalID: "2", ACL: []string{acl.Public}},
+		connector.SetACL{ExternalID: "missing", ACL: []string{acl.Public}})
+	if st.Upserted != 1 || st.Unchanged != 0 || st.Deleted != 0 {
+		t.Fatalf("one ACL changed: %+v", st)
+	}
+	after, err := e.Store.DocStates(ctx, []string{model.DocumentID(src.ID, "1"), model.DocumentID(src.ID, "missing")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := after[model.DocumentID(src.ID, "1")]
+	if !slices.Equal(a.ACL, []string{"user:ana@example.com"}) || a.ContentHash != before[model.DocumentID(src.ID, "1")].ContentHash {
+		t.Errorf("stored state %+v", a)
+	}
+	if _, ok := after[model.DocumentID(src.ID, "missing")]; ok {
+		t.Error("an ACL change stored a document")
+	}
+	for _, mode := range modes {
+		if got := indexTitles(t, e, mode, "roadmap", []string{acl.Public}); slices.Contains(got, "Roadmap") {
+			t.Errorf("%s: the narrowed document is still public: %v", mode, got)
+		}
+		if got := indexTitles(t, e, mode, "roadmap", tokensOf(t, e, "ana@example.com")); !slices.Contains(got, "Roadmap") {
+			t.Errorf("%s: ana cannot find it: %v", mode, got)
+		}
+	}
+	if st := apply(t, e, src.ID, connector.SetACL{ExternalID: "1", ACL: []string{"user:ana@example.com"}}); st.Upserted != 0 {
+		t.Errorf("an unchanged ACL counts: %+v", st)
+	}
+	if _, err := e.Apply(ctx, store.Fence{}, Tenant, src.ID, []connector.Event{connector.SetACL{ExternalID: "1", ACL: []string{" "}}}); err == nil {
+		t.Error("an ACL change naming nobody is refused")
 	}
 }
 
