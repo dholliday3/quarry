@@ -56,6 +56,7 @@ func Run(t *testing.T, f Factory) {
 		{"FetchHidesWhatYouCannotSee", fetchHides},
 		{"StaleFenceIsRefused", staleFence},
 		{"UpdatingASourceStartsItOver", updatingASource},
+		{"NarrowingAPushSourceDropsItsGroups", narrowingGroups},
 		{"ReadableSources", readableSources},
 		{"WriteAfterEndSyncIsFenced", writeAfterEndSync},
 		{"SetACLStaysInTenant", setACLStaysInTenant},
@@ -622,6 +623,65 @@ func updatingASource(t *testing.T, e *engine.Engine) {
 	}
 	if _, err := e.Store.UpdateSource(ctx, "elsewhere", src.ID, "x", src.Config, true); !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("another tenant's source: %v", err)
+	}
+}
+
+// narrowingGroups: a push source that may no longer define a group
+// namespace (dropped from group_namespaces, or no longer named like it)
+// loses the members it wrote there at once, and a push under way when the
+// change commits is fenced out rather than writing them back.
+func narrowingGroups(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src, err := e.Store.CreateSource(ctx, model.Source{TenantID: Tenant, Kind: "push", Name: "wiki",
+		Config: json.RawMessage(`{"group_namespaces": ["hr"]}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := source(t, e, "other")
+	set := func(f store.Fence, s model.Source, group string) error {
+		return e.Store.SetGroup(ctx, f, Tenant, s.ID, group, []string{"ann@acme.com"})
+	}
+	for _, g := range []string{"group:wiki:execs", "group:hr:all"} {
+		if err := set(store.Fence{}, src, g); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := set(store.Fence{}, other, "group:other:x"); err != nil {
+		t.Fatal(err)
+	}
+	groups := func() []string {
+		t.Helper()
+		g, err := e.Store.GroupsOf(ctx, Tenant, "ann@acme.com")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	// The same config and name again change nothing.
+	if _, err := e.Store.UpdateSource(ctx, Tenant, src.ID, "wiki", json.RawMessage(`{"group_namespaces": ["hr"]}`), false); err != nil {
+		t.Fatal(err)
+	}
+	if got := groups(); !slices.Equal(got, []string{"group:hr:all", "group:other:x", "group:wiki:execs"}) {
+		t.Fatalf("unchanged source: %v", got)
+	}
+	f, _, err := e.Store.BeginSync(ctx, src.ID, "push", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Store.UpdateSource(ctx, Tenant, src.ID, "wiki", json.RawMessage(`{}`), false); err != nil {
+		t.Fatal(err)
+	}
+	if got := groups(); !slices.Equal(got, []string{"group:other:x", "group:wiki:execs"}) {
+		t.Errorf("after hr left group_namespaces: %v", got)
+	}
+	if err := set(f, src, "group:hr:all"); !errors.Is(err, store.ErrFenced) {
+		t.Errorf("a push from before the change wrote members back: %v", err)
+	}
+	if _, err := e.Store.UpdateSource(ctx, Tenant, src.ID, "handbook", json.RawMessage(`{}`), false); err != nil {
+		t.Fatal(err)
+	}
+	if got := groups(); !slices.Equal(got, []string{"group:other:x"}) {
+		t.Errorf("after the rename: %v", got)
 	}
 }
 

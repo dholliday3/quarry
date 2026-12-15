@@ -231,7 +231,9 @@ func (db *DB) sources(ctx context.Context, query string, args ...any) ([]model.S
 }
 
 // UpdateSource replaces a source's name and config, and with resync
-// starts it over; see store.Backend.
+// starts it over; see store.Backend. As in Postgres, group members the
+// source may no longer define go in the same transaction, and a push
+// source's lease ends when its name or config changes.
 func (db *DB) UpdateSource(ctx context.Context, tenantID, id, name string, config json.RawMessage, resync bool) (model.Source, error) {
 	if len(config) == 0 {
 		config = json.RawMessage("{}")
@@ -240,15 +242,47 @@ func (db *DB) UpdateSource(ctx context.Context, tenantID, id, name string, confi
 	if resync {
 		r = 1
 	}
-	err := affected(db.plain(ctx, `UPDATE sources SET name = ?3, config = ?4,
-			cursor = CASE WHEN ?5 THEN '' ELSE cursor END,
-			lease_run = CASE WHEN ?5 THEN lease_run + 1 ELSE lease_run END,
-			lease_until = CASE WHEN ?5 THEN NULL ELSE lease_until END,
-			lease_holder = CASE WHEN ?5 THEN '' ELSE lease_holder END,
-			sync_requested_at = CASE WHEN ?5 AND kind <> 'push' THEN COALESCE(sync_requested_at, ?6) ELSE sync_requested_at END,
-			failures = CASE WHEN ?5 THEN 0 ELSE failures END,
-			failed_at = CASE WHEN ?5 THEN NULL ELSE failed_at END
-		WHERE tenant_id = ?1 AND id = ?2`, tenantID, id, name, string(config), r, nowMS()))
+	err := db.write(ctx, func(tx *sql.Tx, _ *change) error {
+		res, err := tx.ExecContext(ctx, `UPDATE sources SET name = ?3, config = ?4,
+				cursor = CASE WHEN ?5 THEN '' ELSE cursor END,
+				lease_run = CASE WHEN ?5 OR (kind = 'push' AND (name <> ?3 OR config <> ?4)) THEN lease_run + 1 ELSE lease_run END,
+				lease_until = CASE WHEN ?5 OR (kind = 'push' AND (name <> ?3 OR config <> ?4)) THEN NULL ELSE lease_until END,
+				lease_holder = CASE WHEN ?5 OR (kind = 'push' AND (name <> ?3 OR config <> ?4)) THEN '' ELSE lease_holder END,
+				sync_requested_at = CASE WHEN ?5 AND kind <> 'push' THEN COALESCE(sync_requested_at, ?6) ELSE sync_requested_at END,
+				failures = CASE WHEN ?5 THEN 0 ELSE failures END,
+				failed_at = CASE WHEN ?5 THEN NULL ELSE failed_at END
+			WHERE tenant_id = ?1 AND id = ?2`, tenantID, id, name, string(config), r, nowMS())
+		if err := affected(res, err); err != nil {
+			return err
+		}
+		src, err := scanSource(tx.QueryRowContext(ctx, `SELECT `+sourceCols+` FROM sources WHERE id = ?`, nowMS(), id))
+		if err != nil {
+			return err
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT DISTINCT grp FROM group_members WHERE source_id = ?`, id)
+		if err != nil {
+			return err
+		}
+		var gone []string
+		for rows.Next() {
+			var g string
+			if err := rows.Scan(&g); err != nil {
+				rows.Close()
+				return err
+			}
+			if !model.MayDefineGroup(src, g) {
+				gone = append(gone, g)
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if len(gone) > 0 {
+			_, err = tx.ExecContext(ctx, `DELETE FROM group_members WHERE source_id = ? AND grp IN (SELECT value FROM json_each(?))`, id, list(gone))
+		}
+		return err
+	})
 	if isUnique(err) {
 		return model.Source{}, store.ErrConflict
 	}

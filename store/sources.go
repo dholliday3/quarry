@@ -47,28 +47,61 @@ func (s *Store) CreateSource(ctx context.Context, src model.Source) (model.Sourc
 }
 
 // UpdateSource replaces a source's name and config, and with resync
-// starts it over; see Backend.
+// starts it over; see Backend. Group members the source wrote in a
+// namespace it may no longer define (model.MayDefineGroup: a namespace
+// dropped from group_namespaces, or the one named like the source after a
+// rename) are removed in the same transaction, so narrowing applies at
+// once. A push source's lease is ended too when its name or config
+// changes, so a push still running under the old permissions is fenced
+// out rather than writing members back.
 func (s *Store) UpdateSource(ctx context.Context, tenantID, id, name string, config json.RawMessage, resync bool) (model.Source, error) {
 	if len(config) == 0 {
 		config = json.RawMessage("{}")
 	}
-	tag, err := s.Pool.Exec(ctx, `UPDATE sources SET name = $3, config = $4,
-			cursor = CASE WHEN $5 THEN '' ELSE cursor END,
-			lease_run = CASE WHEN $5 THEN lease_run + 1 ELSE lease_run END,
-			lease_until = CASE WHEN $5 THEN NULL ELSE lease_until END,
-			lease_holder = CASE WHEN $5 THEN '' ELSE lease_holder END,
-			sync_requested_at = CASE WHEN $5 AND kind <> 'push' THEN COALESCE(sync_requested_at, now()) ELSE sync_requested_at END,
-			failures = CASE WHEN $5 THEN 0 ELSE failures END,
-			failed_at = CASE WHEN $5 THEN NULL ELSE failed_at END
-		WHERE tenant_id = $1 AND id = $2`, tenantID, id, name, []byte(config), resync)
+	err := s.Tx(ctx, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE sources SET name = $3, config = $4,
+				cursor = CASE WHEN $5 THEN '' ELSE cursor END,
+				lease_run = CASE WHEN $5 OR (kind = 'push' AND (name <> $3 OR config <> $4)) THEN lease_run + 1 ELSE lease_run END,
+				lease_until = CASE WHEN $5 OR (kind = 'push' AND (name <> $3 OR config <> $4)) THEN NULL ELSE lease_until END,
+				lease_holder = CASE WHEN $5 OR (kind = 'push' AND (name <> $3 OR config <> $4)) THEN '' ELSE lease_holder END,
+				sync_requested_at = CASE WHEN $5 AND kind <> 'push' THEN COALESCE(sync_requested_at, now()) ELSE sync_requested_at END,
+				failures = CASE WHEN $5 THEN 0 ELSE failures END,
+				failed_at = CASE WHEN $5 THEN NULL ELSE failed_at END
+			WHERE tenant_id = $1 AND id = $2`, tenantID, id, name, []byte(config), resync)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrNotFound
+		}
+		src, err := scanSource(tx.QueryRow(ctx, `SELECT `+sourceCols+` FROM sources WHERE id = $1`, id))
+		if err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, `SELECT DISTINCT grp FROM group_members WHERE source_id = $1`, id)
+		if err != nil {
+			return err
+		}
+		groups, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return err
+		}
+		var gone []string
+		for _, g := range groups {
+			if !model.MayDefineGroup(src, g) {
+				gone = append(gone, g)
+			}
+		}
+		if len(gone) > 0 {
+			_, err = tx.Exec(ctx, `DELETE FROM group_members WHERE source_id = $1 AND grp = ANY($2)`, id, gone)
+		}
+		return err
+	})
 	if isUnique(err) {
 		return model.Source{}, ErrConflict
 	}
 	if err != nil {
 		return model.Source{}, err
-	}
-	if tag.RowsAffected() == 0 {
-		return model.Source{}, ErrNotFound
 	}
 	return s.GetSource(ctx, tenantID, id)
 }

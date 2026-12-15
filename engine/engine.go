@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -65,43 +64,9 @@ type dimsEnsurer interface {
 // in a namespace it does not own.
 var ErrGroupNamespace = errors.New("group namespace not owned by this source")
 
-// builtinNamespaces are the group namespaces built-in connectors own.
-var builtinNamespaces = map[string][]string{
-	"slack":         {"slack"},
-	"google_drive":  {"google"},
-	"google_groups": {"google"},
-	"github":        {"github"},
-	"intercom":      {"intercom"},
-}
-
-// MayDefineGroup reports whether src may set the members of group. A
-// source owns its kind's namespace (slack, google), the namespaces its
-// config lists in "group_namespaces", and, unless that is a built-in
-// namespace, the namespace named like the source. Without this, any push
-// source could add someone to a private Slack channel's group.
-func MayDefineGroup(src model.Source, group string) bool {
-	parts := strings.SplitN(group, ":", 3)
-	if len(parts) != 3 || parts[0] != "group" || parts[1] == "" || parts[2] == "" {
-		return false
-	}
-	ns := parts[1]
-	if slices.Contains(builtinNamespaces[src.Kind], ns) {
-		return true
-	}
-	var cfg struct {
-		GroupNamespaces []string `json:"group_namespaces"`
-	}
-	json.Unmarshal(src.Config, &cfg)
-	if slices.Contains(cfg.GroupNamespaces, ns) {
-		return true
-	}
-	for _, owned := range builtinNamespaces {
-		if slices.Contains(owned, ns) {
-			return false
-		}
-	}
-	return ns == src.Name
-}
+// MayDefineGroup reports whether src may set the members of group; see
+// model.MayDefineGroup.
+func MayDefineGroup(src model.Source, group string) bool { return model.MayDefineGroup(src, group) }
 
 // Stats counts what applying events changed.
 type Stats struct {
