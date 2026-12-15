@@ -268,6 +268,9 @@ type sourceView struct {
 	LastError     *string           `json:"last_error,omitempty"`
 	Syncing       *bool             `json:"syncing,omitempty"`
 	SyncRequested *bool             `json:"sync_requested,omitempty"`
+	// Admins also see the source's prunes, as on the status page.
+	LastPruneAt    *time.Time `json:"last_prune_at,omitempty"`
+	LastPruneError *string    `json:"last_prune_error,omitempty"`
 }
 
 func viewSource(src model.Source, admin bool, count int64) sourceView {
@@ -279,6 +282,9 @@ func viewSource(src model.Source, admin bool, count int64) sourceView {
 		v.LastError = &src.LastError
 		v.Syncing = &src.Syncing
 		v.SyncRequested = &src.SyncRequested
+		var perr string
+		v.LastPruneAt, perr = pruneOf(src)
+		v.LastPruneError = &perr
 	}
 	return v
 }

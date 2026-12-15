@@ -10,7 +10,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/dholliday3/quarry/connector"
 	"github.com/dholliday3/quarry/engine"
+	"github.com/dholliday3/quarry/model"
 	"github.com/dholliday3/quarry/search"
 	"github.com/dholliday3/quarry/store"
 )
@@ -269,6 +271,26 @@ type sourceStatus struct {
 	LagSeconds *int64         `json:"lag_seconds,omitempty"`
 	LastError  string         `json:"last_error,omitempty"`
 	LastRun    *store.SyncRun `json:"last_run,omitempty"`
+	// LastPruneAt is when the source last finished a prune: a complete
+	// listing of what its system has, removing what it no longer has.
+	// LastPruneError says what its last prune could not list, and so left
+	// as it was. Sources that do not prune (push) have neither.
+	LastPruneAt    *time.Time `json:"last_prune_at,omitempty"`
+	LastPruneError string     `json:"last_prune_error,omitempty"`
+}
+
+// pruneOf reads a source's prunes from its cursor, where its connector
+// keeps them: when the last complete one ended, and the last one's error.
+func pruneOf(src model.Source) (*time.Time, string) {
+	p, ok := connector.PruneStatus(src.Cursor)
+	if !ok {
+		return nil, ""
+	}
+	if p.Last == 0 {
+		return nil, p.Error
+	}
+	at := time.Unix(p.Last, 0).UTC()
+	return &at, p.Error
 }
 
 // status is GET /v1/status: how each source and the index are doing, and
@@ -293,6 +315,7 @@ func (s *server) status(w http.ResponseWriter, r *http.Request, c *caller) error
 	for _, src := range srcs {
 		st := sourceStatus{ID: src.ID, Name: src.Name, Kind: src.Kind, Documents: counts[src.ID],
 			LastSyncAt: src.LastSyncAt, LastError: src.LastError}
+		st.LastPruneAt, st.LastPruneError = pruneOf(src)
 		if src.LastSyncAt != nil {
 			lag := int64(now.Sub(*src.LastSyncAt).Seconds())
 			st.LagSeconds = &lag
