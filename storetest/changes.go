@@ -29,6 +29,7 @@ var changeTests = []struct {
 	{"ChangeLogBeforeVersionHashes", changeLogBeforeVersionHashes},
 	{"ChangeLogTimesAreNeverEarly", changeLogTimes},
 	{"ChangeLogCursorsExpire", changeLogCursorsExpire},
+	{"GroupsOfIn", groupsOfIn},
 	{"LookupURIs", lookupURIs},
 }
 
@@ -644,5 +645,45 @@ func changeLogCursorsExpire(t *testing.T, e *engine.Engine) {
 	}
 	if p, err := e.Store.Changes(ctx, "other", empty.Next, 10, nil); err != nil || len(p.Changes) != 0 {
 		t.Errorf("another tenant: %+v, %v", p, err)
+	}
+}
+
+// GroupsOfIn counts only what the listed sources say about a person.
+func groupsOfIn(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	a, b, c := source(t, e, "a"), source(t, e, "b"), source(t, e, "c")
+	for _, g := range []struct {
+		src   string
+		group string
+	}{{a.ID, "group:a:eng"}, {b.ID, "group:b:execs"}, {b.ID, "group:shared:all"}, {c.ID, "group:shared:all"}} {
+		if err := e.Store.SetGroup(ctx, store.Fence{}, Tenant, g.src, g.group, []string{"Ann@Acme.com"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.Store.SetGroup(ctx, store.Fence{}, Tenant, a.ID, "group:a:other", []string{"bob@acme.com"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		sources []string
+		want    []string
+	}{
+		{[]string{a.ID}, []string{"group:a:eng"}},
+		{[]string{b.ID}, []string{"group:b:execs", "group:shared:all"}},
+		{[]string{a.ID, c.ID}, []string{"group:a:eng", "group:shared:all"}},
+		{[]string{"src_none"}, nil},
+		{nil, nil},
+	} {
+		got, err := e.Store.GroupsOfIn(ctx, Tenant, "ann@acme.com", tc.sources)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 0 || len(tc.want) != 0 {
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("in %v: %v, want %v", tc.sources, got, tc.want)
+			}
+		}
+	}
+	if all, err := e.Store.GroupsOf(ctx, Tenant, "ann@acme.com"); err != nil || len(all) != 3 {
+		t.Errorf("from every source: %v, %v", all, err)
 	}
 }

@@ -39,6 +39,9 @@ type Backend interface {
 	// Groups, people, partitions, secrets.
 	SetGroup(ctx context.Context, f Fence, tenantID, sourceID, group string, emails []string) error
 	GroupsOf(ctx context.Context, tenantID, email string) ([]string, error)
+	// GroupsOfIn is GroupsOf counting only the memberships the listed
+	// sources set.
+	GroupsOfIn(ctx context.Context, tenantID, email string, sourceIDs []string) ([]string, error)
 	SetPerson(ctx context.Context, tenantID, email, name string) error
 	SetPartition(ctx context.Context, tenantID, partition, email string) error
 	PartitionEmail(ctx context.Context, tenantID, partition string) (string, error)

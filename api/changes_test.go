@@ -405,6 +405,21 @@ func TestMyACL(t *testing.T) {
 			t.Errorf("as %q: %v, want %v", c.as, got, c.want)
 		}
 	}
+	// A token limited to some sources sees only the groups they set.
+	var other struct{ ID string }
+	en.must(en.do("POST", "/v1/sources", en.admin, nil, map[string]any{"kind": "push", "name": "other"}), http.StatusCreated, &other)
+	en.must(en.do("POST", "/v1/sources/"+other.ID+"/documents", en.admin, nil, map[string]any{
+		"groups": []map[string]any{{"group": "group:other:board", "members": []string{"hana@acme.com"}}}}), http.StatusOK, nil)
+	scoped := en.token(testenv.Tenant, model.Token{Kind: model.Service, Sources: []string{other.ID}})
+	if got, want := tokens(scoped, "hana@acme.com"), []string{"domain:acme.com", "group:other:board", "public", "user:hana@acme.com"}; !slices.Equal(got, want) {
+		t.Errorf("scoped to the other source: %v, want %v", got, want)
+	}
+	if got := tokens(en.service, "hana@acme.com"); !slices.Contains(got, "group:wiki:execs") || !slices.Contains(got, "group:other:board") {
+		t.Errorf("unscoped: %v", got)
+	}
+	if got := tokens(scoped, ""); !slices.Equal(got, []string{"public"}) {
+		t.Errorf("scoped, as nobody: %v", got)
+	}
 	if r := en.do("GET", "/v1/me/acl", en.user, map[string]string{PrincipalHeader: "hana@acme.com"}, nil); r.status != http.StatusForbidden {
 		t.Errorf("a user token naming another person: %d", r.status)
 	}

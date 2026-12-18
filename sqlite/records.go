@@ -568,6 +568,21 @@ func (db *DB) GroupsOf(ctx context.Context, tenantID, email string) ([]string, e
 	if err != nil {
 		return nil, err
 	}
+	return groupRows(rows)
+}
+
+// GroupsOfIn returns the group tokens a person belongs to by what the
+// listed sources say.
+func (db *DB) GroupsOfIn(ctx context.Context, tenantID, email string, sourceIDs []string) ([]string, error) {
+	rows, err := db.r.QueryContext(ctx, `SELECT DISTINCT grp FROM group_members WHERE tenant_id = ? AND email = ?
+		AND source_id IN (SELECT value FROM json_each(?)) ORDER BY grp`, tenantID, acl.NormalizeEmail(email), list(sourceIDs))
+	if err != nil {
+		return nil, err
+	}
+	return groupRows(rows)
+}
+
+func groupRows(rows *sql.Rows) ([]string, error) {
 	defer rows.Close()
 	var out []string
 	for rows.Next() {
