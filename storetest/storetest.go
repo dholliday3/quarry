@@ -70,6 +70,7 @@ func Run(t *testing.T, f Factory) {
 		{"ZeroMinSimilarityDropsOppositeMatches", zeroMinSimilarity},
 		{"UnstorableIDsAreSkipped", unstorableIDs},
 	}
+	tests = append(tests, changeTests...)
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) { tc.fn(t, f(t)) })
 	}

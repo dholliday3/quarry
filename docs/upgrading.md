@@ -60,6 +60,67 @@ start after this release also builds an index of document ACLs
 speeds up listing the sources a person can read in; on a large database
 writes wait while it builds.
 
+The change log (`GET /v1/changes`) starts empty on an existing database:
+documents written before the upgrade appear once they next change. On
+Postgres the log needs Postgres 13 or later. The first start that has it
+also builds an index of document urls, for `POST /v1/lookup`
+(`documents_url_hash` in Postgres, a hash index, so a url of any length
+fits; `documents_url` in SQLite); on a large database writes wait while it
+builds, as above.
+
+The same start adds a `version_hash` column to documents, empty to begin
+with (adding it is instant). It digests what readers see of a document, and
+the `version` in lookups and changes is made from it and the ACL, so
+indexing a document anew (a new embedding model) changes no version and
+logs nothing. A document written before the upgrade has none; until it
+gets one its version is made from its ACL alone, and an upgrade's rebuild
+from stored text leaves it so. When its source writes it with new content,
+its version changes and the change is logged, like any other. A write that
+fills it in with nothing new (an index-only source crawled again, as after
+an upgrade that rebuilds passages) logs nothing, but the version lookup
+reports changes once: Quarry keeps no text of an index-only document to
+tell whether its text changed, so a change of its text alone at that
+write is not logged either (one of its title, url, author or update time
+is).
+
+Text is now normalized the same way however often it is normalized: a
+line ending in a carriage return before a CRLF, or a text cut at the 4 MiB
+limit, came out differently the second time. Such a document gets new
+content (and a logged change) the next time its source writes it.
+
+Older servers still running write to the log too (the triggers live in the
+database), but not to `version_hash`: new content an older server writes
+keeps the document's version and is not logged (a new ACL or url still
+is). Stop older servers before starting this release, or, in a rolling
+upgrade, expect clients of the change log to miss content changes written
+in between.
+
+The log keeps an id, which every cursor names, and every cursor marks the
+entry it stands at. Cursors from builds of the log before this release are
+answered 410 `cursor_expired` once; their readers start again without one.
+Readers' cursors are also answered 410 when the log can no longer vouch
+for them: on Postgres, a start that finds the log written under
+transaction ids the database has not reached yet (a dump restored into
+another cluster) keeps its entries, puts them before the ones to come, and
+gives the log a new id; a start that finds the database's cluster
+fingerprint changed gives it a new id too. The fingerprint, kept in
+`quarry_meta` as `change_log.cluster` and first recorded by this release's
+first start, is the cluster's system identifier and timeline
+(`pg_control_system()`, `pg_control_checkpoint()`, which stock Postgres
+lets any role run; where a managed service doesn't, that part is left out)
+and the database's oid: a restore into another cluster or database, a
+point-in-time recovery or a failover to a standby expires every cursor
+when Quarry next starts. A copy restored over the same database or SQLite
+file is caught by each cursor instead: one past the log's end, or whose
+place now holds another entry, is answered 410. Restart Quarry after a
+restore.
+
+The first start also replaces the log's `document_changes_document` index
+with `document_changes_document_uri` (by document, uri and time; on
+Postgres the uri by its hash, so a url of any length fits), which a read
+needs to date each entry without reading every entry of its document.
+Writes wait while it builds, which is quick on a log this young.
+
 ## Admin token
 
 `QUARRY_ADMIN_TOKEN` is imported as an admin token, labelled

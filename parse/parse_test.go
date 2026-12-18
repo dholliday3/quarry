@@ -150,3 +150,44 @@ func TestSetLimits(t *testing.T) {
 		t.Errorf("text %q (%d bytes), %v; want at most 10 bytes", got, len(got), err)
 	}
 }
+
+// Normalized text normalizes to itself, also where the cap cuts it: a cut
+// that leaves a line's trailing blanks, a blank line or the start of a
+// line of only spaces must not leave them for a second pass to trim (a
+// rewrite from stored text would then hash differently).
+func TestNormalizeIsIdempotent(t *testing.T) {
+	defer SetLimits(DefaultMaxFileBytes, DefaultMaxTextBytes)
+	SetLimits(DefaultMaxFileBytes, 64)
+	line := strings.Repeat("x", 60)
+	for _, text := range []string{
+		line + "\n\nmore text",             // cut after the newlines
+		line + "  \tmore",                  // cut in trailing blanks
+		line + "\n  \u00a0 \u00a0\nnext",   // cut in a line of spaces
+		line + "ab\ncd",                    // cut after a newline
+		strings.Repeat("é", 40),            // cut in a rune
+		line + "\r\n\r\nafter",             // CRLF
+		"short\n\n\n  text  \n",            // not cut at all
+		"a\r\r\nb\r\n\r\r\nc",              // a CR before a CRLF
+		strings.Repeat("a b\n\n", 30),      // cut anywhere in a pattern
+		strings.Repeat("ab  \n \n", 30),    // with trailing blanks
+		strings.Repeat("\u3000x \n", 30),   // ideographic spaces
+		strings.Repeat("ab\u00a0\n\n", 30), // a no-break space ending each line
+	} {
+		for cut := 0; cut < 12; cut++ {
+			in := text[min(cut, len(text)):]
+			once := Normalize(in)
+			if len(once) > 64 {
+				t.Errorf("%q: %d bytes, over the cap", in, len(once))
+			}
+			if twice := Normalize(once); twice != once {
+				t.Errorf("%q: %q, then %q", in, once, twice)
+			}
+		}
+	}
+	SetLimits(DefaultMaxFileBytes, DefaultMaxTextBytes)
+	// At the real cap, as reported: 4194304 bytes, then 4194301.
+	big := strings.Repeat("x", MaxTextBytes-2) + "\n\n" + strings.Repeat("y", 10)
+	if once := Normalize(big); Normalize(once) != once {
+		t.Errorf("at %d bytes: %d, then %d", MaxTextBytes, len(once), len(Normalize(once)))
+	}
+}

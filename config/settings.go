@@ -14,6 +14,7 @@ type Config struct {
 	Auth       Auth       `yaml:"auth"`
 	Embeddings Embeddings `yaml:"embeddings"`
 	Search     Search     `yaml:"search"`
+	Changes    Changes    `yaml:"changes"`
 	Assist     Assist     `yaml:"assist"`
 	Rerank     Rerank     `yaml:"rerank"`
 	Sync       Sync       `yaml:"sync"`
@@ -76,6 +77,10 @@ type Search struct {
 	MaxLimit            int     `yaml:"max_limit" env:"QUARRY_SEARCH_MAX_LIMIT" default:"50"`
 	PassagesPerDocument int     `yaml:"passages_per_document" env:"QUARRY_SEARCH_PASSAGES_PER_DOCUMENT" default:"2"`
 	LogDays             int     `yaml:"log_days" env:"QUARRY_SEARCH_LOG_DAYS" default:"0"`
+}
+
+type Changes struct {
+	KeepDays int `yaml:"keep_days" env:"QUARRY_CHANGES_KEEP_DAYS" default:"30"`
 }
 
 type Assist struct {

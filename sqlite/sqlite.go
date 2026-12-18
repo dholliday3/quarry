@@ -130,6 +130,30 @@ func Open(ctx context.Context, path string, opt Options) (*DB, error) {
 			}
 		}
 	}
+	// documents.version_hash came after schema 2; added in place, so an
+	// older build can still open the file. A new file gains it with the
+	// table, below.
+	var hasDocs, hasVersion bool
+	if err := db.w.QueryRowContext(ctx, `SELECT count(*) > 0, coalesce(sum(name = 'version_hash'), 0) > 0
+		FROM pragma_table_info('documents')`).Scan(&hasDocs, &hasVersion); err != nil {
+		return fail(err)
+	}
+	if hasDocs && !hasVersion {
+		if _, err := db.w.ExecContext(ctx, `ALTER TABLE documents ADD COLUMN version_hash TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fail(fmt.Errorf("sqlite: migrate: %w", err))
+		}
+	}
+	// Builds before the change log was released kept each entry's hash
+	// and ACL; their log is dropped and started again.
+	var oldLog bool
+	if err := db.w.QueryRowContext(ctx, `SELECT count(*) > 0 FROM pragma_table_info('document_changes') WHERE name = 'content_hash'`).Scan(&oldLog); err != nil {
+		return fail(err)
+	}
+	if oldLog {
+		if _, err := db.w.ExecContext(ctx, `DROP TABLE document_changes`); err != nil {
+			return fail(fmt.Errorf("sqlite: migrate: %w", err))
+		}
+	}
 	if _, err := db.w.ExecContext(ctx, schema+fmt.Sprintf("PRAGMA user_version = %d;", schemaVersion)); err != nil {
 		return fail(fmt.Errorf("sqlite: migrate: %w", err))
 	}
@@ -330,7 +354,10 @@ CREATE TABLE IF NOT EXISTS documents (
 	content_hash TEXT NOT NULL,
 	acl          TEXT NOT NULL, -- JSON array; document_acl is the same, for filtering
 	body         TEXT NOT NULL DEFAULT '',
-	indexed_at   INTEGER NOT NULL
+	indexed_at   INTEGER NOT NULL,
+	-- What readers see, digested (model.Document.VersionHash); empty until
+	-- a document is next written after the column was added (see Open).
+	version_hash TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS documents_source ON documents (source_id, external_id);
 -- No index on tenant_id alone: the planner preferred it to primary-key
@@ -372,9 +399,89 @@ CREATE TRIGGER IF NOT EXISTS passages_fts_delete AFTER DELETE ON passages BEGIN
 	DELETE FROM passages_fts WHERE rowid = old.id;
 END;
 
+-- Finds documents by url for lookups; most documents have one.
+CREATE INDEX IF NOT EXISTS documents_url ON documents (tenant_id, url) WHERE url <> '';
+
+-- The change log: an entry for every document written, whose ACL changed,
+-- or removed, kept for QUARRY_CHANGES_KEEP_DAYS. An entry says only that
+-- the uri changed then; a read answers it from the document's state at the
+-- time of the read (see DB.Changes). The triggers below write it, so every
+-- write path is in it, cascades from sources and tenants included (they
+-- fire triggers with foreign_keys on, as Open sets). No foreign keys: a
+-- tenant's or source's removals are logged as it goes. AUTOINCREMENT: a
+-- seq is never reused, so a reader's cursor never points at a later entry.
+-- (Open drops a log from before the log was released, which kept each
+-- entry's hash and ACL.)
+CREATE TABLE IF NOT EXISTS document_changes (
+	seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+	tenant_id   TEXT NOT NULL,
+	source_id   TEXT NOT NULL,
+	document_id TEXT NOT NULL,
+	uri         TEXT NOT NULL,
+	changed_at  INTEGER NOT NULL -- Unix seconds
+);
+CREATE INDEX IF NOT EXISTS document_changes_tenant ON document_changes (tenant_id, seq);
+CREATE INDEX IF NOT EXISTS document_changes_at ON document_changes (changed_at);
+-- When a document last changed under a uri, for a read's answer: the max
+-- changed_at under one (document_id, uri) is the last entry of its range.
+-- It replaces an index on (document_id, changed_at), which left the read
+-- to visit every entry of the document under any uri.
+DROP INDEX IF EXISTS document_changes_document;
+CREATE INDEX IF NOT EXISTS document_changes_document_uri ON document_changes (document_id, uri, changed_at);
+
+-- One row of the log per document written, unless only what readers do
+-- not see changed: version_hash covers what they see, so a document
+-- indexed anew (an upgrade's rewrite, a new embedding model) logs nothing.
+-- A document stored before version_hash existed has none; the write that
+-- first fills it in logs only if a field readers see changed (title, url,
+-- author, update time, text), since the hash it gets is new whether or not
+-- anything changed. An index-only document keeps no text to compare, so
+-- its first fill logs a change of its text only along with one of those.
+-- A new url logs both uris (the old one is answered as lookup answers it,
+-- removed when no document has it). Times are rounded up to the next
+-- second, so a change is never dated before it happened (a client
+-- compares them with times it took itself). Dropped
+-- and made again on every open, so a newer build's definition replaces an
+-- older one; the file lock means no other process writes meanwhile.
+DROP TRIGGER IF EXISTS documents_log_insert;
+CREATE TRIGGER documents_log_insert AFTER INSERT ON documents BEGIN
+	INSERT INTO document_changes (tenant_id, source_id, document_id, uri, changed_at)
+	VALUES (new.tenant_id, new.source_id, new.id, coalesce(nullif(new.url, ''), new.id),
+		CAST(ceil(unixepoch('subsec')) AS INTEGER));
+END;
+DROP TRIGGER IF EXISTS documents_log_update;
+CREATE TRIGGER documents_log_update AFTER UPDATE ON documents
+WHEN coalesce(nullif(old.url, ''), old.id) IS NOT coalesce(nullif(new.url, ''), new.id)
+	OR old.acl IS NOT new.acl
+	OR (old.version_hash IS NOT new.version_hash AND (old.version_hash <> '' OR old.title IS NOT new.title
+		OR old.author IS NOT new.author OR old.updated_at IS NOT new.updated_at OR old.body IS NOT new.body))
+BEGIN
+	INSERT INTO document_changes (tenant_id, source_id, document_id, uri, changed_at)
+	SELECT old.tenant_id, old.source_id, old.id, coalesce(nullif(old.url, ''), old.id),
+		CAST(ceil(unixepoch('subsec')) AS INTEGER)
+	WHERE coalesce(nullif(old.url, ''), old.id) IS NOT coalesce(nullif(new.url, ''), new.id);
+	INSERT INTO document_changes (tenant_id, source_id, document_id, uri, changed_at)
+	VALUES (new.tenant_id, new.source_id, new.id, coalesce(nullif(new.url, ''), new.id),
+		CAST(ceil(unixepoch('subsec')) AS INTEGER));
+END;
+DROP TRIGGER IF EXISTS documents_log_delete;
+CREATE TRIGGER documents_log_delete AFTER DELETE ON documents BEGIN
+	INSERT INTO document_changes (tenant_id, source_id, document_id, uri, changed_at)
+	VALUES (old.tenant_id, old.source_id, old.id, coalesce(nullif(old.url, ''), old.id),
+		CAST(ceil(unixepoch('subsec')) AS INTEGER));
+END;
+
 CREATE TABLE IF NOT EXISTS quarry_meta (
 	key   TEXT PRIMARY KEY,
 	value TEXT NOT NULL
+);
+
+-- The change log's id, in every cursor (see store.ChangeCursor), and each
+-- tenant's highest entry pruned (see DB.PruneChanges).
+INSERT OR IGNORE INTO quarry_meta (key, value) VALUES ('change_log.id', lower(hex(randomblob(16))));
+CREATE TABLE IF NOT EXISTS document_changes_pruned (
+	tenant_id TEXT PRIMARY KEY,
+	seq       INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS sync_runs (

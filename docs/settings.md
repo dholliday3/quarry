@@ -36,7 +36,7 @@ Times have upper bounds too, far past any sensible value, so a huge number
 cannot overflow into a negative time: timeouts (`*_timeout_secs`) and
 `server.shutdown_grace_secs` at most 86400 (a day); cache and reader times
 (`*_ttl_secs`) and `sync.interval_secs` at most 315360000 (10 years);
-`search.log_days` at most 3650; `prune_hours` and `reconcile_hours` at
+`search.log_days` and `changes.keep_days` at most 3650; `prune_hours` and `reconcile_hours` at
 most 8760 (a year).
 A setting outside its bounds stops the server with a message naming it.
 A file containing more than one YAML document (a `---` line between two)
@@ -117,6 +117,15 @@ list only sources they can read in.
 | `search.max_limit` | `QUARRY_SEARCH_MAX_LIMIT` | `50` | The most documents one search may return (at most 200). A larger page costs more index work and stored-document checks per search. | |
 | `search.passages_per_document` | `QUARRY_SEARCH_PASSAGES_PER_DOCUMENT` | `2` | Matching passages shown per document in results (1 to 10). | |
 | `search.log_days` | `QUARRY_SEARCH_LOG_DAYS` | `0` | Keep a log of searches (query up to 1,000 bytes, who, filters, results, time) this many days. 0 keeps none and deletes any kept before. | |
+
+## changes
+
+Quarry logs every document written, given new permissions or removed, for
+`GET /v1/changes` ([API](api.md)).
+
+| Key | Variable | Default | What it does | Security |
+| --- | --- | --- | --- | --- |
+| `changes.keep_days` | `QUARRY_CHANGES_KEEP_DAYS` | `30` | Days each entry of the change log is kept (1 to 3650); older ones are deleted every hour. A client that polls less often than this misses what fell out in between: its cursor, from before entries deleted since, is answered 410 `cursor_expired`, and it should start again without one and check what it holds. | |
 
 ## assist
 

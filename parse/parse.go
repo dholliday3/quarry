@@ -103,14 +103,34 @@ func Extract(name string, data []byte) (string, error) {
 }
 
 // Normalize makes text valid UTF-8, collapses blank runs and caps its size.
+// Normalized text normalizes to itself: a cut at the cap can leave a
+// line's trailing blanks, a blank line or part of a line of spaces, so the
+// cut text is collapsed again (which only shortens it). A document
+// rewritten from its stored text thus keeps its text, and its version.
 func Normalize(text string) string {
 	// Postgres text cannot hold NUL, and it never carries meaning here.
 	text = strings.ReplaceAll(strings.ToValidUTF8(text, "\uFFFD"), "\x00", "")
+	out := collapse(text)
+	if len(out) > MaxTextBytes {
+		out = out[:MaxTextBytes]
+		for !utf8.ValidString(out) {
+			out = out[:len(out)-1]
+		}
+		out = collapse(out)
+	}
+	return out
+}
+
+// collapse trims each line's trailing blanks, drops blank lines (keeping
+// one empty line where a run of them was) and the text's leading and
+// trailing ones. A carriage return ending a line goes too, so none is left
+// before a newline for a second pass to read as a CRLF.
+func collapse(text string) string {
 	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
 	var b strings.Builder
 	blank := 0
 	for _, l := range lines {
-		l = strings.TrimRight(l, " \t")
+		l = strings.TrimRight(l, " \t\r")
 		if strings.TrimSpace(l) == "" {
 			blank++
 			continue
@@ -125,14 +145,7 @@ func Normalize(text string) string {
 		blank = 0
 		b.WriteString(l)
 	}
-	out := b.String()
-	if len(out) > MaxTextBytes {
-		out = out[:MaxTextBytes]
-		for !utf8.ValidString(out) {
-			out = out[:len(out)-1]
-		}
-	}
-	return out
+	return b.String()
 }
 
 func plain(b []byte) (string, error) {

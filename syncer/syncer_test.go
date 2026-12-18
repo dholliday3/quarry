@@ -504,3 +504,77 @@ func TestZeroWorkersMeansTheDefault(t *testing.T) {
 		t.Errorf("workers %d", r.Workers)
 	}
 }
+
+// A Fetch waiting on another's build of the same reader stops waiting when
+// its request ends; the build goes on, and its reader serves the next.
+func TestFetcherWaitRespectsTheRequest(t *testing.T) {
+	e := testenv.Engine(t)
+	ctx := context.Background()
+	var builds atomic.Int64
+	started, release := make(chan struct{}), make(chan struct{})
+	reg := connector.NewRegistry()
+	reg.Register("live", func(json.RawMessage, connector.Env) (connector.Connector, error) {
+		if builds.Add(1) == 1 {
+			close(started)
+			<-release
+		}
+		return live{id: builds.Load()}, nil
+	})
+	sec, _ := secrets.New(e.Store, "")
+	r := &syncer.Runner{Engine: e, Registry: reg, Secrets: sec}
+	src, err := e.Store.CreateSource(ctx, model.Source{TenantID: testenv.Tenant, Kind: "live", Name: "l", ContentMode: model.IndexOnly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := make(chan error, 1)
+	go func() {
+		_, err := r.Fetcher(ctx, src)
+		first <- err
+	}()
+	<-started
+	short, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancel()
+	if _, err := r.Fetcher(short, src); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("a Fetch past its deadline: %v", err)
+	}
+	close(release)
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Fetcher(ctx, src); err != nil || builds.Load() != 1 {
+		t.Errorf("after the build: %v, %d builds", err, builds.Load())
+	}
+}
+
+// A build that fails, or panics, fails the Fetches waiting on it, is not
+// kept, and is tried again by the next Fetch.
+func TestFetcherBuildFailures(t *testing.T) {
+	e := testenv.Engine(t)
+	ctx := context.Background()
+	var builds atomic.Int64
+	reg := connector.NewRegistry()
+	reg.Register("live", func(json.RawMessage, connector.Env) (connector.Connector, error) {
+		switch builds.Add(1) {
+		case 1:
+			return nil, errors.New("no token")
+		case 2:
+			panic("a connector bug")
+		}
+		return live{id: builds.Load()}, nil
+	})
+	sec, _ := secrets.New(e.Store, "")
+	r := &syncer.Runner{Engine: e, Registry: reg, Secrets: sec}
+	src, err := e.Store.CreateSource(ctx, model.Source{TenantID: testenv.Tenant, Kind: "live", Name: "l", ContentMode: model.IndexOnly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Fetcher(ctx, src); err == nil || !strings.Contains(err.Error(), "no token") {
+		t.Errorf("a failed build: %v", err)
+	}
+	if _, err := r.Fetcher(ctx, src); err == nil || !strings.Contains(err.Error(), "a connector bug") {
+		t.Errorf("a build that panicked: %v", err)
+	}
+	if _, err := r.Fetcher(ctx, src); err != nil || builds.Load() != 3 {
+		t.Errorf("the next Fetch: %v after %d builds", err, builds.Load())
+	}
+}

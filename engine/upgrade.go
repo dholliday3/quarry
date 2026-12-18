@@ -114,7 +114,7 @@ func (e *Engine) reembed(ctx context.Context, src model.Source) (int, error) {
 			if !ok {
 				continue // deleted since the listing
 			}
-			expect[id] = store.DocState{ContentHash: d.ContentHash, ACL: d.ACL}
+			expect[id] = store.DocState{ContentHash: d.ContentHash, ACL: d.ACL, VersionHash: d.VersionHash}
 			rewrite = append(rewrite, connector.Document{ExternalID: d.ExternalID, Title: d.Title, Text: d.Body,
 				URL: d.URL, Author: d.Author, UpdatedAt: d.UpdatedAt, ACL: d.ACL})
 		}

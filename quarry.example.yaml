@@ -50,6 +50,10 @@ search:
   # passages_per_document: 2
   # log_days: 0
 
+changes:
+  # Days the change log (GET /v1/changes) keeps each entry, 1 to 3650.
+  # keep_days: 30
+
 assist:
   # url: ""
   # model: ""

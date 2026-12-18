@@ -22,10 +22,31 @@ type Backend interface {
 	Documents(ctx context.Context, tenantID string, ids []string, withBody bool) (map[string]model.Document, error)
 	PassageTexts(ctx context.Context, ids []int64) (map[int64]model.Passage, error)
 	ExternalIDs(ctx context.Context, sourceID string) ([]string, error)
+	// LookupURIs finds, for each uri, the tenant's documents whose url is
+	// that uri, ordered by id, then the document whose id it is, without
+	// their bodies. A uri that matches nothing is left out. It does not
+	// check who may read them: the caller does.
+	LookupURIs(ctx context.Context, tenantID string, uris []string) (map[string][]model.Document, error)
+
+	// The change log, which triggers on documents write.
+	//
+	// Changes reads up to limit entries after the cursor, oldest first, of
+	// the listed sources (all when sources is empty), each answered from
+	// its document as it is now. A cursor it can no longer read on from
+	// (see CheckCursor) gets ErrCursorExpired.
+	Changes(ctx context.Context, tenantID string, after ChangeCursor, limit int, sources []string) (ChangePage, error)
+	// PruneChanges deletes entries recorded before the time, recording
+	// each tenant's highest entry deleted.
+	PruneChanges(ctx context.Context, before time.Time) (int64, error)
 
 	// Groups, people, partitions, secrets.
 	SetGroup(ctx context.Context, f Fence, tenantID, sourceID, group string, emails []string) error
 	GroupsOf(ctx context.Context, tenantID, email string) ([]string, error)
+	// GroupsGrantedIn returns those of the groups that the ACL of at
+	// least one of the tenant's documents in the listed sources holds,
+	// sorted: the groups that matter to a reader limited to those sources,
+	// whichever source set their members.
+	GroupsGrantedIn(ctx context.Context, tenantID string, groups, sourceIDs []string) ([]string, error)
 	SetPerson(ctx context.Context, tenantID, email, name string) error
 	SetPartition(ctx context.Context, tenantID, partition, email string) error
 	PartitionEmail(ctx context.Context, tenantID, partition string) (string, error)

@@ -88,15 +88,19 @@ func Open(ctx context.Context, url string, maxConns int32) (*Store, error) {
 func (s *Store) Close() { s.Pool.Close() }
 
 func migrate(ctx context.Context, conn *pgx.Conn) error {
-	return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", migrationLock); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, schema); err != nil {
-			return fmt.Errorf("migrate: %w", err)
-		}
-		return nil
-	})
+	return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error { return migrateIn(ctx, tx) })
+}
+
+// migrateIn brings the schema up to date in tx. Other servers may be
+// writing meanwhile: it holds the migration lock, not the tables.
+func migrateIn(ctx context.Context, tx pgx.Tx) error {
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", migrationLock); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, schema); err != nil {
+		return fmt.Errorf("migrate: %w", err)
+	}
+	return checkLog(ctx, tx)
 }
 
 // Tx runs fn in a transaction, committing if it returns nil.
@@ -199,6 +203,9 @@ CREATE INDEX IF NOT EXISTS documents_source ON documents (source_id, external_id
 -- of which sources a person can read in need not walk a source whose
 -- documents they cannot read, document by document.
 CREATE INDEX IF NOT EXISTS documents_acl ON documents USING gin (acl);
+-- What readers see of a document, digested (model.Document.VersionHash);
+-- empty until a document is next written after this column was added.
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS version_hash text NOT NULL DEFAULT '';
 
 -- Passages carry the document's tenant, source, title and ACL so a search
 -- index can filter without joins.
@@ -290,6 +297,127 @@ CREATE TABLE IF NOT EXISTS partitions (
 	email     text NOT NULL,
 	PRIMARY KEY (tenant_id, partition)
 );
+
+-- Finds documents by url for lookups; most documents have one. A hash
+-- index, because a url has no length limit and a btree entry does (about
+-- 2.7 KB): one long url would fail its document's write, and this index's
+-- creation on a database already holding one. The lookup checks the
+-- tenant and the url itself on the rows it finds.
+DROP INDEX IF EXISTS documents_url;
+CREATE INDEX IF NOT EXISTS documents_url_hash ON documents USING hash (url) WHERE url <> '';
+
+-- The change log: an entry for every document written, whose ACL changed,
+-- or removed, kept for QUARRY_CHANGES_KEEP_DAYS. An entry says only that
+-- the uri changed then: a read answers it from the document's state at the
+-- time of the read (see Store.Changes), so the log's order, which need not
+-- be the order writes committed in, never makes it report an older state.
+-- The trigger below writes it, so every write path is in it, cascades from
+-- sources and tenants included. No foreign keys: a tenant's or source's
+-- removals are logged as it goes, and a reference to it would refuse them.
+-- xid is the writing transaction, which orders reads (see
+-- store.ChangeCursor).
+--
+-- Builds before the log was released kept each entry's hash and ACL; their
+-- log is dropped and started again.
+DO $do$
+BEGIN
+	IF EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('document_changes')
+			AND attname = 'content_hash' AND NOT attisdropped) THEN
+		DROP TABLE document_changes;
+	END IF;
+END
+$do$;
+CREATE TABLE IF NOT EXISTS document_changes (
+	seq         bigserial PRIMARY KEY,
+	xid         xid8 NOT NULL DEFAULT pg_current_xact_id(),
+	tenant_id   text NOT NULL,
+	source_id   text NOT NULL,
+	document_id text NOT NULL,
+	uri         text NOT NULL,
+	changed_at  bigint NOT NULL
+);
+CREATE INDEX IF NOT EXISTS document_changes_tenant ON document_changes (tenant_id, xid, seq);
+CREATE INDEX IF NOT EXISTS document_changes_at ON document_changes (changed_at);
+-- When a document last changed under a uri, for a read's answer: the max
+-- changed_at under one (document_id, uri) is the last entry of its range.
+-- The uri is indexed by its hash, which a read checks along with the uri
+-- itself, since a uri has no length limit and a btree entry does (about
+-- 2.7 KB). It replaces an index on (document_id, changed_at), which left
+-- the read to visit every entry of the document under any uri.
+DROP INDEX IF EXISTS document_changes_document;
+CREATE INDEX IF NOT EXISTS document_changes_document_uri ON document_changes (document_id, hashtextextended(uri, 0), changed_at);
+
+-- Each tenant's highest entry pruned (see Store.PruneChanges).
+CREATE TABLE IF NOT EXISTS document_changes_pruned (
+	tenant_id text PRIMARY KEY,
+	xid       xid8 NOT NULL,
+	seq       bigint NOT NULL
+);
+
+-- The log's id, in every cursor (see store.ChangeCursor). checkLog gives
+-- it a new one when the database was restored or moved.
+INSERT INTO quarry_meta (key, value) VALUES ('change_log.id', replace(gen_random_uuid()::text, '-', ''))
+	ON CONFLICT (key) DO NOTHING;
+
+-- One row of the log per document written, unless only what readers do
+-- not see changed: version_hash covers what they see, so a document
+-- indexed anew (an upgrade's rewrite, a new embedding model) logs nothing.
+-- A document stored before version_hash existed has none; the write that
+-- first fills it in logs only if a field readers see changed (title, url,
+-- author, update time, text), since the hash it gets is new whether or not
+-- anything changed. An index-only document keeps no text to compare, so
+-- its first fill logs a change of its text only along with one of those.
+-- A new url logs both uris (the old one is answered as lookup answers it,
+-- removed when no document has it). Times are the write's own (not its
+-- transaction's start), rounded up to the next second, so a change is
+-- never dated before it happened (a client compares them with times it
+-- took itself). search_path is fixed to the schema's, so a session with
+-- another one still finds the table.
+CREATE OR REPLACE FUNCTION quarry_log_document_change() RETURNS trigger
+LANGUAGE plpgsql SET search_path FROM CURRENT AS $fn$
+DECLARE
+	at bigint := ceil(extract(epoch FROM clock_timestamp()))::bigint;
+	old_uri text;
+	new_uri text;
+	seen_changed boolean := false;
+BEGIN
+	IF TG_OP <> 'INSERT' THEN
+		old_uri := COALESCE(NULLIF(OLD.url, ''), OLD.id);
+	END IF;
+	IF TG_OP <> 'DELETE' THEN
+		new_uri := COALESCE(NULLIF(NEW.url, ''), NEW.id);
+	END IF;
+	IF TG_OP = 'DELETE' OR (TG_OP = 'UPDATE' AND old_uri IS DISTINCT FROM new_uri) THEN
+		INSERT INTO document_changes (tenant_id, source_id, document_id, uri, changed_at)
+		VALUES (OLD.tenant_id, OLD.source_id, OLD.id, old_uri, at);
+	END IF;
+	IF TG_OP = 'UPDATE' AND OLD.version_hash IS DISTINCT FROM NEW.version_hash THEN
+		IF OLD.version_hash <> '' THEN
+			seen_changed := true;
+		ELSE
+			seen_changed := OLD.title IS DISTINCT FROM NEW.title OR OLD.author IS DISTINCT FROM NEW.author
+				OR OLD.updated_at IS DISTINCT FROM NEW.updated_at OR OLD.body IS DISTINCT FROM NEW.body;
+		END IF;
+	END IF;
+	IF TG_OP = 'INSERT' OR (TG_OP = 'UPDATE' AND (old_uri IS DISTINCT FROM new_uri
+			OR seen_changed OR OLD.acl IS DISTINCT FROM NEW.acl)) THEN
+		INSERT INTO document_changes (tenant_id, source_id, document_id, uri, changed_at)
+		VALUES (NEW.tenant_id, NEW.source_id, NEW.id, new_uri, at);
+	END IF;
+	RETURN NULL;
+END
+$fn$;
+
+-- Created once; the function above is replaced in place on later starts,
+-- which takes no lock on documents.
+DO $do$
+BEGIN
+	IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'documents'::regclass AND tgname = 'documents_log_change') THEN
+		CREATE TRIGGER documents_log_change AFTER INSERT OR UPDATE OR DELETE ON documents
+			FOR EACH ROW EXECUTE FUNCTION quarry_log_document_change();
+	END IF;
+END
+$do$;
 
 -- The outbox fed a search index kept outside Postgres (Typesense), which
 -- Quarry no longer has; installs that ran it drop its tables here.

@@ -568,6 +568,24 @@ func (db *DB) GroupsOf(ctx context.Context, tenantID, email string) ([]string, e
 	if err != nil {
 		return nil, err
 	}
+	return groupRows(rows)
+}
+
+// GroupsGrantedIn returns those of the groups that the ACL of at least
+// one of the tenant's documents in the listed sources holds, sorted; see
+// store.Backend. document_acl's token index finds them.
+func (db *DB) GroupsGrantedIn(ctx context.Context, tenantID string, groups, sourceIDs []string) ([]string, error) {
+	rows, err := db.r.QueryContext(ctx, `SELECT DISTINCT g.value FROM json_each(?2) g
+		WHERE EXISTS (SELECT 1 FROM document_acl a JOIN documents d ON d.id = a.document_id
+			WHERE a.token = g.value AND d.source_id IN (SELECT value FROM json_each(?3)) AND d.tenant_id = ?1)
+		ORDER BY 1`, tenantID, list(groups), list(sourceIDs))
+	if err != nil {
+		return nil, err
+	}
+	return groupRows(rows)
+}
+
+func groupRows(rows *sql.Rows) ([]string, error) {
 	defer rows.Close()
 	var out []string
 	for rows.Next() {
