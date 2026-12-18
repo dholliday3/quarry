@@ -203,6 +203,21 @@ func (en *env) changes(token, cursor string, limit int) changeList {
 	return out
 }
 
+// changesAtLeast is changes, waiting until there are n: on Postgres a
+// change shows once every older write on the server has ended, and other
+// tests may be writing.
+func (en *env) changesAtLeast(token, cursor string, n int) changeList {
+	en.t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		p := en.changes(token, cursor, 0)
+		if len(p.Changes) >= n || time.Now().After(deadline) {
+			return p
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // describe is each change as "uri version" or "uri removed".
 func (l changeList) describe() []string {
 	out := []string{}
@@ -227,6 +242,7 @@ func TestChanges(t *testing.T) {
 	slices.Sort(seeded)
 
 	// Everything so far, in pages of one.
+	en.changesAtLeast(en.admin, "", 2)
 	p1 := en.changes(en.admin, "", 1)
 	p2 := en.changes(en.admin, p1.Cursor, 1)
 	if !p1.More || p2.More || len(p1.Changes) != 1 || len(p2.Changes) != 1 {
@@ -255,7 +271,7 @@ func TestChanges(t *testing.T) {
 	before := en.versionOf(en.public)
 	push(map[string]any{"upsert": []map[string]any{{"external_id": "onboarding", "title": "Onboarding checklist",
 		"text": "Laptop setup, payroll forms and the onboarding buddy program.", "url": onboarding, "acl": []string{"domain:acme.com"}}}})
-	p := en.changes(en.admin, cur, 0)
+	p := en.changesAtLeast(en.admin, cur, 1)
 	if after := en.versionOf(en.public); after == before || !slices.Equal(p.describe(), []string{onboarding + " " + after}) {
 		t.Errorf("an ACL change: %v (version was %s)", p.describe(), before)
 	}
@@ -266,7 +282,7 @@ func TestChanges(t *testing.T) {
 	push(map[string]any{"upsert": []map[string]any{{"external_id": "temp", "title": "Temp", "text": "temporary", "acl": []string{"public"}}}})
 	push(map[string]any{"retain": []string{"onboarding"}})
 	temp := model.DocumentID(en.wiki, "temp")
-	p = en.changes(en.admin, cur, 0)
+	p = en.changesAtLeast(en.admin, cur, 3)
 	if d := p.describe(); len(d) != 3 || d[0] != en.secret+" removed" || !strings.HasPrefix(d[1], temp+" ") || d[2] != temp+" removed" {
 		t.Errorf("a delete, an insert and a retain: %v", d)
 	}
@@ -282,16 +298,17 @@ func TestChanges(t *testing.T) {
 		t.Errorf("scoped to an empty source: %v", start.describe())
 	}
 	push(map[string]any{"upsert": []map[string]any{{"external_id": "more", "title": "More", "text": "more", "acl": []string{"public"}}}})
+	en.changesAtLeast(en.admin, cur, 1) // shown, so the scoped read below steps past it
 	afterWiki := en.changes(scoped, start.Cursor, 0)
 	if len(afterWiki.Changes) != 0 {
 		t.Errorf("scoped token saw %v", afterWiki.describe())
 	}
 	en.must(en.do("POST", "/v1/sources/"+other.ID+"/documents", en.admin, nil, map[string]any{"upsert": []map[string]any{
 		{"external_id": "x", "title": "X", "text": "x", "acl": []string{"public"}}}}), http.StatusOK, nil)
-	if p := en.changes(scoped, afterWiki.Cursor, 0); !slices.Equal(p.describe(), []string{model.DocumentID(other.ID, "x") + " " + en.versionOf(model.DocumentID(other.ID, "x"))}) {
+	if p := en.changesAtLeast(scoped, afterWiki.Cursor, 1); !slices.Equal(p.describe(), []string{model.DocumentID(other.ID, "x") + " " + en.versionOf(model.DocumentID(other.ID, "x"))}) {
 		t.Errorf("scoped token's next change: %v", p.describe())
 	}
-	if p := en.changes(en.admin, cur, 0); len(p.Changes) != 2 {
+	if p := en.changesAtLeast(en.admin, cur, 2); len(p.Changes) != 2 {
 		t.Errorf("the admin sees both sources: %v", p.describe())
 	}
 
@@ -362,7 +379,7 @@ func TestChangeLogIsPruned(t *testing.T) {
 	if !ok {
 		t.Skip("needs Postgres")
 	}
-	if p := en.changes(en.admin, "", 0); len(p.Changes) != 2 {
+	if p := en.changesAtLeast(en.admin, "", 2); len(p.Changes) != 2 {
 		t.Fatalf("before: %v", p.describe())
 	}
 	if _, err := st.Pool.Exec(context.Background(), `UPDATE document_changes SET changed_at = changed_at - 3 * 86400`); err != nil {

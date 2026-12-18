@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/dholliday3/quarry/acl"
 	"github.com/dholliday3/quarry/connector"
@@ -15,21 +16,29 @@ import (
 )
 
 // removals reads a tenant's log from the start and returns the removed
-// documents' ids, sorted.
-func removals(t *testing.T, st *store.Store, tenantID string) []string {
+// documents' ids, sorted, waiting up to a few seconds for want: changes
+// show once every older write on the server has ended, and other tests may
+// be writing.
+func removals(t *testing.T, st *store.Store, tenantID string, want []string) []string {
 	t.Helper()
-	p, err := st.Changes(context.Background(), tenantID, store.ChangeCursor{}, 500, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	out := []string{}
-	for _, c := range p.Changes {
-		if c.Removed {
-			out = append(out, c.DocumentID)
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		p, err := st.Changes(context.Background(), tenantID, store.ChangeCursor{}, 500, nil)
+		if err != nil {
+			t.Fatal(err)
 		}
+		out := []string{}
+		for _, c := range p.Changes {
+			if c.Removed {
+				out = append(out, c.DocumentID)
+			}
+		}
+		slices.Sort(out)
+		if slices.Equal(out, want) || time.Now().After(deadline) {
+			return out
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	slices.Sort(out)
-	return out
 }
 
 // Deleting a source or a tenant row removes its documents by the foreign
@@ -49,7 +58,7 @@ func TestCascadesLogRemovals(t *testing.T) {
 	if _, err := st.Pool.Exec(ctx, `DELETE FROM sources WHERE id = $1`, src.ID); err != nil {
 		t.Fatal(err)
 	}
-	if got := removals(t, st, testenv.Tenant); !slices.Equal(got, want) {
+	if got := removals(t, st, testenv.Tenant, want); !slices.Equal(got, want) {
 		t.Errorf("after deleting the source row: %v, want %v", got, want)
 	}
 
@@ -68,7 +77,7 @@ func TestCascadesLogRemovals(t *testing.T) {
 	if _, err := st.Pool.Exec(ctx, `DELETE FROM tenants WHERE id = 'gone'`); err != nil {
 		t.Fatal(err)
 	}
-	if got := removals(t, st, "gone"); !slices.Equal(got, []string{d.ID}) {
+	if got := removals(t, st, "gone", []string{d.ID}); !slices.Equal(got, []string{d.ID}) {
 		t.Errorf("after deleting the tenant row: %v", got)
 	}
 }
@@ -92,7 +101,7 @@ func TestChunkedDeleteSourceLogsEveryDocument(t *testing.T) {
 	if err := st.DeleteSource(ctx, testenv.Tenant, src.ID); err != nil {
 		t.Fatal(err)
 	}
-	if got := removals(t, st, testenv.Tenant); !slices.Equal(got, want) {
+	if got := removals(t, st, testenv.Tenant, want); !slices.Equal(got, want) {
 		t.Errorf("removed %v, want %v", got, want)
 	}
 }
@@ -129,15 +138,24 @@ func TestChangesWaitForOpenTransactions(t *testing.T) {
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
-	p, err = st.Changes(ctx, testenv.Tenant, p.Next, 10, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Now both show, the slow one first: other tests' writes may hold the
+	// log back a moment longer.
+	want := []string{slow.ID, model.DocumentID(src.ID, "fast")}
 	var got []string
-	for _, c := range p.Changes {
-		got = append(got, c.DocumentID)
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		after, err := st.Changes(ctx, testenv.Tenant, p.Next, 10, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = nil
+		for _, c := range after.Changes {
+			got = append(got, c.DocumentID)
+		}
+		if len(got) >= len(want) {
+			break
+		}
 	}
-	if want := []string{slow.ID, model.DocumentID(src.ID, "fast")}; !slices.Equal(got, want) {
+	if !slices.Equal(got, want) {
 		t.Errorf("after the commit: %v, want %v", got, want)
 	}
 }
@@ -184,9 +202,14 @@ func TestDatabaseGainsTheChangeLog(t *testing.T) {
 	if err := st.SetACL(ctx, store.Fence{}, testenv.Tenant, old.ID, []string{"user:ana@example.com"}); err != nil {
 		t.Fatal(err)
 	}
-	p, err := st.Changes(ctx, testenv.Tenant, store.ChangeCursor{}, 10, nil)
-	if err != nil || len(p.Changes) != 1 || p.Changes[0].DocumentID != old.ID {
-		t.Fatalf("after a write: %+v, %v", p, err)
+	var p store.ChangePage
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline) && len(p.Changes) == 0; time.Sleep(10 * time.Millisecond) {
+		if p, err = st.Changes(ctx, testenv.Tenant, store.ChangeCursor{}, 10, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(p.Changes) != 1 || p.Changes[0].DocumentID != old.ID {
+		t.Fatalf("after a write: %+v", p)
 	}
 	var triggers int
 	if err := st.Pool.QueryRow(ctx, `SELECT count(*) FROM pg_trigger WHERE tgrelid = 'documents'::regclass AND NOT tgisinternal`).Scan(&triggers); err != nil || triggers != 1 {

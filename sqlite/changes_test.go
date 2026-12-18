@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/dholliday3/quarry/acl"
 	"github.com/dholliday3/quarry/model"
@@ -15,21 +16,29 @@ import (
 )
 
 // removals reads a tenant's log from the start and returns the removed
-// documents' ids, sorted.
-func removals(t *testing.T, db *sqlite.DB, tenantID string) []string {
+// documents' ids, sorted, waiting up to a few seconds for want: changes
+// show once every older write on the server has ended, and other tests may
+// be writing.
+func removals(t *testing.T, db *sqlite.DB, tenantID string, want []string) []string {
 	t.Helper()
-	p, err := db.Changes(context.Background(), tenantID, store.ChangeCursor{}, 500, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	out := []string{}
-	for _, c := range p.Changes {
-		if c.Removed {
-			out = append(out, c.DocumentID)
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		p, err := db.Changes(context.Background(), tenantID, store.ChangeCursor{}, 500, nil)
+		if err != nil {
+			t.Fatal(err)
 		}
+		out := []string{}
+		for _, c := range p.Changes {
+			if c.Removed {
+				out = append(out, c.DocumentID)
+			}
+		}
+		slices.Sort(out)
+		if slices.Equal(out, want) || time.Now().After(deadline) {
+			return out
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	slices.Sort(out)
-	return out
 }
 
 // Deleting a source or a tenant row removes its documents by the foreign
@@ -49,7 +58,7 @@ func TestCascadesLogRemovals(t *testing.T) {
 	}
 	want := []string{a, b}
 	slices.Sort(want)
-	if got := removals(t, db, tenant); !slices.Equal(got, want) {
+	if got := removals(t, db, tenant, want); !slices.Equal(got, want) {
 		t.Errorf("after deleting the source row: %v, want %v", got, want)
 	}
 
@@ -68,7 +77,7 @@ func TestCascadesLogRemovals(t *testing.T) {
 	if err := db.ExecRaw(ctx, `DELETE FROM tenants WHERE id = 'gone'`); err != nil {
 		t.Fatal(err)
 	}
-	if got := removals(t, db, "gone"); !slices.Equal(got, []string{d.ID}) {
+	if got := removals(t, db, "gone", []string{d.ID}); !slices.Equal(got, []string{d.ID}) {
 		t.Errorf("after deleting the tenant row: %v", got)
 	}
 }
@@ -86,7 +95,7 @@ func TestChunkedDeleteSourceLogsEveryDocument(t *testing.T) {
 	if err := db.DeleteSource(context.Background(), tenant, src.ID); err != nil {
 		t.Fatal(err)
 	}
-	if got := removals(t, db, tenant); !slices.Equal(got, want) {
+	if got := removals(t, db, tenant, want); !slices.Equal(got, want) {
 		t.Errorf("removed %v, want %v", got, want)
 	}
 }

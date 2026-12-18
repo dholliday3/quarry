@@ -50,6 +50,26 @@ func changeLog(t testing.TB, e *engine.Engine, after store.ChangeCursor, sources
 	return nil, after
 }
 
+// settleTime bounds how long a test waits for a change to show. On
+// Postgres a change shows once every write transaction older than it has
+// ended, anywhere on the server, so tests running beside others (other
+// packages on the same server) may wait a moment.
+const settleTime = 15 * time.Second
+
+// settled reads the changes after the cursor, as changeLog does, waiting
+// until there are n of them.
+func settled(t testing.TB, e *engine.Engine, after store.ChangeCursor, n int, sources ...string) ([]store.Change, store.ChangeCursor) {
+	t.Helper()
+	deadline := time.Now().Add(settleTime)
+	for {
+		got, next := changeLog(t, e, after, sources...)
+		if len(got) >= n || time.Now().After(deadline) {
+			return got, next
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // describe writes changes as "uri version" or "uri removed", for comparing.
 func describe(cs []store.Change) []string {
 	out := []string{}
@@ -64,33 +84,45 @@ func describe(cs []store.Change) []string {
 }
 
 // expect reads the changes after *cur, checks them against want (as
-// describe writes them) and moves *cur past them.
+// describe writes them) and moves *cur past them. It waits for the
+// changes to show (see settleTime). Expecting none passes at once; a
+// change that should not have been logged then fails the next step.
 func expect(t *testing.T, e *engine.Engine, cur *store.ChangeCursor, step string, want ...string) []store.Change {
 	t.Helper()
-	got, next := changeLog(t, e, *cur)
-	*cur = next
-	if want == nil {
-		want = []string{}
-	}
-	if d := describe(got); !slices.Equal(d, want) {
-		t.Errorf("%s: changes\n  %s\nwant\n  %s", step, strings.Join(d, "\n  "), strings.Join(want, "\n  "))
-	}
-	return got
+	return expectSorted(t, e, cur, step, false, want)
 }
 
 // expectAny is expect for changes written in one statement, whose order
 // among themselves is not set.
 func expectAny(t *testing.T, e *engine.Engine, cur *store.ChangeCursor, step string, want ...string) []store.Change {
 	t.Helper()
-	got, next := changeLog(t, e, *cur)
-	*cur = next
-	d := describe(got)
-	slices.Sort(d)
-	slices.Sort(want)
-	if !slices.Equal(d, want) {
-		t.Errorf("%s: changes\n  %s\nwant\n  %s", step, strings.Join(d, "\n  "), strings.Join(want, "\n  "))
+	return expectSorted(t, e, cur, step, true, want)
+}
+
+func expectSorted(t *testing.T, e *engine.Engine, cur *store.ChangeCursor, step string, anyOrder bool, want []string) []store.Change {
+	t.Helper()
+	if want == nil {
+		want = []string{}
 	}
-	return got
+	if anyOrder {
+		slices.Sort(want)
+	}
+	deadline := time.Now().Add(settleTime)
+	for {
+		got, next := changeLog(t, e, *cur)
+		d := describe(got)
+		if anyOrder {
+			slices.Sort(d)
+		}
+		if slices.Equal(d, want) || time.Now().After(deadline) {
+			*cur = next
+			if !slices.Equal(d, want) {
+				t.Errorf("%s: changes\n  %s\nwant\n  %s", step, strings.Join(d, "\n  "), strings.Join(want, "\n  "))
+			}
+			return got
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 // version is the stored document's version.
@@ -187,7 +219,7 @@ func changeLogWritePaths(t *testing.T, e *engine.Engine) {
 
 	// Deletes, retains and the rebuild of an upgrade.
 	apply(t, e, src.ID, doc("3", "Three", "three", acl.Public), doc("4", "Four", "four", acl.Public), doc("5", "Five", "five", acl.Public))
-	cur = changeLogEnd(t, e)
+	expectAny(t, e, &cur, "three inserts", id("3")+" "+version(t, e, id("3")), id("4")+" "+version(t, e, id("4")), id("5")+" "+version(t, e, id("5")))
 	apply(t, e, src.ID, connector.Delete{ExternalID: "2"})
 	expect(t, e, &cur, "a delete", id("2")+" removed")
 	apply(t, e, src.ID, connector.RetainRange{From: "3", To: "5", Keep: []string{"3"}})
@@ -220,13 +252,6 @@ func changeLogWritePaths(t *testing.T, e *engine.Engine) {
 	}
 }
 
-// changeLogEnd is the cursor past every change so far.
-func changeLogEnd(t testing.TB, e *engine.Engine) store.ChangeCursor {
-	t.Helper()
-	_, cur := changeLog(t, e, store.ChangeCursor{})
-	return cur
-}
-
 // Pages come oldest first and end with more=false; a source filter skips
 // other sources' entries and its cursor still moves past them.
 func changeLogPaging(t *testing.T, e *engine.Engine) {
@@ -242,6 +267,7 @@ func changeLogPaging(t *testing.T, e *engine.Engine) {
 			want = append(want, model.DocumentID(b.ID, ext))
 		}
 	}
+	settled(t, e, store.ChangeCursor{}, len(want))
 	var got []string
 	var cur store.ChangeCursor
 	pages := 0
@@ -281,6 +307,7 @@ func changeLogPaging(t *testing.T, e *engine.Engine) {
 		t.Errorf("a's changes: %v", describe(only))
 	}
 	apply(t, e, b.ID, doc("9", "B9", "text", acl.Public))
+	settled(t, e, end, 1, b.ID)
 	p, err = e.Store.Changes(ctx, Tenant, end, 500, []string{a.ID})
 	if err != nil {
 		t.Fatal(err)
@@ -297,7 +324,7 @@ func changeLogPaging(t *testing.T, e *engine.Engine) {
 		t.Errorf("a's cursor did not move past b's change: %v", describe(seen))
 	}
 	apply(t, e, a.ID, doc("9", "A9", "text", acl.Public))
-	if seen, _ := changeLog(t, e, p.Next, a.ID); len(seen) != 1 || seen[0].DocumentID != model.DocumentID(a.ID, "9") {
+	if seen, _ := settled(t, e, p.Next, 1, a.ID); len(seen) != 1 || seen[0].DocumentID != model.DocumentID(a.ID, "9") {
 		t.Errorf("a's next change: %v", describe(seen))
 	}
 }
@@ -317,7 +344,7 @@ func changeLogTenants(t *testing.T, e *engine.Engine) {
 	}
 	mine := source(t, e, "docs")
 	apply(t, e, mine.ID, doc("1", "Mine", "text", acl.Public))
-	got, _ := changeLog(t, e, store.ChangeCursor{})
+	got, _ := settled(t, e, store.ChangeCursor{}, 1)
 	if len(got) != 1 || got[0].SourceID != mine.ID {
 		t.Errorf("this tenant's log: %v", describe(got))
 	}
@@ -331,10 +358,10 @@ func changeLogPrune(t *testing.T, e *engine.Engine) {
 	if n, err := e.Store.PruneChanges(ctx, time.Now().Add(-time.Hour)); err != nil || n != 0 {
 		t.Errorf("pruning before the entries: %d, %v", n, err)
 	}
-	if got, _ := changeLog(t, e, store.ChangeCursor{}); len(got) != 2 {
+	got, end := settled(t, e, store.ChangeCursor{}, 2)
+	if len(got) != 2 {
 		t.Fatalf("before pruning: %v", describe(got))
 	}
-	end := changeLogEnd(t, e)
 	if n, err := e.Store.PruneChanges(ctx, time.Now().Add(time.Hour)); err != nil || n != 2 {
 		t.Errorf("pruning after the entries: %d, %v", n, err)
 	}
@@ -343,7 +370,7 @@ func changeLogPrune(t *testing.T, e *engine.Engine) {
 	}
 	// Writing after a prune goes on from where the log was.
 	apply(t, e, src.ID, doc("3", "Three", "text", acl.Public))
-	if got, _ := changeLog(t, e, end); len(got) != 1 || got[0].DocumentID != model.DocumentID(src.ID, "3") {
+	if got, _ := settled(t, e, end, 1); len(got) != 1 || got[0].DocumentID != model.DocumentID(src.ID, "3") {
 		t.Errorf("after pruning, a reader's next change: %v", describe(got))
 	}
 }
