@@ -291,6 +291,71 @@ CREATE TABLE IF NOT EXISTS partitions (
 	PRIMARY KEY (tenant_id, partition)
 );
 
+-- Finds documents by url for lookups; most documents have one.
+CREATE INDEX IF NOT EXISTS documents_url ON documents (tenant_id, url) WHERE url <> '';
+
+-- The change log: every document written, whose ACL changed, or removed,
+-- kept for QUARRY_CHANGES_KEEP_DAYS. The trigger below writes it, so every
+-- write path is in it, cascades from sources and tenants included. No
+-- foreign keys: a tenant's or source's removals are logged as it goes, and
+-- a reference to it would refuse them. xid is the writing transaction,
+-- which orders reads (see store.ChangeCursor).
+CREATE TABLE IF NOT EXISTS document_changes (
+	seq          bigserial PRIMARY KEY,
+	xid          xid8 NOT NULL DEFAULT pg_current_xact_id(),
+	tenant_id    text NOT NULL,
+	source_id    text NOT NULL,
+	document_id  text NOT NULL,
+	uri          text NOT NULL,
+	content_hash text NOT NULL,
+	acl          text[] NOT NULL,
+	removed      boolean NOT NULL DEFAULT false,
+	changed_at   bigint NOT NULL
+);
+CREATE INDEX IF NOT EXISTS document_changes_tenant ON document_changes (tenant_id, xid, seq);
+CREATE INDEX IF NOT EXISTS document_changes_at ON document_changes (changed_at);
+
+-- One row of the log per document written, unless only what readers do
+-- not see changed (title, body, passages: a rewrite such as an upgrade's).
+-- A new url is the old uri removed, then the new one. search_path is fixed
+-- to the schema's, so a session with another one still finds the table.
+CREATE OR REPLACE FUNCTION quarry_log_document_change() RETURNS trigger
+LANGUAGE plpgsql SET search_path FROM CURRENT AS $fn$
+DECLARE
+	at bigint := floor(extract(epoch FROM now()))::bigint;
+	old_uri text;
+	new_uri text;
+BEGIN
+	IF TG_OP <> 'INSERT' THEN
+		old_uri := COALESCE(NULLIF(OLD.url, ''), OLD.id);
+	END IF;
+	IF TG_OP <> 'DELETE' THEN
+		new_uri := COALESCE(NULLIF(NEW.url, ''), NEW.id);
+	END IF;
+	IF TG_OP = 'DELETE' OR (TG_OP = 'UPDATE' AND old_uri IS DISTINCT FROM new_uri) THEN
+		INSERT INTO document_changes (tenant_id, source_id, document_id, uri, content_hash, acl, removed, changed_at)
+		VALUES (OLD.tenant_id, OLD.source_id, OLD.id, old_uri, OLD.content_hash, OLD.acl, true, at);
+	END IF;
+	IF TG_OP = 'INSERT' OR (TG_OP = 'UPDATE' AND (old_uri IS DISTINCT FROM new_uri
+			OR OLD.content_hash IS DISTINCT FROM NEW.content_hash OR OLD.acl IS DISTINCT FROM NEW.acl)) THEN
+		INSERT INTO document_changes (tenant_id, source_id, document_id, uri, content_hash, acl, removed, changed_at)
+		VALUES (NEW.tenant_id, NEW.source_id, NEW.id, new_uri, NEW.content_hash, NEW.acl, false, at);
+	END IF;
+	RETURN NULL;
+END
+$fn$;
+
+-- Created once; the function above is replaced in place on later starts,
+-- which takes no lock on documents.
+DO $do$
+BEGIN
+	IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'documents'::regclass AND tgname = 'documents_log_change') THEN
+		CREATE TRIGGER documents_log_change AFTER INSERT OR UPDATE OR DELETE ON documents
+			FOR EACH ROW EXECUTE FUNCTION quarry_log_document_change();
+	END IF;
+END
+$do$;
+
 -- The outbox fed a search index kept outside Postgres (Typesense), which
 -- Quarry no longer has; installs that ran it drop its tables here.
 DROP TABLE IF EXISTS outbox;

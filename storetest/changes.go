@@ -1,0 +1,409 @@
+package storetest
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/dholliday3/quarry/acl"
+	"github.com/dholliday3/quarry/connector"
+	"github.com/dholliday3/quarry/engine"
+	"github.com/dholliday3/quarry/model"
+	"github.com/dholliday3/quarry/store"
+)
+
+// changeTests are the change log's and lookup's checks, run by Run.
+var changeTests = []struct {
+	name string
+	fn   func(*testing.T, *engine.Engine)
+}{
+	{"ChangeLogRecordsEveryWritePath", changeLogWritePaths},
+	{"ChangeLogPagesAndScopes", changeLogPaging},
+	{"ChangeLogKeepsTenantsApart", changeLogTenants},
+	{"ChangeLogPrune", changeLogPrune},
+	{"LookupURIs", lookupURIs},
+}
+
+// changeLog reads every change after the cursor and returns them with the
+// cursor to read from next.
+func changeLog(t testing.TB, e *engine.Engine, after store.ChangeCursor, sources ...string) ([]store.Change, store.ChangeCursor) {
+	t.Helper()
+	var all []store.Change
+	for range 1000 {
+		p, err := e.Store.Changes(context.Background(), Tenant, after, 500, sources)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.Next.Max(after) != p.Next {
+			t.Fatalf("the cursor went back from %v to %v", after, p.Next)
+		}
+		all = append(all, p.Changes...)
+		after = p.Next
+		if !p.More {
+			return all, after
+		}
+	}
+	t.Fatal("the change log never ended")
+	return nil, after
+}
+
+// describe writes changes as "uri version" or "uri removed", for comparing.
+func describe(cs []store.Change) []string {
+	out := []string{}
+	for _, c := range cs {
+		if c.Removed {
+			out = append(out, c.URI+" removed")
+		} else {
+			out = append(out, c.URI+" "+c.Version())
+		}
+	}
+	return out
+}
+
+// expect reads the changes after *cur, checks them against want (as
+// describe writes them) and moves *cur past them.
+func expect(t *testing.T, e *engine.Engine, cur *store.ChangeCursor, step string, want ...string) []store.Change {
+	t.Helper()
+	got, next := changeLog(t, e, *cur)
+	*cur = next
+	if want == nil {
+		want = []string{}
+	}
+	if d := describe(got); !slices.Equal(d, want) {
+		t.Errorf("%s: changes\n  %s\nwant\n  %s", step, strings.Join(d, "\n  "), strings.Join(want, "\n  "))
+	}
+	return got
+}
+
+// expectAny is expect for changes written in one statement, whose order
+// among themselves is not set.
+func expectAny(t *testing.T, e *engine.Engine, cur *store.ChangeCursor, step string, want ...string) []store.Change {
+	t.Helper()
+	got, next := changeLog(t, e, *cur)
+	*cur = next
+	d := describe(got)
+	slices.Sort(d)
+	slices.Sort(want)
+	if !slices.Equal(d, want) {
+		t.Errorf("%s: changes\n  %s\nwant\n  %s", step, strings.Join(d, "\n  "), strings.Join(want, "\n  "))
+	}
+	return got
+}
+
+// version is the stored document's version.
+func version(t testing.TB, e *engine.Engine, docID string) string {
+	t.Helper()
+	st, err := e.Store.DocStates(context.Background(), []string{docID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, ok := st[docID]
+	if !ok {
+		t.Fatalf("document %s is not stored", docID)
+	}
+	return model.Version(s.ContentHash, s.ACL)
+}
+
+func linked(id, title, text, url string, tokens ...string) connector.Event {
+	return connector.Upsert{Doc: connector.Document{ExternalID: id, Title: title, Text: text, URL: url, ACL: tokens}}
+}
+
+// Every way a document is written, re-permissioned or removed leaves an
+// entry; writes that change nothing a reader sees leave none.
+func changeLogWritePaths(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	start := time.Now().Unix()
+	src := source(t, e, "docs")
+	id := func(ext string) string { return model.DocumentID(src.ID, ext) }
+	var cur store.ChangeCursor
+	expect(t, e, &cur, "an empty log")
+
+	// Inserts: the uri is the url, or the id without one.
+	apply(t, e, src.ID, linked("1", "Roadmap", "Next year", "https://wiki.example/1", acl.Public),
+		doc("2", "Budget", "the budget", "user:ana@example.com"))
+	got := expectAny(t, e, &cur, "insert", "https://wiki.example/1 "+version(t, e, id("1")), id("2")+" "+version(t, e, id("2")))
+	slices.SortFunc(got, func(x, y store.Change) int { return strings.Compare(x.URI, y.URI) })
+	for i, c := range got {
+		want := []string{id("2"), id("1")}[i] // doc_… sorts before https:…
+		if c.DocumentID != want || c.SourceID != src.ID || c.Removed {
+			t.Errorf("insert entry %d: %+v", i, c)
+		}
+		// A second either way: the database's clock is not this one.
+		if now := time.Now().Unix(); c.At < start-1 || c.At > now+1 {
+			t.Errorf("insert entry %d recorded at %d, not in [%d, %d]", i, c.At, start, now)
+		}
+	}
+	if len(got) == 2 && !slices.Equal(got[0].ACL, []string{"user:ana@example.com"}) {
+		t.Errorf("the entry's ACL is %v", got[0].ACL)
+	}
+
+	// The same content and ACL again: skipped by the engine; and a write
+	// that keeps the content hash and the ACL (here a title written
+	// directly, with its passages) logs nothing either.
+	apply(t, e, src.ID, linked("1", "Roadmap", "Next year", "https://wiki.example/1", acl.Public))
+	expect(t, e, &cur, "an unchanged write")
+	docs, err := e.Store.Documents(ctx, Tenant, []string{id("1")}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := docs[id("1")]
+	d.TenantID, d.Title = Tenant, "Roadmap (renamed)"
+	if err := e.Store.PutDocument(ctx, store.Fence{}, d, nil, e.Embedder.Model()); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, e, &cur, "a write of the title only")
+
+	// New content.
+	apply(t, e, src.ID, linked("1", "Roadmap", "Next year, revised", "https://wiki.example/1", acl.Public))
+	expect(t, e, &cur, "new content", "https://wiki.example/1 "+version(t, e, id("1")))
+
+	// ACL changes: the engine's SetACL event, the backend's SetACL and
+	// SetACLs, and an upsert whose ACL alone changed.
+	apply(t, e, src.ID, connector.SetACL{ExternalID: "2", ACL: []string{"user:ana@example.com", "user:bob@example.com"}})
+	expect(t, e, &cur, "a SetACL event", id("2")+" "+version(t, e, id("2")))
+	apply(t, e, src.ID, connector.SetACL{ExternalID: "2", ACL: []string{"user:bob@example.com", "user:ana@example.com"}})
+	expect(t, e, &cur, "a SetACL event that changes only the order")
+	if err := e.Store.SetACL(ctx, store.Fence{}, Tenant, id("2"), []string{acl.Public}); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, e, &cur, "SetACL", id("2")+" "+version(t, e, id("2")))
+	if bw, ok := e.Store.(store.BatchWriter); ok {
+		if _, err := bw.SetACLs(ctx, store.Fence{}, Tenant, map[string][]string{id("1"): {"domain:example.com"}, id("2"): {acl.Public}}); err != nil {
+			t.Fatal(err)
+		}
+		expect(t, e, &cur, "SetACLs (one changed)", "https://wiki.example/1 "+version(t, e, id("1")))
+	}
+	apply(t, e, src.ID, linked("1", "Roadmap", "Next year, revised", "https://wiki.example/1", acl.Public))
+	expect(t, e, &cur, "an upsert of a new ACL", "https://wiki.example/1 "+version(t, e, id("1")))
+
+	// A new url: the old uri goes first, then the new one.
+	apply(t, e, src.ID, linked("1", "Roadmap", "Next year, revised", "https://wiki.example/one", acl.Public))
+	expect(t, e, &cur, "a new url", "https://wiki.example/1 removed", "https://wiki.example/one "+version(t, e, id("1")))
+	apply(t, e, src.ID, linked("1", "Roadmap", "Next year, revised", "", acl.Public))
+	expect(t, e, &cur, "the url dropped", "https://wiki.example/one removed", id("1")+" "+version(t, e, id("1")))
+
+	// Deletes, retains and the rebuild of an upgrade.
+	apply(t, e, src.ID, doc("3", "Three", "three", acl.Public), doc("4", "Four", "four", acl.Public), doc("5", "Five", "five", acl.Public))
+	cur = changeLogEnd(t, e)
+	apply(t, e, src.ID, connector.Delete{ExternalID: "2"})
+	expect(t, e, &cur, "a delete", id("2")+" removed")
+	apply(t, e, src.ID, connector.RetainRange{From: "3", To: "5", Keep: []string{"3"}})
+	expect(t, e, &cur, "a retain", id("4")+" removed")
+	if err := e.Upgrade(ctx, Tenant); err != nil {
+		t.Fatal(err)
+	}
+	e.Embedder = &hookedEmbedder{Embedder: e.Embedder, model: e.Embedder.Model() + "-next"}
+	if err := e.Upgrade(ctx, Tenant); err != nil {
+		t.Fatal(err)
+	}
+	// The content hash covers the embedding model, so a rebuild for a new
+	// model gives each document a new version, under the same uri.
+	expectAny(t, e, &cur, "an upgrade's rebuild", id("1")+" "+version(t, e, id("1")), id("3")+" "+version(t, e, id("3")),
+		id("5")+" "+version(t, e, id("5")))
+	if err := e.Upgrade(ctx, Tenant); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, e, &cur, "an upgrade with nothing to rebuild")
+
+	// Deleting the source removes what it held.
+	if err := e.Store.DeleteSource(ctx, Tenant, src.ID); err != nil {
+		t.Fatal(err)
+	}
+	got = expectAny(t, e, &cur, "a deleted source", id("1")+" removed", id("3")+" removed", id("5")+" removed")
+	for _, c := range got {
+		if c.SourceID != src.ID || !c.Removed || c.At < start-1 {
+			t.Errorf("removal entry %+v", c)
+		}
+	}
+}
+
+// changeLogEnd is the cursor past every change so far.
+func changeLogEnd(t testing.TB, e *engine.Engine) store.ChangeCursor {
+	t.Helper()
+	_, cur := changeLog(t, e, store.ChangeCursor{})
+	return cur
+}
+
+// Pages come oldest first and end with more=false; a source filter skips
+// other sources' entries and its cursor still moves past them.
+func changeLogPaging(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	a, b := source(t, e, "a"), source(t, e, "b")
+	var want []string
+	for i := range 5 {
+		ext := fmt.Sprint(i)
+		apply(t, e, a.ID, doc(ext, "A"+ext, "text", acl.Public))
+		want = append(want, model.DocumentID(a.ID, ext))
+		if i < 3 {
+			apply(t, e, b.ID, doc(ext, "B"+ext, "text", acl.Public))
+			want = append(want, model.DocumentID(b.ID, ext))
+		}
+	}
+	var got []string
+	var cur store.ChangeCursor
+	pages := 0
+	for {
+		p, err := e.Store.Changes(ctx, Tenant, cur, 3, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pages++
+		if len(p.Changes) > 3 || (p.More && len(p.Changes) != 3) {
+			t.Fatalf("page %d: %d changes, more %v", pages, len(p.Changes), p.More)
+		}
+		for _, c := range p.Changes {
+			got = append(got, c.DocumentID)
+		}
+		cur = p.Next
+		if !p.More {
+			break
+		}
+	}
+	if !slices.Equal(got, want) || pages != 3 {
+		t.Errorf("in %d pages: %v, want %v", pages, got, want)
+	}
+	// Nothing new: no changes, and the same cursor, so polling works.
+	p, err := e.Store.Changes(ctx, Tenant, cur, 3, nil)
+	if err != nil || len(p.Changes) != 0 || p.More || p.Next != cur {
+		t.Errorf("polling with nothing new: %+v, %v (cursor was %v)", p, err, cur)
+	}
+	// A cursor round-trips as text.
+	if back, err := store.ParseChangeCursor(cur.String()); err != nil || back != cur {
+		t.Errorf("cursor %v as %q read back as %v, %v", cur, cur.String(), back, err)
+	}
+
+	// Only a's entries, and the cursor moves past b's.
+	only, end := changeLog(t, e, store.ChangeCursor{}, a.ID)
+	if len(only) != 5 || slices.ContainsFunc(only, func(c store.Change) bool { return c.SourceID != a.ID }) {
+		t.Errorf("a's changes: %v", describe(only))
+	}
+	apply(t, e, b.ID, doc("9", "B9", "text", acl.Public))
+	p, err = e.Store.Changes(ctx, Tenant, end, 500, []string{a.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Changes) != 0 {
+		t.Errorf("b's change shown when asking for a: %v", describe(p.Changes))
+	}
+	// The cursor moved past b's change: b's reader still sees it, a's
+	// never does.
+	if seen, _ := changeLog(t, e, end, b.ID); len(seen) != 1 {
+		t.Errorf("b's reader after a's cursor: %v", describe(seen))
+	}
+	if seen, _ := changeLog(t, e, p.Next, b.ID); len(seen) != 0 {
+		t.Errorf("a's cursor did not move past b's change: %v", describe(seen))
+	}
+	apply(t, e, a.ID, doc("9", "A9", "text", acl.Public))
+	if seen, _ := changeLog(t, e, p.Next, a.ID); len(seen) != 1 || seen[0].DocumentID != model.DocumentID(a.ID, "9") {
+		t.Errorf("a's next change: %v", describe(seen))
+	}
+}
+
+// Another tenant's changes are not in this tenant's log.
+func changeLogTenants(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	if err := e.Store.EnsureTenant(ctx, "other", "Other"); err != nil {
+		t.Fatal(err)
+	}
+	theirs, err := e.Store.CreateSource(ctx, model.Source{TenantID: "other", Kind: "push", Name: "docs"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Apply(ctx, store.Fence{}, "other", theirs.ID, []connector.Event{doc("1", "Theirs", "text", acl.Public)}); err != nil {
+		t.Fatal(err)
+	}
+	mine := source(t, e, "docs")
+	apply(t, e, mine.ID, doc("1", "Mine", "text", acl.Public))
+	got, _ := changeLog(t, e, store.ChangeCursor{})
+	if len(got) != 1 || got[0].SourceID != mine.ID {
+		t.Errorf("this tenant's log: %v", describe(got))
+	}
+}
+
+// Pruning removes entries recorded before the time, and only those.
+func changeLogPrune(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src := source(t, e, "docs")
+	apply(t, e, src.ID, doc("1", "One", "text", acl.Public), doc("2", "Two", "text", acl.Public))
+	if n, err := e.Store.PruneChanges(ctx, time.Now().Add(-time.Hour)); err != nil || n != 0 {
+		t.Errorf("pruning before the entries: %d, %v", n, err)
+	}
+	if got, _ := changeLog(t, e, store.ChangeCursor{}); len(got) != 2 {
+		t.Fatalf("before pruning: %v", describe(got))
+	}
+	end := changeLogEnd(t, e)
+	if n, err := e.Store.PruneChanges(ctx, time.Now().Add(time.Hour)); err != nil || n != 2 {
+		t.Errorf("pruning after the entries: %d, %v", n, err)
+	}
+	if got, _ := changeLog(t, e, store.ChangeCursor{}); len(got) != 0 {
+		t.Errorf("after pruning: %v", describe(got))
+	}
+	// Writing after a prune goes on from where the log was.
+	apply(t, e, src.ID, doc("3", "Three", "text", acl.Public))
+	if got, _ := changeLog(t, e, end); len(got) != 1 || got[0].DocumentID != model.DocumentID(src.ID, "3") {
+		t.Errorf("after pruning, a reader's next change: %v", describe(got))
+	}
+}
+
+// A uri finds documents by url, all of them in id order, then by id.
+func lookupURIs(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	a, b := source(t, e, "a"), source(t, e, "b")
+	apply(t, e, a.ID, linked("1", "Shared", "text", "https://docs.example/shared", acl.Public),
+		doc("2", "No url", "text", "user:ana@example.com"))
+	apply(t, e, b.ID, linked("1", "Shared too", "text", "https://docs.example/shared", "group:b:eng"))
+	if err := e.Store.EnsureTenant(ctx, "other", "Other"); err != nil {
+		t.Fatal(err)
+	}
+	theirs, err := e.Store.CreateSource(ctx, model.Source{TenantID: "other", Kind: "push", Name: "docs"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Apply(ctx, store.Fence{}, "other", theirs.ID, []connector.Event{
+		linked("1", "Theirs", "text", "https://docs.example/theirs", acl.Public)}); err != nil {
+		t.Fatal(err)
+	}
+	shared := []string{model.DocumentID(a.ID, "1"), model.DocumentID(b.ID, "1")}
+	slices.Sort(shared)
+	noURL := model.DocumentID(a.ID, "2")
+	got, err := e.Store.LookupURIs(ctx, Tenant, []string{"https://docs.example/shared", noURL, "https://docs.example/missing",
+		"https://docs.example/theirs", model.DocumentID(theirs.ID, "1"), shared[0]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := func(ds []model.Document) []string {
+		out := []string{}
+		for _, d := range ds {
+			out = append(out, d.ID)
+		}
+		return out
+	}
+	if g := ids(got["https://docs.example/shared"]); !slices.Equal(g, shared) {
+		t.Errorf("by url: %v, want %v", g, shared)
+	}
+	if g := ids(got[noURL]); !slices.Equal(g, []string{noURL}) {
+		t.Errorf("by id: %v", g)
+	}
+	if g := ids(got[shared[0]]); !slices.Equal(g, []string{shared[0]}) {
+		t.Errorf("by the id of a document with a url: %v", g)
+	}
+	for _, missing := range []string{"https://docs.example/missing", "https://docs.example/theirs", model.DocumentID(theirs.ID, "1")} {
+		if _, ok := got[missing]; ok {
+			t.Errorf("%s matched %v", missing, ids(got[missing]))
+		}
+	}
+	d := got[noURL][0]
+	st, err := e.Store.DocStates(ctx, []string{noURL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.SourceID != a.ID || d.ContentHash != st[noURL].ContentHash || !slices.Equal(d.ACL, []string{"user:ana@example.com"}) || d.Body != "" {
+		t.Errorf("looked up %+v", d)
+	}
+	if got, err := e.Store.LookupURIs(ctx, Tenant, []string{}); err != nil || len(got) != 0 {
+		t.Errorf("no uris: %v, %v", got, err)
+	}
+}

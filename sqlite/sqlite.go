@@ -372,6 +372,60 @@ CREATE TRIGGER IF NOT EXISTS passages_fts_delete AFTER DELETE ON passages BEGIN
 	DELETE FROM passages_fts WHERE rowid = old.id;
 END;
 
+-- Finds documents by url for lookups; most documents have one.
+CREATE INDEX IF NOT EXISTS documents_url ON documents (tenant_id, url) WHERE url <> '';
+
+-- The change log: every document written, whose ACL changed, or removed,
+-- kept for QUARRY_CHANGES_KEEP_DAYS. The trigger below writes it, so every
+-- write path is in it, cascades from sources and tenants included (they
+-- fire triggers with foreign_keys on, as Open sets). No foreign keys: a
+-- tenant's or source's removals are logged as it goes. AUTOINCREMENT: a
+-- seq is never reused, so a reader's cursor never points at a later entry.
+CREATE TABLE IF NOT EXISTS document_changes (
+	seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+	tenant_id    TEXT NOT NULL,
+	source_id    TEXT NOT NULL,
+	document_id  TEXT NOT NULL,
+	uri          TEXT NOT NULL,
+	content_hash TEXT NOT NULL,
+	acl          TEXT NOT NULL, -- JSON array, as in documents
+	removed      INTEGER NOT NULL DEFAULT 0,
+	changed_at   INTEGER NOT NULL -- Unix seconds
+);
+CREATE INDEX IF NOT EXISTS document_changes_tenant ON document_changes (tenant_id, seq);
+CREATE INDEX IF NOT EXISTS document_changes_at ON document_changes (changed_at);
+
+-- One row of the log per document written, unless only what readers do
+-- not see changed (title, body, passages: a rewrite such as an upgrade's).
+-- A new url is the old uri removed, then the new one. Dropped and made
+-- again on every open, so a newer build's definition replaces an older
+-- one; the file lock means no other process writes meanwhile.
+DROP TRIGGER IF EXISTS documents_log_insert;
+CREATE TRIGGER documents_log_insert AFTER INSERT ON documents BEGIN
+	INSERT INTO document_changes (tenant_id, source_id, document_id, uri, content_hash, acl, removed, changed_at)
+	VALUES (new.tenant_id, new.source_id, new.id, coalesce(nullif(new.url, ''), new.id), new.content_hash, new.acl, 0,
+		CAST(strftime('%s', 'now') AS INTEGER));
+END;
+DROP TRIGGER IF EXISTS documents_log_update;
+CREATE TRIGGER documents_log_update AFTER UPDATE ON documents
+WHEN coalesce(nullif(old.url, ''), old.id) IS NOT coalesce(nullif(new.url, ''), new.id)
+	OR old.content_hash IS NOT new.content_hash OR old.acl IS NOT new.acl
+BEGIN
+	INSERT INTO document_changes (tenant_id, source_id, document_id, uri, content_hash, acl, removed, changed_at)
+	SELECT old.tenant_id, old.source_id, old.id, coalesce(nullif(old.url, ''), old.id), old.content_hash, old.acl, 1,
+		CAST(strftime('%s', 'now') AS INTEGER)
+	WHERE coalesce(nullif(old.url, ''), old.id) IS NOT coalesce(nullif(new.url, ''), new.id);
+	INSERT INTO document_changes (tenant_id, source_id, document_id, uri, content_hash, acl, removed, changed_at)
+	VALUES (new.tenant_id, new.source_id, new.id, coalesce(nullif(new.url, ''), new.id), new.content_hash, new.acl, 0,
+		CAST(strftime('%s', 'now') AS INTEGER));
+END;
+DROP TRIGGER IF EXISTS documents_log_delete;
+CREATE TRIGGER documents_log_delete AFTER DELETE ON documents BEGIN
+	INSERT INTO document_changes (tenant_id, source_id, document_id, uri, content_hash, acl, removed, changed_at)
+	VALUES (old.tenant_id, old.source_id, old.id, coalesce(nullif(old.url, ''), old.id), old.content_hash, old.acl, 1,
+		CAST(strftime('%s', 'now') AS INTEGER));
+END;
+
 CREATE TABLE IF NOT EXISTS quarry_meta (
 	key   TEXT PRIMARY KEY,
 	value TEXT NOT NULL

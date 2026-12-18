@@ -35,3 +35,11 @@ func (db *DB) LimitLength(t testing.TB, n int) {
 
 // sqliteLimitLength is SQLITE_LIMIT_LENGTH.
 const sqliteLimitLength = 0
+
+// ExecRaw runs SQL on the writer's connection, with the pragmas Open set
+// (foreign keys on), outside the write path: for tests of what the schema
+// itself does, such as triggers on a cascade.
+func (db *DB) ExecRaw(ctx context.Context, query string, args ...any) error {
+	_, err := db.plain(ctx, query, args...)
+	return err
+}

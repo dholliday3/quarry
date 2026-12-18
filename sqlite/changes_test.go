@@ -1,0 +1,134 @@
+package sqlite_test
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"testing"
+
+	"github.com/dholliday3/quarry/acl"
+	"github.com/dholliday3/quarry/model"
+	"github.com/dholliday3/quarry/sqlite"
+	"github.com/dholliday3/quarry/store"
+)
+
+// removals reads a tenant's log from the start and returns the removed
+// documents' ids, sorted.
+func removals(t *testing.T, db *sqlite.DB, tenantID string) []string {
+	t.Helper()
+	p, err := db.Changes(context.Background(), tenantID, store.ChangeCursor{}, 500, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := []string{}
+	for _, c := range p.Changes {
+		if c.Removed {
+			out = append(out, c.DocumentID)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// Deleting a source or a tenant row removes its documents by the foreign
+// keys' cascades, which fire the change log's trigger (foreign keys are on
+// for every connection Open makes). recursive_triggers stays off: it only
+// matters to a trigger whose own writes fire triggers, or to REPLACE, and
+// documents are written with ON CONFLICT DO UPDATE, which fires the update
+// trigger.
+func TestCascadesLogRemovals(t *testing.T) {
+	ctx := context.Background()
+	db := open(t)
+	src := source(t, db, "s")
+	a := put(t, db, store.Fence{}, src.ID, "a", "A", "alpha", acl.Public)
+	b := put(t, db, store.Fence{}, src.ID, "b", "B", "beta", acl.Public)
+	if err := db.ExecRaw(ctx, `DELETE FROM sources WHERE id = ?`, src.ID); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{a, b}
+	slices.Sort(want)
+	if got := removals(t, db, tenant); !slices.Equal(got, want) {
+		t.Errorf("after deleting the source row: %v, want %v", got, want)
+	}
+
+	if err := db.EnsureTenant(ctx, "gone", "Gone"); err != nil {
+		t.Fatal(err)
+	}
+	theirs, err := db.CreateSource(ctx, model.Source{TenantID: "gone", Kind: "push", Name: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := model.Document{ID: model.DocumentID(theirs.ID, "x"), TenantID: "gone", SourceID: theirs.ID, ExternalID: "x",
+		Title: "X", ContentHash: "h", ACL: []string{acl.Public}}
+	if err := db.PutDocument(ctx, store.Fence{}, d, nil, "m"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.ExecRaw(ctx, `DELETE FROM tenants WHERE id = 'gone'`); err != nil {
+		t.Fatal(err)
+	}
+	if got := removals(t, db, "gone"); !slices.Equal(got, []string{d.ID}) {
+		t.Errorf("after deleting the tenant row: %v", got)
+	}
+}
+
+// DeleteSource in chunks logs every document.
+func TestChunkedDeleteSourceLogsEveryDocument(t *testing.T) {
+	sqlite.SetDeleteChunk(t, 2)
+	db := open(t)
+	src := source(t, db, "s")
+	var want []string
+	for i := range 5 {
+		want = append(want, put(t, db, store.Fence{}, src.ID, fmt.Sprint(i), "T", "text", acl.Public))
+	}
+	slices.Sort(want)
+	if err := db.DeleteSource(context.Background(), tenant, src.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := removals(t, db, tenant); !slices.Equal(got, want) {
+		t.Errorf("removed %v, want %v", got, want)
+	}
+}
+
+// A file from before the change log gains it on open, and opening again
+// changes nothing.
+func TestFileGainsTheChangeLog(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "q.db")
+	db := openAt(t, path)
+	src := source(t, db, "s")
+	old := put(t, db, store.Fence{}, src.ID, "old", "Old", "text", acl.Public)
+	db.Close()
+	raw, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`DROP TRIGGER documents_log_insert; DROP TRIGGER documents_log_update; DROP TRIGGER documents_log_delete;
+		DROP TABLE document_changes; DROP INDEX documents_url`); err != nil {
+		t.Fatal(err)
+	}
+	raw.Close()
+	for range 2 {
+		db = openAt(t, path)
+		p, err := db.Changes(ctx, tenant, store.ChangeCursor{}, 10, nil)
+		if err != nil || len(p.Changes) != 0 {
+			t.Fatalf("a new log: %+v, %v", p, err)
+		}
+		db.Close()
+	}
+	db = openAt(t, path)
+	if err := db.SetACL(ctx, store.Fence{}, tenant, old, []string{"user:ana@example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	p, err := db.Changes(ctx, tenant, store.ChangeCursor{}, 10, nil)
+	if err != nil || len(p.Changes) != 1 || p.Changes[0].DocumentID != old {
+		t.Fatalf("after a write: %+v, %v", p, err)
+	}
+	var triggers int
+	raw, _ = sql.Open("sqlite", "file:"+path)
+	defer raw.Close()
+	if err := raw.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'documents'`).Scan(&triggers); err != nil || triggers != 3 {
+		t.Errorf("%d triggers on documents, %v", triggers, err)
+	}
+}

@@ -22,6 +22,19 @@ type Backend interface {
 	Documents(ctx context.Context, tenantID string, ids []string, withBody bool) (map[string]model.Document, error)
 	PassageTexts(ctx context.Context, ids []int64) (map[int64]model.Passage, error)
 	ExternalIDs(ctx context.Context, sourceID string) ([]string, error)
+	// LookupURIs finds, for each uri, the tenant's documents whose url is
+	// that uri, ordered by id, then the document whose id it is, without
+	// their bodies. A uri that matches nothing is left out. It does not
+	// check who may read them: the caller does.
+	LookupURIs(ctx context.Context, tenantID string, uris []string) (map[string][]model.Document, error)
+
+	// The change log, which triggers on documents write.
+	//
+	// Changes reads up to limit entries after the cursor, oldest first, of
+	// the listed sources (all when sources is empty).
+	Changes(ctx context.Context, tenantID string, after ChangeCursor, limit int, sources []string) (ChangePage, error)
+	// PruneChanges deletes entries recorded before the time.
+	PruneChanges(ctx context.Context, before time.Time) (int64, error)
 
 	// Groups, people, partitions, secrets.
 	SetGroup(ctx context.Context, f Fence, tenantID, sourceID, group string, emails []string) error
