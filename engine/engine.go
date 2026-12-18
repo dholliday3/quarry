@@ -383,9 +383,11 @@ func (e *Engine) upsertExpecting(ctx context.Context, f store.Fence, src model.S
 		doc.VersionHash = versionHash(doc, text)
 		if old, ok := expect[doc.ID]; ok && old.VersionHash == "" {
 			// A rewrite keeps a document stored before it had a version
-			// hash without one: filling it in would change its version
-			// (and log a change) though readers see nothing new. Its next
-			// write from the source fills it in.
+			// hash without one: filling it in would change the version
+			// lookup reports though readers see nothing new (the change
+			// log would not record it: a first fill logs only when a field
+			// readers see changed). Its next write from the source fills
+			// it in.
 			doc.VersionHash = ""
 		}
 		preps = append(preps, prepared{doc: doc})

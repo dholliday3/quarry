@@ -362,18 +362,24 @@ INSERT INTO quarry_meta (key, value) VALUES ('change_log.id', replace(gen_random
 -- One row of the log per document written, unless only what readers do
 -- not see changed: version_hash covers what they see, so a document
 -- indexed anew (an upgrade's rewrite, a new embedding model) logs nothing.
--- A new url logs both uris: the old one reads as removed. Times are the
--- write's own (not its transaction's start), rounded up to the next
--- second, so a change is never dated before it happened (a client compares
--- them with times it took itself). search_path is
--- fixed to the schema's, so a session with another one still finds the
--- table.
+-- A document stored before version_hash existed has none; the write that
+-- first fills it in logs only if a field readers see changed (title, url,
+-- author, update time, text), since the hash it gets is new whether or not
+-- anything changed. An index-only document keeps no text to compare, so
+-- its first fill logs a change of its text only along with one of those.
+-- A new url logs both uris (the old one is answered as lookup answers it,
+-- removed when no document has it). Times are the write's own (not its
+-- transaction's start), rounded up to the next second, so a change is
+-- never dated before it happened (a client compares them with times it
+-- took itself). search_path is fixed to the schema's, so a session with
+-- another one still finds the table.
 CREATE OR REPLACE FUNCTION quarry_log_document_change() RETURNS trigger
 LANGUAGE plpgsql SET search_path FROM CURRENT AS $fn$
 DECLARE
 	at bigint := ceil(extract(epoch FROM clock_timestamp()))::bigint;
 	old_uri text;
 	new_uri text;
+	seen_changed boolean := false;
 BEGIN
 	IF TG_OP <> 'INSERT' THEN
 		old_uri := COALESCE(NULLIF(OLD.url, ''), OLD.id);
@@ -385,8 +391,16 @@ BEGIN
 		INSERT INTO document_changes (tenant_id, source_id, document_id, uri, changed_at)
 		VALUES (OLD.tenant_id, OLD.source_id, OLD.id, old_uri, at);
 	END IF;
+	IF TG_OP = 'UPDATE' AND OLD.version_hash IS DISTINCT FROM NEW.version_hash THEN
+		IF OLD.version_hash <> '' THEN
+			seen_changed := true;
+		ELSE
+			seen_changed := OLD.title IS DISTINCT FROM NEW.title OR OLD.author IS DISTINCT FROM NEW.author
+				OR OLD.updated_at IS DISTINCT FROM NEW.updated_at OR OLD.body IS DISTINCT FROM NEW.body;
+		END IF;
+	END IF;
 	IF TG_OP = 'INSERT' OR (TG_OP = 'UPDATE' AND (old_uri IS DISTINCT FROM new_uri
-			OR OLD.version_hash IS DISTINCT FROM NEW.version_hash OR OLD.acl IS DISTINCT FROM NEW.acl)) THEN
+			OR seen_changed OR OLD.acl IS DISTINCT FROM NEW.acl)) THEN
 		INSERT INTO document_changes (tenant_id, source_id, document_id, uri, changed_at)
 		VALUES (NEW.tenant_id, NEW.source_id, NEW.id, new_uri, at);
 	END IF;

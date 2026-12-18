@@ -28,6 +28,7 @@ var changeTests = []struct {
 	{"ChangeLogAnswersFromTheDocumentNow", changeLogAnswersNow},
 	{"ChangeLogAnswersAURIAsLookupDoes", changeLogAnswersAsLookup},
 	{"ChangeLogBeforeVersionHashes", changeLogBeforeVersionHashes},
+	{"ChangeLogFillsVersionHashesQuietly", changeLogFillsVersionHashes},
 	{"ChangeLogTimesAreNeverEarly", changeLogTimes},
 	{"ChangeLogCursorsExpire", changeLogCursorsExpire},
 	{"GroupsGrantedIn", groupsGrantedIn},
@@ -779,4 +780,62 @@ func changeLogAnswersAsLookup(t *testing.T, e *engine.Engine) {
 	expect(t, e, &end, "a document without a url", two+" "+version(t, e, two))
 	apply(t, e, a.ID, linked("2", "Two", "two", "https://docs.example/two", acl.Public))
 	expect(t, e, &end, "its new url", two+" "+version(t, e, two), "https://docs.example/two "+version(t, e, two))
+}
+
+// The write that first fills in a version hash logs a change only if a
+// field readers see changed: the hash is new either way. An index-only
+// document keeps no text, so a change of its text alone goes unseen then.
+func changeLogFillsVersionHashes(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src := source(t, e, "docs")
+	put := func(d model.Document) {
+		t.Helper()
+		if err := e.Store.PutDocument(ctx, store.Fence{}, d, nil, e.Embedder.Model()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// As stored before version hashes: one with its text (full), one
+	// without (index-only).
+	full := model.Document{ID: model.DocumentID(src.ID, "full"), TenantID: Tenant, SourceID: src.ID, ExternalID: "full",
+		Title: "Full", Body: "the text", UpdatedAt: 100, ContentHash: "h1", ACL: []string{acl.Public}}
+	bare := full
+	bare.ID, bare.ExternalID, bare.Title, bare.Body = model.DocumentID(src.ID, "bare"), "bare", "Bare", ""
+	put(full)
+	put(bare)
+	var cur store.ChangeCursor
+	expectAny(t, e, &cur, "stored without version hashes", full.ID+" "+model.Version("", full.ACL), bare.ID+" "+model.Version("", bare.ACL))
+
+	// Indexed anew: a new content hash, the same fields; the hash filled
+	// in. Nothing logged.
+	full.ContentHash, full.VersionHash = "h2", "v-full"
+	bare.ContentHash, bare.VersionHash = "h2", "v-bare"
+	put(full)
+	put(bare)
+	expect(t, e, &cur, "version hashes filled in")
+
+	// From then on, a new version hash is a change.
+	full.ContentHash, full.VersionHash = "h3", "v-full-2"
+	put(full)
+	expect(t, e, &cur, "a new version hash", full.ID+" "+version(t, e, full.ID))
+
+	// Filled in along with new text, or a new update time: logged.
+	for _, tc := range []struct {
+		name   string
+		change func(*model.Document)
+	}{
+		{"new text", func(d *model.Document) { d.Body = "new text" }},
+		{"a new title", func(d *model.Document) { d.Title = "Renamed" }},
+		{"a new author", func(d *model.Document) { d.Author = "ann@example.com" }},
+		{"a new update time", func(d *model.Document) { d.UpdatedAt = 200 }},
+	} {
+		d := full
+		d.ExternalID = "legacy " + tc.name
+		d.ID, d.VersionHash, d.ContentHash = model.DocumentID(src.ID, d.ExternalID), "", "h1"
+		put(d)
+		expect(t, e, &cur, tc.name+": stored", d.ID+" "+version(t, e, d.ID))
+		tc.change(&d)
+		d.VersionHash, d.ContentHash = "v", "h2"
+		put(d)
+		expect(t, e, &cur, tc.name+": filled in", d.ID+" "+version(t, e, d.ID))
+	}
 }

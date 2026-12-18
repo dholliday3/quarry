@@ -432,9 +432,15 @@ CREATE INDEX IF NOT EXISTS document_changes_document_uri ON document_changes (do
 -- One row of the log per document written, unless only what readers do
 -- not see changed: version_hash covers what they see, so a document
 -- indexed anew (an upgrade's rewrite, a new embedding model) logs nothing.
--- A new url logs both uris: the old one reads as removed. Times are
--- rounded up to the next second, so a change is never dated before it
--- happened (a client compares them with times it took itself). Dropped
+-- A document stored before version_hash existed has none; the write that
+-- first fills it in logs only if a field readers see changed (title, url,
+-- author, update time, text), since the hash it gets is new whether or not
+-- anything changed. An index-only document keeps no text to compare, so
+-- its first fill logs a change of its text only along with one of those.
+-- A new url logs both uris (the old one is answered as lookup answers it,
+-- removed when no document has it). Times are rounded up to the next
+-- second, so a change is never dated before it happened (a client
+-- compares them with times it took itself). Dropped
 -- and made again on every open, so a newer build's definition replaces an
 -- older one; the file lock means no other process writes meanwhile.
 DROP TRIGGER IF EXISTS documents_log_insert;
@@ -446,7 +452,9 @@ END;
 DROP TRIGGER IF EXISTS documents_log_update;
 CREATE TRIGGER documents_log_update AFTER UPDATE ON documents
 WHEN coalesce(nullif(old.url, ''), old.id) IS NOT coalesce(nullif(new.url, ''), new.id)
-	OR old.version_hash IS NOT new.version_hash OR old.acl IS NOT new.acl
+	OR old.acl IS NOT new.acl
+	OR (old.version_hash IS NOT new.version_hash AND (old.version_hash <> '' OR old.title IS NOT new.title
+		OR old.author IS NOT new.author OR old.updated_at IS NOT new.updated_at OR old.body IS NOT new.body))
 BEGIN
 	INSERT INTO document_changes (tenant_id, source_id, document_id, uri, changed_at)
 	SELECT old.tenant_id, old.source_id, old.id, coalesce(nullif(old.url, ''), old.id),
