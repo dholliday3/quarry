@@ -170,17 +170,28 @@ func writeChanges(w http.ResponseWriter, page store.ChangePage) error {
 
 // myACL is GET /v1/me/acl: the ACL tokens the caller's person holds, the
 // list search filters with, sorted. A token limited to some sources sees
-// only the groups those sources say the person is in: which groups other
-// sources hold, and who is in them, is outside what it may read.
+// the person's groups that some document of those sources is shared with:
+// the groups search and lookup grant it access through, whichever source
+// set their members (often an identity source, such as google_groups for
+// Drive's documents, outside the scope). Groups no document in its scope
+// names are outside what it may read.
 func (s *server) myACL(w http.ResponseWriter, r *http.Request, c *caller) error {
 	tokens := slices.Clone(c.principal.Tokens)
 	if scope := c.principal.Sources; len(scope) > 0 && c.principal.Email != "" {
-		tokens = slices.DeleteFunc(tokens, acl.IsGroup)
-		groups, err := s.Engine.Store.GroupsOfIn(r.Context(), c.tenant, c.principal.Email, scope)
-		if err != nil {
-			return err
+		var groups []string
+		for _, t := range tokens {
+			if acl.IsGroup(t) {
+				groups = append(groups, t)
+			}
 		}
-		tokens = append(tokens, groups...)
+		tokens = slices.DeleteFunc(tokens, acl.IsGroup)
+		if len(groups) > 0 {
+			granted, err := s.Engine.Store.GroupsGrantedIn(r.Context(), c.tenant, groups, scope)
+			if err != nil {
+				return err
+			}
+			tokens = append(tokens, granted...)
+		}
 	}
 	slices.Sort(tokens)
 	writeJSON(w, http.StatusOK, map[string]any{"tokens": slices.Compact(tokens)})

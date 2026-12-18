@@ -38,11 +38,13 @@ func (s *Store) GroupsOf(ctx context.Context, tenantID, email string) ([]string,
 	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
 
-// GroupsOfIn returns the group tokens a person belongs to by what the
-// listed sources say.
-func (s *Store) GroupsOfIn(ctx context.Context, tenantID, email string, sourceIDs []string) ([]string, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT DISTINCT grp FROM group_members WHERE tenant_id = $1 AND email = $2
-		AND source_id = ANY($3) ORDER BY grp`, tenantID, acl.NormalizeEmail(email), sourceIDs)
+// GroupsGrantedIn returns those of the groups that the ACL of at least
+// one of the tenant's documents in the listed sources holds, sorted. The
+// documents_acl index finds them, one probe per group.
+func (s *Store) GroupsGrantedIn(ctx context.Context, tenantID string, groups, sourceIDs []string) ([]string, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT DISTINCT g COLLATE "C" FROM unnest($2::text[]) AS g
+		WHERE EXISTS (SELECT 1 FROM documents d WHERE d.acl @> ARRAY[g] AND d.source_id = ANY($3) AND d.tenant_id = $1)
+		ORDER BY 1`, tenantID, groups, sourceIDs)
 	if err != nil {
 		return nil, err
 	}

@@ -29,7 +29,7 @@ var changeTests = []struct {
 	{"ChangeLogBeforeVersionHashes", changeLogBeforeVersionHashes},
 	{"ChangeLogTimesAreNeverEarly", changeLogTimes},
 	{"ChangeLogCursorsExpire", changeLogCursorsExpire},
-	{"GroupsOfIn", groupsOfIn},
+	{"GroupsGrantedIn", groupsGrantedIn},
 	{"LookupURIs", lookupURIs},
 }
 
@@ -648,32 +648,48 @@ func changeLogCursorsExpire(t *testing.T, e *engine.Engine) {
 	}
 }
 
-// GroupsOfIn counts only what the listed sources say about a person.
-func groupsOfIn(t *testing.T, e *engine.Engine) {
+// GroupsGrantedIn keeps the groups some document of the listed sources is
+// shared with, whichever source set their members: an identity source
+// outside the list (as google_groups is for Drive) counts.
+func groupsGrantedIn(t *testing.T, e *engine.Engine) {
 	ctx := context.Background()
-	a, b, c := source(t, e, "a"), source(t, e, "b"), source(t, e, "c")
-	for _, g := range []struct {
-		src   string
-		group string
-	}{{a.ID, "group:a:eng"}, {b.ID, "group:b:execs"}, {b.ID, "group:shared:all"}, {c.ID, "group:shared:all"}} {
-		if err := e.Store.SetGroup(ctx, store.Fence{}, Tenant, g.src, g.group, []string{"Ann@Acme.com"}); err != nil {
+	idp, drive, wiki := source(t, e, "idp"), source(t, e, "drive"), source(t, e, "wiki")
+	for _, g := range []string{"group:idp:eng", "group:idp:sales", "group:idp:unused"} {
+		if err := e.Store.SetGroup(ctx, store.Fence{}, Tenant, idp.ID, g, []string{"Ann@Acme.com"}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := e.Store.SetGroup(ctx, store.Fence{}, Tenant, a.ID, "group:a:other", []string{"bob@acme.com"}); err != nil {
+	apply(t, e, drive.ID, doc("1", "Plan", "text", "group:idp:eng", "user:bob@acme.com"),
+		doc("2", "Notes", "text", "group:idp:eng"))
+	apply(t, e, wiki.ID, doc("1", "Deals", "text", "group:idp:sales"))
+	// Another tenant's document is no grant here.
+	if err := e.Store.EnsureTenant(ctx, "other", "Other"); err != nil {
 		t.Fatal(err)
+	}
+	theirs, err := e.Store.CreateSource(ctx, model.Source{TenantID: "other", Kind: "push", Name: "idp"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Apply(ctx, store.Fence{}, "other", theirs.ID, []connector.Event{doc("1", "Theirs", "text", "group:idp:unused")}); err != nil {
+		t.Fatal(err)
+	}
+	held, err := e.Store.GroupsOf(ctx, Tenant, "ann@acme.com")
+	if err != nil || len(held) != 3 {
+		t.Fatalf("ann's groups: %v, %v", held, err)
 	}
 	for _, tc := range []struct {
 		sources []string
 		want    []string
 	}{
-		{[]string{a.ID}, []string{"group:a:eng"}},
-		{[]string{b.ID}, []string{"group:b:execs", "group:shared:all"}},
-		{[]string{a.ID, c.ID}, []string{"group:a:eng", "group:shared:all"}},
+		{[]string{drive.ID}, []string{"group:idp:eng"}},
+		{[]string{wiki.ID}, []string{"group:idp:sales"}},
+		{[]string{drive.ID, wiki.ID}, []string{"group:idp:eng", "group:idp:sales"}},
+		{[]string{idp.ID}, nil}, // the identity source holds no documents
+		{[]string{theirs.ID}, nil},
 		{[]string{"src_none"}, nil},
 		{nil, nil},
 	} {
-		got, err := e.Store.GroupsOfIn(ctx, Tenant, "ann@acme.com", tc.sources)
+		got, err := e.Store.GroupsGrantedIn(ctx, Tenant, held, tc.sources)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -683,7 +699,7 @@ func groupsOfIn(t *testing.T, e *engine.Engine) {
 			}
 		}
 	}
-	if all, err := e.Store.GroupsOf(ctx, Tenant, "ann@acme.com"); err != nil || len(all) != 3 {
-		t.Errorf("from every source: %v, %v", all, err)
+	if got, err := e.Store.GroupsGrantedIn(ctx, Tenant, nil, []string{drive.ID}); err != nil || len(got) != 0 {
+		t.Errorf("no groups: %v, %v", got, err)
 	}
 }
