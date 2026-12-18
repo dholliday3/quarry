@@ -31,9 +31,12 @@ type Backend interface {
 	// The change log, which triggers on documents write.
 	//
 	// Changes reads up to limit entries after the cursor, oldest first, of
-	// the listed sources (all when sources is empty).
+	// the listed sources (all when sources is empty), each answered from
+	// its document as it is now. A cursor it can no longer read on from
+	// (see CheckCursor) gets ErrCursorExpired.
 	Changes(ctx context.Context, tenantID string, after ChangeCursor, limit int, sources []string) (ChangePage, error)
-	// PruneChanges deletes entries recorded before the time.
+	// PruneChanges deletes entries recorded before the time, recording
+	// each tenant's highest entry deleted.
 	PruneChanges(ctx context.Context, before time.Time) (int64, error)
 
 	// Groups, people, partitions, secrets.
