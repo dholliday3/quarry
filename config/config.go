@@ -468,7 +468,7 @@ func (c *Config) validate() error {
 		return fmt.Errorf("%s must be 1 or more", name("assist.concurrency"))
 	}
 	for _, k := range []string{"embeddings.concurrency", "embeddings.hash_dims", "search.default_limit", "search.max_limit",
-		"search.passages_per_document", "assist.rewrite_timeout_secs", "assist.pick_timeout_secs", "assist.max_candidates",
+		"search.passages_per_document", "changes.keep_days", "assist.rewrite_timeout_secs", "assist.pick_timeout_secs", "assist.max_candidates",
 		"rerank.timeout_secs", "limits.max_query_bytes", "limits.max_filter_values", "fetch.reader_ttl_secs",
 		"parse.max_file_bytes", "parse.max_text_bytes", "parse.pdf_timeout_secs", "connectors.http_timeout_secs"} {
 		s, _ := Lookup(k)
@@ -495,6 +495,7 @@ func (c *Config) validate() error {
 		{"fetch.reader_ttl_secs", tenYears, "10 years"},
 		{"sync.interval_secs", tenYears, "10 years"},
 		{"search.log_days", 10 * 365, "10 years"},
+		{"changes.keep_days", 10 * 365, "10 years"},
 		{"connectors.github.prune_hours", 24 * 365, "a year"},
 		{"connectors.github.reconcile_hours", 24 * 365, "a year"},
 		{"connectors.google_drive.prune_hours", 24 * 365, "a year"},

@@ -82,6 +82,9 @@ type Deps struct {
 	// SearchLogDays keeps a log of searches this many days, when the store
 	// keeps one; 0 keeps none.
 	SearchLogDays int
+	// ChangesKeepDays keeps the change log (GET /v1/changes) this many
+	// days (changes.keep_days); 0 means DefaultChangesKeepDays.
+	ChangesKeepDays int
 	// Context bounds work the API starts in the background, such as a sync
 	// an admin asks for; the server cancels it when shutdown starts. Once
 	// it is done, a request cancelled under way is answered 503 rather
@@ -179,6 +182,13 @@ func New(d Deps) *Server {
 			purgeSearchLog(a, d.Log)
 		}
 	}
+	keep := d.ChangesKeepDays
+	if keep <= 0 {
+		keep = DefaultChangesKeepDays
+	}
+	if s.work.start() {
+		go s.pruneChanges(time.Duration(keep)*24*time.Hour, changesPruneEvery)
+	}
 	mux := http.NewServeMux()
 
 	all := []model.TokenKind{model.Admin, model.Service, model.User}
@@ -202,6 +212,9 @@ func New(d Deps) *Server {
 	s.route(mux, "GET /v1/sources/{id}/runs", admin, s.sourceRuns)
 	s.route(mux, "GET /v1/status", admin, s.status)
 	s.route(mux, "GET /v1/search-log", admin, s.listSearchLog)
+	s.route(mux, "POST /v1/lookup", all, s.lookup)
+	s.routeAsNobody(mux, "GET /v1/changes", []model.TokenKind{model.Admin, model.Service}, s.changes)
+	s.route(mux, "GET /v1/me/acl", all, s.myACL)
 	s.route(mux, "PUT /v1/principals/{email}", admin, s.putPrincipal)
 	s.route(mux, "GET /v1/tokens", admin, s.listTokens)
 	s.route(mux, "POST /v1/tokens", admin, s.createToken)
@@ -308,8 +321,18 @@ func (s *server) route(mux *http.ServeMux, pattern string, kinds []model.TokenKi
 }
 
 func (s *server) routeWith(mux *http.ServeMux, pattern string, kinds []model.TokenKind, maxBody int64, timeout time.Duration, h handlerFunc) {
+	s.handle(mux, pattern, kinds, maxBody, timeout, true, h)
+}
+
+// routeAsNobody is route for a route that acts for nobody: it does not
+// read X-Quarry-Principal (see authenticateAs).
+func (s *server) routeAsNobody(mux *http.ServeMux, pattern string, kinds []model.TokenKind, h handlerFunc) {
+	s.handle(mux, pattern, kinds, s.MaxBody, defaultTimeout, false, h)
+}
+
+func (s *server) handle(mux *http.ServeMux, pattern string, kinds []model.TokenKind, maxBody int64, timeout time.Duration, asPerson bool, h handlerFunc) {
 	mux.Handle(pattern, s.limit(maxBody, timeout, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		c, err := s.authenticate(r)
+		c, err := s.authenticateAs(r, asPerson)
 		if err == nil {
 			err = allow(c, kinds)
 		}

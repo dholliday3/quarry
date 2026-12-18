@@ -32,7 +32,12 @@ func bearer(r *http.Request) string {
 
 // authenticate resolves the bearer token and the person the request acts
 // for.
-func (s *server) authenticate(r *http.Request) (*caller, error) {
+func (s *server) authenticate(r *http.Request) (*caller, error) { return s.authenticateAs(r, true) }
+
+// authenticateAs is authenticate; without asPerson, the request acts for
+// nobody and X-Quarry-Principal is not read, for routes that answer the
+// same whoever asks (a token's source scope still applies).
+func (s *server) authenticateAs(r *http.Request, asPerson bool) (*caller, error) {
 	secret := bearer(r)
 	if secret == "" {
 		return nil, errUnauthorized
@@ -48,6 +53,12 @@ func (s *server) authenticate(r *http.Request) (*caller, error) {
 		return nil, rateLimited("rate_limited", "requests", wait)
 	}
 	c := &caller{token: tok, tenant: tok.TenantID, kind: tok.Kind, principal: acl.Anonymous()}
+	if tok.Kind == model.Service || tok.Kind == model.User {
+		c.principal.Sources = tok.Sources
+	}
+	if !asPerson {
+		return c, nil
+	}
 	named := strings.TrimSpace(r.Header.Get(PrincipalHeader))
 	var email string
 	switch tok.Kind {
@@ -69,12 +80,11 @@ func (s *server) authenticate(r *http.Request) (*caller, error) {
 		return nil, errUnauthorized
 	}
 	if email != "" {
+		scope := c.principal.Sources
 		if c.principal, err = s.Engine.Principal(r.Context(), tok.TenantID, email); err != nil {
 			return nil, err
 		}
-	}
-	if tok.Kind == model.Service || tok.Kind == model.User {
-		c.principal.Sources = tok.Sources
+		c.principal.Sources = scope
 	}
 	return c, nil
 }

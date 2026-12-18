@@ -60,6 +60,14 @@ start after this release also builds an index of document ACLs
 speeds up listing the sources a person can read in; on a large database
 writes wait while it builds.
 
+The change log (`GET /v1/changes`) starts empty on an existing database:
+documents written before the upgrade appear once they next change. The
+first start that has it also builds an index of document urls
+(`documents_url`), for `POST /v1/lookup`; on a large database writes wait
+while it builds, as above. Older servers still running write to the log
+too (the triggers live in the database), so a rolling upgrade loses no
+entries; on Postgres the log needs Postgres 13 or later.
+
 ## Admin token
 
 `QUARRY_ADMIN_TOKEN` is imported as an admin token, labelled

@@ -397,7 +397,7 @@ func serve(ctx context.Context, stop context.CancelFunc, args []string) error {
 	defer cancelReqs()
 	lim := a.cfg.Limits
 	h := api.New(api.Deps{Engine: a.engine, Runner: a.runner, Secrets: a.secrets, Log: a.log, Tenant: a.cfg.Server.Tenant,
-		SearchLogDays: a.cfg.Search.LogDays, Context: bg, MaxBody: int64(lim.MaxBodyBytes),
+		SearchLogDays: a.cfg.Search.LogDays, ChangesKeepDays: a.cfg.Changes.KeepDays, Context: bg, MaxBody: int64(lim.MaxBodyBytes),
 		RequestsPerMinute: lim.RequestsPerMinute, AssistRequestsPerMinute: a.cfg.Assist.RequestsPerMinute,
 		ListAllSources: a.cfg.Access.ListAllSources,
 		Limits:         api.Limits{MaxQueryBytes: lim.MaxQueryBytes, MaxFilterValues: lim.MaxFilterValues, SearchBodyBytes: int64(lim.SearchBodyBytes)}})
