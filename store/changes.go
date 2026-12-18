@@ -16,25 +16,40 @@ import (
 	"github.com/dholliday3/quarry/model"
 )
 
-// Change is one entry of the change log, as a read answers it: a uri whose
-// document was written, given a new ACL or removed. Triggers on documents
-// write the log, so every write path is in it, cascades included. An entry
-// records only that the uri changed; a read reports the document's state at
-// the time of the read, so a later write never shows under an earlier
-// entry as an older state (it also has an entry of its own, later on).
+// Change is one entry of the change log, as a read answers it: a uri one
+// of whose documents was written, given a new ACL or removed. Triggers on
+// documents write the log, so every write path is in it, cascades
+// included. An entry records only that the uri changed; a read reports the
+// uri's state at the time of the read, so a later write never shows under
+// an earlier entry as an older state (it also has an entry of its own,
+// later on).
+//
+// A uri's state is that of the document lookup answers it with (see
+// Backend.LookupURIs): the first, by id, whose url is the uri, else the
+// one whose id it is; among the documents of the sources read (all of the
+// tenant's when the read names none), so a uri shared with a source out
+// of scope never shows that source's document. Lookup also keeps to the
+// documents its person may read; the log has no person, so where the
+// first document is one the person may not read, the two answer from
+// different documents.
 type Change struct {
+	// SourceID and DocumentID are the entry's: the document whose write
+	// logged it, which need not be the one answering for the uri now.
 	SourceID   string
 	DocumentID string
 	// URI is the document's url, or its id when it has none, as it was
 	// when the entry was written.
 	URI string
-	// Removed: the document is gone, or now has another uri.
+	// Removed: no document has the uri now.
 	Removed bool
-	// VersionHash and ACL are the document's now, when not removed.
+	// VersionHash and ACL are those of the document answering for the
+	// uri now, when not removed.
 	VersionHash string
 	ACL         []string
-	// At is when Quarry last recorded a change to the document under this
-	// uri, in Unix seconds: the time of the state reported.
+	// At is when Quarry last recorded a change to the uri's state, in Unix
+	// seconds: the later of the entry's own time and the last entry of the
+	// answering document (the entry's document, when removed) under the
+	// uri.
 	At int64
 }
 
@@ -346,9 +361,10 @@ func (s *Store) Changes(ctx context.Context, tenantID string, after ChangeCursor
 			return ChangePage{}, err
 		}
 	}
-	// Entries in log order, each answered from its document now. The
-	// output's transaction column is named tx, so ORDER BY xid is the
-	// table's column and the (tenant_id, xid, seq) index serves it.
+	// Entries in log order, each answered from its uri now, by lookup's
+	// rule (see Change), among the sources read. The output's transaction
+	// column is named tx, so ORDER BY xid is the table's column and the
+	// (tenant_id, xid, seq) index serves it.
 	rows, err := s.Pool.Query(ctx, `
 		WITH page AS (
 			SELECT xid, seq, source_id, document_id, uri, changed_at
@@ -358,12 +374,23 @@ func (s *Store) Changes(ctx context.Context, tenantID string, after ChangeCursor
 			ORDER BY xid, seq LIMIT $6
 		)
 		SELECT p.xid::text::bigint AS tx, p.seq, p.source_id, p.document_id, p.uri,
-			d.id IS NULL OR COALESCE(NULLIF(d.url, ''), d.id) <> p.uri AS removed,
-			COALESCE(d.version_hash, ''), COALESCE(d.acl, '{}'),
-			COALESCE((SELECT max(c.changed_at) FROM document_changes c
-				WHERE c.document_id = p.document_id AND hashtextextended(c.uri, 0) = hashtextextended(p.uri, 0)
-				  AND c.uri = p.uri), p.changed_at) AS at
-		FROM page p LEFT JOIN documents d ON d.id = p.document_id AND d.tenant_id = $1
+			a.id IS NULL AS removed, COALESCE(a.version_hash, ''), COALESCE(a.acl, '{}'),
+			GREATEST(p.changed_at, (SELECT max(c.changed_at) FROM document_changes c
+				WHERE c.document_id = COALESCE(a.id, p.document_id)
+				  AND hashtextextended(c.uri, 0) = hashtextextended(p.uri, 0) AND c.uri = p.uri)) AS at
+		FROM page p
+		LEFT JOIN LATERAL (
+			SELECT m.id, m.version_hash, m.acl FROM (
+				(SELECT d.id, d.version_hash, d.acl, 0 AS rank FROM documents d
+				 WHERE d.url = p.uri AND d.url <> '' AND d.tenant_id = $1
+				   AND (cardinality($5::text[]) = 0 OR d.source_id = ANY($5))
+				 ORDER BY d.id COLLATE "C" LIMIT 1)
+				UNION ALL
+				SELECT d.id, d.version_hash, d.acl, 1 FROM documents d
+				WHERE d.id = p.uri AND d.tenant_id = $1
+				  AND (cardinality($5::text[]) = 0 OR d.source_id = ANY($5))
+			) m ORDER BY m.rank LIMIT 1
+		) a ON true
 		ORDER BY p.xid, p.seq`, tenantID, strconv.FormatInt(after.TX, 10), after.Seq, strconv.FormatInt(horizon, 10), sources, limit+1)
 	if err != nil {
 		return ChangePage{}, err

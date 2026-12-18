@@ -26,6 +26,7 @@ var changeTests = []struct {
 	{"ChangeLogKeepsTenantsApart", changeLogTenants},
 	{"ChangeLogPrune", changeLogPrune},
 	{"ChangeLogAnswersFromTheDocumentNow", changeLogAnswersNow},
+	{"ChangeLogAnswersAURIAsLookupDoes", changeLogAnswersAsLookup},
 	{"ChangeLogBeforeVersionHashes", changeLogBeforeVersionHashes},
 	{"ChangeLogTimesAreNeverEarly", changeLogTimes},
 	{"ChangeLogCursorsExpire", changeLogCursorsExpire},
@@ -702,4 +703,80 @@ func groupsGrantedIn(t *testing.T, e *engine.Engine) {
 	if got, err := e.Store.GroupsGrantedIn(ctx, Tenant, nil, []string{drive.ID}); err != nil || len(got) != 0 {
 		t.Errorf("no groups: %v, %v", got, err)
 	}
+}
+
+// A uri several documents share is answered as lookup answers it: from
+// the first document by id whose url it is, else the one whose id it is,
+// and removed only when none has it; among the sources read, so a scoped
+// read never shows another source's document.
+func changeLogAnswersAsLookup(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	const shared = "https://docs.example/shared"
+	a, b := source(t, e, "a"), source(t, e, "b")
+	apply(t, e, a.ID, linked("1", "A", "from a", shared, acl.Public))
+	apply(t, e, b.ID, linked("1", "B", "from b", shared, "group:b:eng"))
+	ids := map[string]string{a.ID: model.DocumentID(a.ID, "1"), b.ID: model.DocumentID(b.ID, "1")}
+	// first is the source whose document lookup answers with; second, the
+	// other.
+	first, second := a.ID, b.ID
+	if ids[b.ID] < ids[a.ID] {
+		first, second = b.ID, a.ID
+	}
+	lookedUp := func() string {
+		t.Helper()
+		got, err := e.Store.LookupURIs(ctx, Tenant, []string{shared})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got[shared]) == 0 {
+			return shared + " removed"
+		}
+		d := got[shared][0]
+		return shared + " " + model.Version(d.VersionHash, d.ACL)
+	}
+	if want := shared + " " + version(t, e, ids[first]); lookedUp() != want {
+		t.Fatalf("lookup: %s, want %s", lookedUp(), want)
+	}
+	// Each entry, whichever document wrote it, is the first document now.
+	all, end := settled(t, e, store.ChangeCursor{}, 1)
+	if d := describe(all); !slices.Equal(d, []string{lookedUp()}) {
+		t.Errorf("both written: %v, want %v", d, lookedUp())
+	}
+	var after store.ChangeCursor
+	for i := range 2 {
+		p, err := e.Store.Changes(ctx, Tenant, after, 1, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d := describe(p.Changes); !slices.Equal(d, []string{lookedUp()}) {
+			t.Errorf("entry %d alone: %v, want %v", i, d, lookedUp())
+		}
+		after = p.Next
+	}
+	// A scoped read answers from its own sources' documents only.
+	if got, _ := changeLog(t, e, store.ChangeCursor{}, second); !slices.Equal(describe(got), []string{shared + " " + version(t, e, ids[second])}) {
+		t.Errorf("scoped to the second: %v, want %s", describe(got), version(t, e, ids[second]))
+	}
+	// The first document gone: the uri is the second's now, not removed.
+	apply(t, e, first, connector.Delete{ExternalID: "1"})
+	expect(t, e, &end, "the first document deleted", shared+" "+version(t, e, ids[second]))
+	if got, _ := changeLog(t, e, store.ChangeCursor{}); !slices.Equal(describe(got), []string{lookedUp()}) {
+		t.Errorf("from the start: %v, want %v", describe(got), lookedUp())
+	}
+	// Scoped to the first source, whose document is gone, the uri is
+	// removed, though another source's document still has it.
+	if got, _ := changeLog(t, e, store.ChangeCursor{}, first); !slices.Equal(describe(got), []string{shared + " removed"}) {
+		t.Errorf("scoped to the first: %v", describe(got))
+	}
+	// The last one gone: removed.
+	apply(t, e, second, connector.Delete{ExternalID: "1"})
+	expect(t, e, &end, "both deleted", shared+" removed")
+
+	// A document that gains a url is still found by its id, as lookup
+	// finds it: its old uri is not removed.
+	apply(t, e, a.ID, doc("2", "Two", "two", acl.Public))
+	two := model.DocumentID(a.ID, "2")
+	expect(t, e, &end, "a document without a url", two+" "+version(t, e, two))
+	apply(t, e, a.ID, linked("2", "Two", "two", "https://docs.example/two", acl.Public))
+	expect(t, e, &end, "its new url", two+" "+version(t, e, two), "https://docs.example/two "+version(t, e, two))
 }

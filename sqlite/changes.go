@@ -80,7 +80,8 @@ func (db *DB) Changes(ctx context.Context, tenantID string, after store.ChangeCu
 			return store.ChangePage{}, err
 		}
 	}
-	// Entries in log order, each answered from its document now.
+	// Entries in log order, each answered from its uri now, by lookup's
+	// rule (see store.Change), among the sources read.
 	rows, err := db.r.QueryContext(ctx, `
 		WITH page AS (
 			SELECT seq, source_id, document_id, uri, changed_at
@@ -88,13 +89,20 @@ func (db *DB) Changes(ctx context.Context, tenantID string, after store.ChangeCu
 			WHERE tenant_id = ?1 AND seq > ?2 AND seq <= ?3
 			  AND (json_array_length(?4) = 0 OR source_id IN (SELECT value FROM json_each(?4)))
 			ORDER BY seq LIMIT ?5
+		), answered AS (
+			SELECT p.*, coalesce(
+				(SELECT d.id FROM documents d WHERE d.tenant_id = ?1 AND d.url = p.uri AND d.url <> ''
+					AND (json_array_length(?4) = 0 OR d.source_id IN (SELECT value FROM json_each(?4)))
+					ORDER BY d.id LIMIT 1),
+				(SELECT d.id FROM documents d WHERE d.id = p.uri AND +d.tenant_id = ?1
+					AND (json_array_length(?4) = 0 OR d.source_id IN (SELECT value FROM json_each(?4))))) AS answer
+			FROM page p
 		)
 		SELECT p.seq, p.source_id, p.document_id, p.uri,
-			d.id IS NULL OR coalesce(nullif(d.url, ''), d.id) <> p.uri,
-			coalesce(d.version_hash, ''), coalesce(d.acl, '[]'),
-			coalesce((SELECT max(c.changed_at) FROM document_changes c
-				WHERE c.document_id = p.document_id AND c.uri = p.uri), p.changed_at)
-		FROM page p LEFT JOIN documents d ON d.id = p.document_id AND d.tenant_id = ?1
+			d.id IS NULL, coalesce(d.version_hash, ''), coalesce(d.acl, '[]'),
+			max(p.changed_at, coalesce((SELECT max(c.changed_at) FROM document_changes c
+				WHERE c.document_id = coalesce(d.id, p.document_id) AND c.uri = p.uri), 0))
+		FROM answered p LEFT JOIN documents d ON d.id = p.answer
 		ORDER BY p.seq`, tenantID, after.Seq, horizon, list(sources), limit+1)
 	if err != nil {
 		return store.ChangePage{}, err
