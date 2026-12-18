@@ -180,3 +180,14 @@ func MayDefineGroup(src Source, group string) bool {
 	}
 	return ns == src.Name
 }
+
+// Version names a document's state as readers see it: its content hash and
+// who may read it. It changes when either does, and not when only the ACL's
+// order does. The lookup and change routes both report it, so a client can
+// compare what it holds with either.
+func Version(contentHash string, acl []string) string {
+	sorted := slices.Clone(acl)
+	slices.Sort(sorted)
+	sum := sha256.Sum256([]byte(contentHash + "\x1f" + strings.Join(sorted, "\x1f")))
+	return hex.EncodeToString(sum[:])[:32]
+}
