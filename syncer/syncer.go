@@ -43,6 +43,7 @@ type Runner struct {
 
 	// Live readers by source id, kept for fetchTTL.
 	fetchMu  sync.Mutex
+	building map[string]*sync.Mutex // per-source build locks, under fetchMu
 	fetchers map[string]cachedFetcher
 }
 
@@ -107,11 +108,26 @@ func (r *Runner) Fetcher(ctx context.Context, src model.Source) (connector.Fetch
 	}
 	digest := sha256.Sum256(append([]byte(src.Kind+"\x00"), cfg...))
 	now := time.Now()
+	if f, ok := r.cachedFetcher(src.ID, digest, now); ok {
+		return f, nil
+	}
+	// One build per source at a time: concurrent first Fetches wait for
+	// the build under way and share its reader rather than each building
+	// one. Other sources aren't held up.
 	r.fetchMu.Lock()
-	cached, ok := r.fetchers[src.ID]
+	if r.building == nil {
+		r.building = map[string]*sync.Mutex{}
+	}
+	b := r.building[src.ID]
+	if b == nil {
+		b = &sync.Mutex{}
+		r.building[src.ID] = b
+	}
 	r.fetchMu.Unlock()
-	if ok && cached.config == digest && now.Before(cached.expires) {
-		return cached.f, nil
+	b.Lock()
+	defer b.Unlock()
+	if f, ok := r.cachedFetcher(src.ID, digest, now); ok {
+		return f, nil
 	}
 	c, err := r.build(src, cfg)
 	if err != nil {
@@ -138,6 +154,18 @@ func (r *Runner) Fetcher(ctx context.Context, src model.Source) (connector.Fetch
 	}
 	r.fetchers[src.ID] = cachedFetcher{f: f, config: digest, expires: now.Add(ttl)}
 	return f, nil
+}
+
+// cachedFetcher returns the source's kept reader if it was built from
+// this config and hasn't expired.
+func (r *Runner) cachedFetcher(id string, digest [32]byte, now time.Time) (connector.Fetcher, bool) {
+	r.fetchMu.Lock()
+	defer r.fetchMu.Unlock()
+	c, ok := r.fetchers[id]
+	if ok && c.config == digest && now.Before(c.expires) {
+		return c.f, true
+	}
+	return nil, false
 }
 
 // Report says what one run did.
