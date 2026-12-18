@@ -7,12 +7,15 @@ package syncer
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"sync"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 
 	"github.com/dholliday3/quarry/connector"
 	"github.com/dholliday3/quarry/engine"
@@ -41,10 +44,11 @@ type Runner struct {
 	mu      sync.Mutex
 	running map[string]bool
 
-	// Live readers by source id, kept for fetchTTL.
+	// Live readers by source id, kept for fetchTTL, and the builds under
+	// way, by source id and config digest.
 	fetchMu  sync.Mutex
-	building map[string]*sync.Mutex // per-source build locks, under fetchMu
 	fetchers map[string]cachedFetcher
+	building singleflight.Group
 }
 
 // fetchTTL is how long a source's live reader serves Fetches before it is
@@ -107,25 +111,38 @@ func (r *Runner) Fetcher(ctx context.Context, src model.Source) (connector.Fetch
 		return nil, err
 	}
 	digest := sha256.Sum256(append([]byte(src.Kind+"\x00"), cfg...))
-	now := time.Now()
-	if f, ok := r.cachedFetcher(src.ID, digest, now); ok {
+	if f, ok := r.cachedFetcher(src.ID, digest, time.Now()); ok {
 		return f, nil
 	}
-	// One build per source at a time: concurrent first Fetches wait for
-	// the build under way and share its reader rather than each building
-	// one. Other sources aren't held up.
-	r.fetchMu.Lock()
-	if r.building == nil {
-		r.building = map[string]*sync.Mutex{}
+	// One build per source and config at a time: concurrent first Fetches
+	// share the build under way rather than each building a reader. Other
+	// sources aren't held up, a Fetch whose request ends stops waiting
+	// (the build goes on, and its reader is kept for the next), and a
+	// finished build leaves nothing behind but its reader.
+	ch := r.building.DoChan(src.ID+"\x00"+hex.EncodeToString(digest[:]), func() (any, error) {
+		return r.buildFetcher(src, cfg, digest)
+	})
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.(connector.Fetcher), nil
 	}
-	b := r.building[src.ID]
-	if b == nil {
-		b = &sync.Mutex{}
-		r.building[src.ID] = b
-	}
-	r.fetchMu.Unlock()
-	b.Lock()
-	defer b.Unlock()
+}
+
+// buildFetcher builds a source's live reader and keeps it. It runs in a
+// goroutine of its own (see Fetcher), so a connector that panics while
+// being built fails the Fetches waiting on it rather than the server.
+func (r *Runner) buildFetcher(src model.Source, cfg json.RawMessage, digest [32]byte) (f connector.Fetcher, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			f, err = nil, fmt.Errorf("building the %s connector failed: %v", src.Kind, p)
+		}
+	}()
+	now := time.Now()
 	if f, ok := r.cachedFetcher(src.ID, digest, now); ok {
 		return f, nil
 	}
