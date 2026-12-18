@@ -3,7 +3,9 @@ package sqlite_test
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -195,5 +197,87 @@ func TestFileGainsVersionHashes(t *testing.T) {
 			t.Fatalf("after adding the column: %+v, %v", docs, err)
 		}
 		db.Close()
+	}
+}
+
+// A file restored from an older copy keeps its log's id but gives out its
+// seqs again, to other entries. A cursor from the newer file is answered
+// expired: at once (past every seq the copy gave out), and once the log
+// has grown past it again (its place holds another entry); never read on
+// past the entries written since the restore.
+func TestRestoredFileExpiresNewerCursors(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "quarry.db")
+	db, err := sqlite.Open(ctx, path, sqlite.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureTenant(ctx, tenant, "Test"); err != nil {
+		t.Fatal(err)
+	}
+	src := source(t, db, "s")
+	put(t, db, store.Fence{}, src.ID, "a", "A", "alpha", acl.Public)
+	// A copy of the file as it is now, taken while it is closed.
+	db.Close()
+	backup := filepath.Join(dir, "backup")
+	if err := os.Mkdir(backup, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	copyFiles(t, dir, backup)
+	if db, err = sqlite.Open(ctx, path, sqlite.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	put(t, db, store.Fence{}, src.ID, "b", "B", "beta", acl.Public)
+	put(t, db, store.Fence{}, src.ID, "c", "C", "gamma", acl.Public)
+	p, err := db.Changes(ctx, tenant, store.ChangeCursor{}, 500, nil)
+	if err != nil || len(p.Changes) != 3 {
+		t.Fatalf("before the restore: %+v, %v", p, err)
+	}
+	newer := p.Next
+	db.Close()
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		os.Remove(path + suffix)
+	}
+	copyFiles(t, backup, dir)
+	db = openAt(t, path)
+	if _, err := db.Changes(ctx, tenant, newer, 500, nil); !errors.Is(err, store.ErrCursorExpired) {
+		t.Errorf("a cursor past the restored log: %v, want expired", err)
+	}
+	// The restored log gives the newer file's seqs out again.
+	for _, ext := range []string{"d", "e", "f"} {
+		put(t, db, store.Fence{}, src.ID, ext, ext, ext, acl.Public)
+	}
+	if _, err := db.Changes(ctx, tenant, newer, 500, nil); !errors.Is(err, store.ErrCursorExpired) {
+		t.Errorf("a cursor whose place holds another entry now: %v, want expired", err)
+	}
+	all, err := db.Changes(ctx, tenant, store.ChangeCursor{}, 500, nil)
+	if err != nil || len(all.Changes) != 4 || all.Next.Log != newer.Log {
+		t.Fatalf("from the start: %+v, %v", all, err)
+	}
+	// Cursors of the restored log read on.
+	if p, err := db.Changes(ctx, tenant, all.Next, 500, nil); err != nil || len(p.Changes) != 0 {
+		t.Errorf("at the end of the restored log: %+v, %v", p, err)
+	}
+}
+
+// copyFiles copies the files of one directory into another.
+func copyFiles(t *testing.T, from, to string) {
+	t.Helper()
+	entries, err := os.ReadDir(from)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if !e.Type().IsRegular() {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(from, e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(to, e.Name()), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

@@ -52,15 +52,33 @@ func (db *DB) Changes(ctx context.Context, tenantID string, after store.ChangeCu
 	}
 	// The last entry written when the read begins: every entry up to it is
 	// committed, so a later read sees them all. Read first, so the entries
-	// it vouches for are visible to the read that follows.
-	var horizon int64
-	var log string
-	if err := db.r.QueryRowContext(ctx, `SELECT coalesce(max(seq), 0),
-		coalesce((SELECT value FROM quarry_meta WHERE key = ?), '') FROM document_changes`, store.MetaChangeLogID).Scan(&horizon, &log); err != nil {
+	// it vouches for are visible to the read that follows. With it, in the
+	// same read: the highest seq ever given out (AUTOINCREMENT keeps it in
+	// sqlite_sequence) and the entry at the cursor's place, which a cursor
+	// is checked against (see store.CheckPlace): a file restored from an
+	// older copy gives out seqs again, to other entries.
+	var horizon, lastSeq int64
+	var last, log string
+	var held *string
+	if err := db.r.QueryRowContext(ctx, `SELECT coalesce(m.seq, 0), coalesce(m.document_id, ''),
+			coalesce((SELECT value FROM quarry_meta WHERE key = ?1), ''),
+			coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'document_changes'), 0),
+			(SELECT document_id FROM document_changes WHERE seq = ?2)
+		FROM (SELECT 1) LEFT JOIN (SELECT seq, document_id FROM document_changes ORDER BY seq DESC LIMIT 1) m`,
+		store.MetaChangeLogID, after.Seq).Scan(&horizon, &last, &log, &lastSeq, &held); err != nil {
 		return store.ChangePage{}, err
 	}
 	if log == "" {
 		return store.ChangePage{}, errors.New("changes: the database has no change log id")
+	}
+	if after.Log == log {
+		var at *store.LoggedEntry
+		if held != nil {
+			at = &store.LoggedEntry{DocumentID: *held}
+		}
+		if err := store.CheckPlace(after, lastSeq, at); err != nil {
+			return store.ChangePage{}, err
+		}
 	}
 	// Entries in log order, each answered from its document now.
 	rows, err := db.r.QueryContext(ctx, `
@@ -97,7 +115,7 @@ func (db *DB) Changes(ctx context.Context, tenantID string, after store.ChangeCu
 			return store.ChangePage{}, err
 		}
 		out = append(out, c)
-		cursors = append(cursors, store.ChangeCursor{Seq: seq})
+		cursors = append(cursors, store.ChangeCursor{Seq: seq, Mark: store.EntryMark(c.DocumentID)})
 	}
 	if err := rows.Err(); err != nil {
 		return store.ChangePage{}, err
@@ -113,9 +131,21 @@ func (db *DB) Changes(ctx context.Context, tenantID string, after store.ChangeCu
 	if err := store.CheckCursor(after, log, pruned); err != nil {
 		return store.ChangePage{}, err
 	}
-	// Entries up to horizon are all committed: the next read starts past
-	// them, skipped ones included.
-	return store.PageOf(out, cursors, limit, after, store.ChangeCursor{Log: log, Seq: horizon}), nil
+	// Entries up to horizon are all committed: a read limited to some
+	// sources moves past the others' entries, if it passed any, so the
+	// next read need not pass them again.
+	end := store.ChangeCursor{Log: log, Seq: horizon}
+	if horizon > 0 {
+		end.Mark = store.EntryMark(last)
+	}
+	skipped := len(sources) > 0 && len(out) > 0
+	if len(sources) > 0 && len(out) == 0 {
+		if err := db.r.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM document_changes WHERE tenant_id = ? AND seq > ? AND seq <= ?)`,
+			tenantID, after.Seq, horizon).Scan(&skipped); err != nil {
+			return store.ChangePage{}, err
+		}
+	}
+	return store.PageOf(out, cursors, limit, after, end, skipped), nil
 }
 
 // PruneChanges deletes change log entries recorded before the time, a

@@ -15,3 +15,8 @@ func SetDeleteChunk(n int) func() {
 	deleteChunk = n
 	return func() { deleteChunk = old }
 }
+
+// ClusterFingerprint is clusterFingerprint, for a test.
+func ClusterFingerprint(ctx context.Context, tx pgx.Tx) (string, error) {
+	return clusterFingerprint(ctx, tx)
+}

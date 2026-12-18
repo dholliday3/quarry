@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -534,5 +535,186 @@ func TestMigrationBesideWritesKeepsTheLog(t *testing.T) {
 	}
 	if zeroed != 0 {
 		t.Errorf("%d entries were put before the rest", zeroed)
+	}
+}
+
+// changesOf reads a tenant's log from the cursor, waiting up to a few
+// seconds for n entries (see removals).
+func changesOf(t *testing.T, st *store.Store, after store.ChangeCursor, n int) store.ChangePage {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		p, err := st.Changes(context.Background(), testenv.Tenant, after, 500, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(p.Changes) >= n || time.Now().After(deadline) {
+			return p
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// A database whose cluster fingerprint changed (restored into another
+// cluster or database, or onto a new timeline) starts its log over: a new
+// id, so every cursor into it expires, with its entries kept.
+func TestMovedDatabaseStartsTheLogOver(t *testing.T) {
+	ctx := context.Background()
+	url := testdb.URL(t)
+	st, err := store.Open(ctx, url, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.EnsureTenant(ctx, testenv.Tenant, "Test"); err != nil {
+		t.Fatal(err)
+	}
+	src, err := st.CreateSource(ctx, model.Source{TenantID: testenv.Tenant, Kind: "push", Name: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutDocument(ctx, store.Fence{}, document(src.ID, "a"), nil, "m"); err != nil {
+		t.Fatal(err)
+	}
+	before := changesOf(t, st, store.ChangeCursor{}, 1)
+	var recorded string
+	if err := st.Pool.QueryRow(ctx, `SELECT value FROM quarry_meta WHERE key = $1`, store.MetaCluster).Scan(&recorded); err != nil {
+		t.Fatalf("no fingerprint recorded: %v", err)
+	}
+	if !strings.Contains(recorded, "database=") || strings.Contains(recorded, "database=;") {
+		t.Fatalf("fingerprint %q", recorded)
+	}
+	st.Close()
+	// Reopened as it is: the same log.
+	if st, err = store.Open(ctx, url, 2); err != nil {
+		t.Fatal(err)
+	}
+	if p := changesOf(t, st, before.Next, 0); p.Next.Log != before.Next.Log {
+		t.Fatalf("the log started over on a plain restart")
+	}
+	// As if this were another cluster's copy.
+	if _, err := st.Pool.Exec(ctx, `UPDATE quarry_meta SET value = regexp_replace(value, 'database=[0-9]+', 'database=1')
+		WHERE key = $1`, store.MetaCluster); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	if st, err = store.Open(ctx, url, 2); err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.Changes(ctx, testenv.Tenant, before.Next, 10, nil); !errors.Is(err, store.ErrCursorExpired) {
+		t.Errorf("a cursor of the log before the move: %v", err)
+	}
+	after := changesOf(t, st, store.ChangeCursor{}, 1)
+	if after.Next.Log == before.Next.Log || len(after.Changes) != 1 {
+		t.Errorf("after the move: %+v", after)
+	}
+	var now string
+	if err := st.Pool.QueryRow(ctx, `SELECT value FROM quarry_meta WHERE key = $1`, store.MetaCluster).Scan(&now); err != nil || now != recorded {
+		t.Errorf("fingerprint now %q, %v; want %q", now, err, recorded)
+	}
+}
+
+// An older copy restored over the same database keeps the log's id and
+// gives its sequence numbers out again. A cursor from the newer copy is
+// answered expired: at once, past every number given out, and once the
+// log has grown past it again, by the other entry at its place.
+func TestOlderCopyExpiresNewerCursors(t *testing.T) {
+	ctx := context.Background()
+	url := testdb.URL(t)
+	st, err := store.Open(ctx, url, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.EnsureTenant(ctx, testenv.Tenant, "Test"); err != nil {
+		t.Fatal(err)
+	}
+	src, err := st.CreateSource(ctx, model.Source{TenantID: testenv.Tenant, Kind: "push", Name: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ext := range []string{"a", "b", "c"} {
+		if err := st.PutDocument(ctx, store.Fence{}, document(src.ID, ext), nil, "m"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A page of two: the cursor is at an entry.
+	var page store.ChangePage
+	changesOf(t, st, store.ChangeCursor{}, 3)
+	if page, err = st.Changes(ctx, testenv.Tenant, store.ChangeCursor{}, 2, nil); err != nil || !page.More || page.Next.Mark == "" {
+		t.Fatalf("a page of two: %+v, %v", page, err)
+	}
+	newer := page.Next
+	// The older copy: the first entry, and the sequence where it stood.
+	if _, err := st.Pool.Exec(ctx, `DELETE FROM documents WHERE id <> $1`, model.DocumentID(src.ID, "a")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Pool.Exec(ctx, `DELETE FROM document_changes WHERE seq > (SELECT min(seq) FROM document_changes)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Pool.Exec(ctx, `SELECT setval(pg_get_serial_sequence('document_changes', 'seq'), (SELECT max(seq) FROM document_changes))`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Changes(ctx, testenv.Tenant, newer, 10, nil); !errors.Is(err, store.ErrCursorExpired) {
+		t.Errorf("a cursor past the older copy's log: %v", err)
+	}
+	for _, ext := range []string{"d", "e", "f"} {
+		if err := st.PutDocument(ctx, store.Fence{}, document(src.ID, ext), nil, "m"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	changesOf(t, st, store.ChangeCursor{}, 4)
+	if _, err := st.Changes(ctx, testenv.Tenant, newer, 10, nil); !errors.Is(err, store.ErrCursorExpired) {
+		t.Errorf("a cursor whose place holds another entry now: %v", err)
+	}
+}
+
+// Where the pg_control functions may not be executed, the fingerprint is
+// the database's oid alone, and the start goes on.
+func TestFingerprintWithoutControlFunctions(t *testing.T) {
+	ctx := context.Background()
+	url := testdb.URL(t)
+	conn, err := pgx.Connect(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	var super bool
+	if err := conn.QueryRow(ctx, `SELECT rolsuper FROM pg_roles WHERE rolname = current_user`).Scan(&super); err != nil {
+		t.Fatal(err)
+	}
+	full := func(tx pgx.Tx) string {
+		fp, err := store.ClusterFingerprint(ctx, tx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fp
+	}
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if fp := full(tx); strings.Contains(fp, "=;") || strings.HasSuffix(fp, "=") {
+		t.Errorf("a part missing as %v: %q", map[bool]string{true: "superuser", false: "this user"}[super], fp)
+	}
+	if !super {
+		t.Skip("taking the pg_control functions away needs a superuser")
+	}
+	// All undone with the transaction.
+	b := make([]byte, 4)
+	rand.Read(b)
+	role := "quarry_probe_" + hex.EncodeToString(b)
+	for _, q := range []string{`CREATE ROLE ` + role,
+		`REVOKE EXECUTE ON FUNCTION pg_control_system() FROM PUBLIC`,
+		`REVOKE EXECUTE ON FUNCTION pg_control_checkpoint() FROM PUBLIC`,
+		`SET LOCAL ROLE ` + role} {
+		if _, err := tx.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fp := full(tx)
+	if !strings.HasPrefix(fp, "system=;timeline=;database=") || strings.HasSuffix(fp, "database=") {
+		t.Errorf("without the pg_control functions: %q", fp)
 	}
 }

@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
@@ -55,9 +57,17 @@ func (c Change) Version() string { return model.Version(c.VersionHash, c.ACL) }
 // its log was written under transaction ids it has not reached, as after a
 // dump and restore). A cursor of another log has expired. The zero cursor
 // has none, and is good in any log.
+//
+// Mark fingerprints the entry at Seq (EntryMark of its document), when the
+// cursor is at an entry. A log replaced by an older copy of itself, as
+// when a backup is restored over the database, keeps its id and gives out
+// its sequence numbers again, to other entries: a cursor whose place now
+// holds another entry, or lies past every number the log has given out,
+// has expired (see CheckPlace).
 type ChangeCursor struct {
 	Log     string
 	TX, Seq int64
+	Mark    string
 }
 
 // Less orders places in one log.
@@ -75,20 +85,59 @@ func (c ChangeCursor) Max(o ChangeCursor) ChangeCursor {
 
 // String encodes the cursor for clients, who treat it as opaque.
 func (c ChangeCursor) String() string {
-	return cursorVersion + "." + c.Log + "." + strconv.FormatInt(c.TX, 10) + "." + strconv.FormatInt(c.Seq, 10)
+	return cursorVersion + "." + c.Log + "." + strconv.FormatInt(c.TX, 10) + "." + strconv.FormatInt(c.Seq, 10) + "." + c.Mark
 }
 
 // cursorVersion begins every cursor String makes. c1 cursors, which named
-// no log, came from builds before the log was released.
-const cursorVersion = "c2"
+// no log, and c2 cursors, which marked no entry, came from builds before
+// the log was released.
+const cursorVersion = "c3"
+
+// markLen is the length of an entry's mark, in hex digits.
+const markLen = 16
+
+// EntryMark fingerprints a log entry for ChangeCursor.Mark: a digest of
+// its document's id.
+func EntryMark(documentID string) string {
+	sum := sha256.Sum256([]byte(documentID))
+	return hex.EncodeToString(sum[:])[:markLen]
+}
+
+// LoggedEntry is what CheckPlace compares a cursor's mark with: the entry
+// the log holds at the cursor's place.
+type LoggedEntry struct {
+	TX         int64
+	DocumentID string
+}
+
+// CheckPlace returns ErrCursorExpired when the log is not the one after
+// was a place in, though it has the same id: after lies past lastSeq, the
+// highest sequence number the log has ever given out, or the log holds
+// another entry at after's place (at; nil when it holds none there,
+// because the entry was pruned). Either means the log was replaced by an
+// older copy of itself, as when a backup is restored over the database,
+// and entries written since under the numbers it gives out again would be
+// skipped.
+func CheckPlace(after ChangeCursor, lastSeq int64, at *LoggedEntry) error {
+	if after.Log == "" {
+		return nil
+	}
+	if after.Seq > lastSeq {
+		return ErrCursorExpired
+	}
+	if after.Mark != "" && at != nil && (at.TX != after.TX || EntryMark(at.DocumentID) != after.Mark) {
+		return ErrCursorExpired
+	}
+	return nil
+}
 
 // ErrBadCursor is returned for a cursor String did not make.
 var ErrBadCursor = errors.New("malformed change cursor")
 
 // ErrCursorExpired is returned for a cursor the log can no longer read on
 // from: one of another log (see ChangeCursor), past every transaction the
-// database has started, from before entries since pruned, or from an
-// older build. Its reader starts again without one, and checks what it
+// database has started, from before entries since pruned, of a log since
+// replaced by an older copy (see CheckPlace), or from an older build. Its reader starts again without one, and checks what it
 // holds against the documents as they are.
 var ErrCursorExpired = errors.New("change cursor expired")
 
@@ -110,18 +159,25 @@ func ParseChangeCursor(s string) (ChangeCursor, error) {
 		if ok1 && ok2 {
 			return ChangeCursor{}, ErrCursorExpired
 		}
-	case len(parts) == 4 && parts[0] == cursorVersion && isLogID(parts[1]):
+	case len(parts) == 4 && parts[0] == "c2" && isLogID(parts[1]):
+		_, ok1 := number(parts[2])
+		_, ok2 := number(parts[3])
+		if ok1 && ok2 {
+			return ChangeCursor{}, ErrCursorExpired
+		}
+	case len(parts) == 5 && parts[0] == cursorVersion && isLogID(parts[1]) &&
+		(parts[4] == "" || (len(parts[4]) == markLen && isLogID(parts[4]))):
 		tx, ok1 := number(parts[2])
 		seq, ok2 := number(parts[3])
 		if ok1 && ok2 {
-			return ChangeCursor{Log: parts[1], TX: tx, Seq: seq}, nil
+			return ChangeCursor{Log: parts[1], TX: tx, Seq: seq, Mark: parts[4]}, nil
 		}
 	}
 	return ChangeCursor{}, ErrBadCursor
 }
 
-// isLogID reports whether s could be a log id: lowercase hex, as the
-// backends make them.
+// isLogID reports whether s could be a log id (or a mark): lowercase hex,
+// as the backends make them.
 func isLogID(s string) bool {
 	if s == "" || len(s) > 64 {
 		return false
@@ -157,7 +213,7 @@ type ChangePage struct {
 	Changes []Change
 	// Next is where the next read starts. It moves past entries the read
 	// skipped (those of sources not asked for), and stays put when there
-	// was nothing new.
+	// was nothing new (see PageOf).
 	Next ChangeCursor
 	// More: another page is ready now.
 	More bool
@@ -166,14 +222,24 @@ type ChangePage struct {
 // PageOf makes a page of rows read with limit+1, whose cursors are
 // cursors. after is where the read began, and horizon a cursor before
 // which every entry was committed when the read began, in the log it
-// names: when there is no further page, the next read starts there, past
-// entries the read skipped. A uri's entries in the page are answered
-// alike, so only its last stays, in its place; the cursor still ends the
-// page.
-func PageOf(rows []Change, cursors []ChangeCursor, limit int, after, horizon ChangeCursor) ChangePage {
-	p := ChangePage{Changes: lastPerURI(rows), Next: after.Max(horizon)}
+// names. When there is no further page, the next read starts after the
+// last entry read (at after, when none was, so a read with nothing new
+// gives its cursor back), or, when skipped (the read was limited to some
+// sources and passed over entries of others), at horizon, past them. A
+// uri's entries in the page are answered alike, so only its last stays,
+// in its place; the cursor still ends the page.
+func PageOf(rows []Change, cursors []ChangeCursor, limit int, after, horizon ChangeCursor, skipped bool) ChangePage {
 	if len(rows) > limit {
-		p = ChangePage{Changes: lastPerURI(rows[:limit]), Next: cursors[limit-1], More: true}
+		p := ChangePage{Changes: lastPerURI(rows[:limit]), Next: cursors[limit-1], More: true}
+		p.Next.Log = horizon.Log
+		return p
+	}
+	p := ChangePage{Changes: lastPerURI(rows), Next: after}
+	if len(cursors) > 0 {
+		p.Next = p.Next.Max(cursors[len(cursors)-1])
+	}
+	if skipped {
+		p.Next = p.Next.Max(horizon)
 	}
 	p.Next.Log = horizon.Log
 	return p
@@ -250,11 +316,19 @@ func (s *Store) Changes(ctx context.Context, tenantID string, after ChangeCursor
 	// The newest transaction id given out (xmax) bounds a good cursor's: a
 	// cursor past it is of a log written under ids this database has not
 	// reached, as before a dump and restore.
-	var horizon, newest int64
+	// The sequence's last value is the highest seq given out, and the entry
+	// at the cursor's place is what its mark is checked against (see
+	// CheckPlace).
+	var horizon, newest, lastSeq int64
 	var log string
+	var atTX *int64
+	var atDoc *string
 	if err := s.Pool.QueryRow(ctx, `SELECT pg_snapshot_xmin(s)::text::bigint, pg_snapshot_xmax(s)::text::bigint,
-			COALESCE((SELECT value FROM quarry_meta WHERE key = $1), '')
-		FROM pg_current_snapshot() s`, MetaChangeLogID).Scan(&horizon, &newest, &log); err != nil {
+			COALESCE((SELECT value FROM quarry_meta WHERE key = $1), ''),
+			COALESCE(pg_sequence_last_value(pg_get_serial_sequence('document_changes', 'seq')::regclass), 0),
+			e.xid::text::bigint, e.document_id
+		FROM pg_current_snapshot() s LEFT JOIN document_changes e ON e.seq = $2`, MetaChangeLogID, after.Seq).Scan(
+		&horizon, &newest, &log, &lastSeq, &atTX, &atDoc); err != nil {
 		return ChangePage{}, err
 	}
 	if log == "" {
@@ -262,6 +336,15 @@ func (s *Store) Changes(ctx context.Context, tenantID string, after ChangeCursor
 	}
 	if after.Log != "" && after.TX > newest {
 		return ChangePage{}, ErrCursorExpired
+	}
+	var held *LoggedEntry
+	if atTX != nil {
+		held = &LoggedEntry{TX: *atTX, DocumentID: *atDoc}
+	}
+	if after.Log == log {
+		if err := CheckPlace(after, lastSeq, held); err != nil {
+			return ChangePage{}, err
+		}
 	}
 	// Entries in log order, each answered from its document now. The
 	// output's transaction column is named tx, so ORDER BY xid is the
@@ -296,6 +379,7 @@ func (s *Store) Changes(ctx context.Context, tenantID string, after ChangeCursor
 		if c.Removed {
 			c.VersionHash, c.ACL = "", nil
 		}
+		at.Mark = EntryMark(c.DocumentID)
 		out = append(out, c)
 		cursors = append(cursors, at)
 	}
@@ -314,7 +398,17 @@ func (s *Store) Changes(ctx context.Context, tenantID string, after ChangeCursor
 	if err := CheckCursor(after, log, pruned); err != nil {
 		return ChangePage{}, err
 	}
-	return PageOf(out, cursors, limit, after, ChangeCursor{Log: log, TX: horizon}), nil
+	// A read limited to some sources moves past the others' entries, if it
+	// passed any, so the next read need not pass them again.
+	skipped := len(sources) > 0 && len(out) > 0
+	if len(sources) > 0 && len(out) == 0 {
+		if err := s.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM document_changes
+			WHERE tenant_id = $1 AND (xid, seq) > ($2::text::xid8, $3) AND xid < $4::text::xid8)`,
+			tenantID, strconv.FormatInt(after.TX, 10), after.Seq, strconv.FormatInt(horizon, 10)).Scan(&skipped); err != nil {
+			return ChangePage{}, err
+		}
+	}
+	return PageOf(out, cursors, limit, after, ChangeCursor{Log: log, TX: horizon}, skipped), nil
 }
 
 // PruneChanges deletes change log entries recorded before the time, a

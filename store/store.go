@@ -100,7 +100,7 @@ func migrateIn(ctx context.Context, tx pgx.Tx) error {
 	if _, err := tx.Exec(ctx, schema); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
-	return nil
+	return checkLog(ctx, tx)
 }
 
 // Tx runs fn in a transaction, committing if it returns nil.
@@ -348,27 +348,10 @@ CREATE TABLE IF NOT EXISTS document_changes_pruned (
 	seq       bigint NOT NULL
 );
 
--- The log's id, in every cursor (see store.ChangeCursor). A log written
--- under transaction ids this database has not reached, as after a dump and
--- restore into another cluster, cannot be read in order with the entries
--- to come: its entries are put before them all (xid 0, in seq order) and
--- the log gets a new id, so cursors into the old order expire. The test
--- is against this statement's snapshot: no committed entry it sees can
--- reach its xmax, whatever wrote meanwhile. (Not this transaction's own
--- id: it may have been taken early in the migration, and other servers
--- may have written entries under later ids since.)
+-- The log's id, in every cursor (see store.ChangeCursor). checkLog gives
+-- it a new one when the database was restored or moved.
 INSERT INTO quarry_meta (key, value) VALUES ('change_log.id', replace(gen_random_uuid()::text, '-', ''))
 	ON CONFLICT (key) DO NOTHING;
-DO $do$
-BEGIN
-	IF EXISTS (SELECT 1 FROM document_changes WHERE seq = (SELECT max(seq) FROM document_changes)
-			AND xid >= pg_snapshot_xmax(pg_current_snapshot())) THEN
-		UPDATE document_changes SET xid = '0';
-		UPDATE document_changes_pruned SET xid = '0';
-		UPDATE quarry_meta SET value = replace(gen_random_uuid()::text, '-', '') WHERE key = 'change_log.id';
-	END IF;
-END
-$do$;
 
 -- One row of the log per document written, unless only what readers do
 -- not see changed: version_hash covers what they see, so a document

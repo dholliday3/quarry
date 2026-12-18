@@ -336,7 +336,17 @@ func TestChanges(t *testing.T) {
 	if p := en.changesAtLeast(scoped, afterWiki.Cursor, 1); !slices.Equal(p.describe(), []string{model.DocumentID(other.ID, "x") + " " + en.versionOf(model.DocumentID(other.ID, "x"))}) {
 		t.Errorf("scoped token's next change: %v", p.describe())
 	}
-	if p := en.changesAtLeast(en.admin, cur, 2); len(p.Changes) != 2 {
+	// temp's removal may show again first: on Postgres its insert's entry
+	// can be read, answered as removed, before the removal's entry shows
+	// (an older write elsewhere on the server held it back).
+	others := func(p changeList) []string {
+		return slices.DeleteFunc(p.describe(), func(d string) bool { return d == temp+" removed" })
+	}
+	p = en.changes(en.admin, cur, 0)
+	for deadline := time.Now().Add(15 * time.Second); len(others(p)) < 2 && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		p = en.changes(en.admin, cur, 0)
+	}
+	if len(others(p)) != 2 {
 		t.Errorf("the admin sees both sources: %v", p.describe())
 	}
 
