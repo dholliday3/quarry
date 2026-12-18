@@ -15,10 +15,10 @@ import (
 // uri, ordered by id, then the document whose id it is; see store.Backend.
 func (db *DB) LookupURIs(ctx context.Context, tenantID string, uris []string) (map[string][]model.Document, error) {
 	rows, err := db.r.QueryContext(ctx, `
-		SELECT u.value, 0, d.id, d.source_id, d.url, d.updated_at, d.content_hash, d.acl
+		SELECT u.value, 0, d.id, d.source_id, d.url, d.updated_at, d.content_hash, d.version_hash, d.acl
 		FROM json_each(?2) u JOIN documents d ON d.tenant_id = ?1 AND d.url = u.value AND d.url <> ''
 		UNION ALL
-		SELECT u.value, 1, d.id, d.source_id, d.url, d.updated_at, d.content_hash, d.acl
+		SELECT u.value, 1, d.id, d.source_id, d.url, d.updated_at, d.content_hash, d.version_hash, d.acl
 		FROM json_each(?2) u JOIN documents d ON d.id = u.value AND +d.tenant_id = ?1
 		ORDER BY 1, 2, 3`, tenantID, list(uris))
 	if err != nil {
@@ -30,7 +30,7 @@ func (db *DB) LookupURIs(ctx context.Context, tenantID string, uris []string) (m
 		var uri, acl string
 		var rank int
 		d := model.Document{TenantID: tenantID}
-		if err := rows.Scan(&uri, &rank, &d.ID, &d.SourceID, &d.URL, &d.UpdatedAt, &d.ContentHash, &acl); err != nil {
+		if err := rows.Scan(&uri, &rank, &d.ID, &d.SourceID, &d.URL, &d.UpdatedAt, &d.ContentHash, &d.VersionHash, &acl); err != nil {
 			return nil, err
 		}
 		if d.ACL, err = parseACL(acl); err != nil {
@@ -67,7 +67,7 @@ func (db *DB) Changes(ctx context.Context, tenantID string, after store.ChangeCu
 		)
 		SELECT p.seq, p.source_id, p.document_id, p.uri,
 			d.id IS NULL OR coalesce(nullif(d.url, ''), d.id) <> p.uri,
-			coalesce(d.content_hash, ''), coalesce(d.acl, '[]'),
+			coalesce(d.version_hash, ''), coalesce(d.acl, '[]'),
 			coalesce((SELECT max(c.changed_at) FROM document_changes c
 				WHERE c.document_id = p.document_id AND c.uri = p.uri), p.changed_at)
 		FROM page p LEFT JOIN documents d ON d.id = p.document_id AND d.tenant_id = ?1
@@ -82,11 +82,11 @@ func (db *DB) Changes(ctx context.Context, tenantID string, after store.ChangeCu
 		var c store.Change
 		var seq int64
 		var acl string
-		if err := rows.Scan(&seq, &c.SourceID, &c.DocumentID, &c.URI, &c.Removed, &c.ContentHash, &acl, &c.At); err != nil {
+		if err := rows.Scan(&seq, &c.SourceID, &c.DocumentID, &c.URI, &c.Removed, &c.VersionHash, &acl, &c.At); err != nil {
 			return store.ChangePage{}, err
 		}
 		if c.Removed {
-			c.ContentHash = ""
+			c.VersionHash = ""
 		} else if c.ACL, err = parseACL(acl); err != nil {
 			return store.ChangePage{}, err
 		}

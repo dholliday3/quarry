@@ -199,6 +199,9 @@ CREATE INDEX IF NOT EXISTS documents_source ON documents (source_id, external_id
 -- of which sources a person can read in need not walk a source whose
 -- documents they cannot read, document by document.
 CREATE INDEX IF NOT EXISTS documents_acl ON documents USING gin (acl);
+-- What readers see of a document, digested (model.Document.VersionHash);
+-- empty until a document is next written after this column was added.
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS version_hash text NOT NULL DEFAULT '';
 
 -- Passages carry the document's tenant, source, title and ACL so a search
 -- index can filter without joins.
@@ -335,7 +338,8 @@ CREATE INDEX IF NOT EXISTS document_changes_at ON document_changes (changed_at);
 CREATE INDEX IF NOT EXISTS document_changes_document ON document_changes (document_id, changed_at);
 
 -- One row of the log per document written, unless only what readers do
--- not see changed (title, body, passages: a rewrite such as an upgrade's).
+-- not see changed: version_hash covers what they see, so a document
+-- indexed anew (an upgrade's rewrite, a new embedding model) logs nothing.
 -- A new url logs both uris: the old one reads as removed. search_path is
 -- fixed to the schema's, so a session with another one still finds the
 -- table.
@@ -357,7 +361,7 @@ BEGIN
 		VALUES (OLD.tenant_id, OLD.source_id, OLD.id, old_uri, at);
 	END IF;
 	IF TG_OP = 'INSERT' OR (TG_OP = 'UPDATE' AND (old_uri IS DISTINCT FROM new_uri
-			OR OLD.content_hash IS DISTINCT FROM NEW.content_hash OR OLD.acl IS DISTINCT FROM NEW.acl)) THEN
+			OR OLD.version_hash IS DISTINCT FROM NEW.version_hash OR OLD.acl IS DISTINCT FROM NEW.acl)) THEN
 		INSERT INTO document_changes (tenant_id, source_id, document_id, uri, changed_at)
 		VALUES (NEW.tenant_id, NEW.source_id, NEW.id, new_uri, at);
 	END IF;

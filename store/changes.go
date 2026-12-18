@@ -26,8 +26,8 @@ type Change struct {
 	URI string
 	// Removed: the document is gone, or now has another uri.
 	Removed bool
-	// ContentHash and ACL are the document's now, when not removed.
-	ContentHash string
+	// VersionHash and ACL are the document's now, when not removed.
+	VersionHash string
 	ACL         []string
 	// At is when Quarry last recorded a change to the document under this
 	// uri, in Unix seconds: the time of the state reported.
@@ -35,7 +35,7 @@ type Change struct {
 }
 
 // Version is the change's model.Version.
-func (c Change) Version() string { return model.Version(c.ContentHash, c.ACL) }
+func (c Change) Version() string { return model.Version(c.VersionHash, c.ACL) }
 
 // ChangeCursor is a place in the change log. The zero cursor is before
 // the oldest change kept.
@@ -135,16 +135,17 @@ func lastPerURI(rows []Change) []Change {
 
 // LookupURIs finds, for each uri, the documents of the tenant whose url is
 // that uri, ordered by id, then the document whose id it is. Each comes
-// with its id, source, url, update time, content hash and ACL; no body.
+// with its id, source, url, update time, content and version hashes and
+// ACL; no body.
 // URIs that match nothing are left out.
 func (s *Store) LookupURIs(ctx context.Context, tenantID string, uris []string) (map[string][]model.Document, error) {
 	rows, err := s.Pool.Query(ctx, `
-		SELECT uri, rank, id, source_id, url, updated_at, content_hash, acl FROM (
-			SELECT u.uri, 0 AS rank, d.id, d.source_id, d.url, d.updated_at, d.content_hash, d.acl
+		SELECT uri, rank, id, source_id, url, updated_at, content_hash, version_hash, acl FROM (
+			SELECT u.uri, 0 AS rank, d.id, d.source_id, d.url, d.updated_at, d.content_hash, d.version_hash, d.acl
 			FROM unnest($2::text[]) AS u(uri)
 			JOIN documents d ON d.tenant_id = $1 AND d.url = u.uri AND d.url <> ''
 			UNION ALL
-			SELECT u.uri, 1, d.id, d.source_id, d.url, d.updated_at, d.content_hash, d.acl
+			SELECT u.uri, 1, d.id, d.source_id, d.url, d.updated_at, d.content_hash, d.version_hash, d.acl
 			FROM unnest($2::text[]) AS u(uri)
 			JOIN documents d ON d.id = u.uri AND d.tenant_id = $1
 		) m ORDER BY uri, rank, id COLLATE "C"`, tenantID, uris)
@@ -157,7 +158,7 @@ func (s *Store) LookupURIs(ctx context.Context, tenantID string, uris []string) 
 		var uri string
 		var rank int
 		d := model.Document{TenantID: tenantID}
-		if err := rows.Scan(&uri, &rank, &d.ID, &d.SourceID, &d.URL, &d.UpdatedAt, &d.ContentHash, &d.ACL); err != nil {
+		if err := rows.Scan(&uri, &rank, &d.ID, &d.SourceID, &d.URL, &d.UpdatedAt, &d.ContentHash, &d.VersionHash, &d.ACL); err != nil {
 			return nil, err
 		}
 		if !slices.ContainsFunc(out[uri], func(o model.Document) bool { return o.ID == d.ID }) {
@@ -199,7 +200,7 @@ func (s *Store) Changes(ctx context.Context, tenantID string, after ChangeCursor
 		)
 		SELECT p.xid::text::bigint AS tx, p.seq, p.source_id, p.document_id, p.uri,
 			d.id IS NULL OR COALESCE(NULLIF(d.url, ''), d.id) <> p.uri AS removed,
-			COALESCE(d.content_hash, ''), COALESCE(d.acl, '{}'),
+			COALESCE(d.version_hash, ''), COALESCE(d.acl, '{}'),
 			COALESCE((SELECT max(c.changed_at) FROM document_changes c
 				WHERE c.document_id = p.document_id AND c.uri = p.uri), p.changed_at) AS at
 		FROM page p LEFT JOIN documents d ON d.id = p.document_id AND d.tenant_id = $1
@@ -213,11 +214,11 @@ func (s *Store) Changes(ctx context.Context, tenantID string, after ChangeCursor
 	for rows.Next() {
 		var c Change
 		var at ChangeCursor
-		if err := rows.Scan(&at.TX, &at.Seq, &c.SourceID, &c.DocumentID, &c.URI, &c.Removed, &c.ContentHash, &c.ACL, &c.At); err != nil {
+		if err := rows.Scan(&at.TX, &at.Seq, &c.SourceID, &c.DocumentID, &c.URI, &c.Removed, &c.VersionHash, &c.ACL, &c.At); err != nil {
 			return ChangePage{}, err
 		}
 		if c.Removed {
-			c.ContentHash, c.ACL = "", nil
+			c.VersionHash, c.ACL = "", nil
 		}
 		out = append(out, c)
 		cursors = append(cursors, at)

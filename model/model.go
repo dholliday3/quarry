@@ -80,15 +80,19 @@ const (
 
 // Document is one searchable item from a source.
 type Document struct {
-	ID          string   `json:"id"`
-	TenantID    string   `json:"-"`
-	SourceID    string   `json:"source_id"`
-	ExternalID  string   `json:"external_id"`
-	Title       string   `json:"title"`
-	URL         string   `json:"url,omitempty"`
-	Author      string   `json:"author,omitempty"`
-	UpdatedAt   int64    `json:"updated_at,omitempty"` // Unix seconds; 0 when unknown
-	ContentHash string   `json:"-"`
+	ID          string `json:"id"`
+	TenantID    string `json:"-"`
+	SourceID    string `json:"source_id"`
+	ExternalID  string `json:"external_id"`
+	Title       string `json:"title"`
+	URL         string `json:"url,omitempty"`
+	Author      string `json:"author,omitempty"`
+	UpdatedAt   int64  `json:"updated_at,omitempty"` // Unix seconds; 0 when unknown
+	ContentHash string `json:"-"`
+	// VersionHash digests what readers see of the document (title, text,
+	// url, author, update time), unlike ContentHash, which also covers how
+	// it is indexed. Empty for a document not written since it was added.
+	VersionHash string   `json:"-"`
 	ACL         []string `json:"-"`
 	Body        string   `json:"-"`
 }
@@ -181,13 +185,15 @@ func MayDefineGroup(src Source, group string) bool {
 	return ns == src.Name
 }
 
-// Version names a document's state as readers see it: its content hash and
-// who may read it. It changes when either does, and not when only the ACL's
-// order does. The lookup and change routes both report it, so a client can
-// compare what it holds with either.
-func Version(contentHash string, acl []string) string {
+// Version names a document's state as readers see it: its version hash
+// (Document.VersionHash) and who may read it. It changes when either does,
+// and not when only the ACL's order does, nor when the document is indexed
+// anew (a new embedding model or passage format). The lookup and change
+// routes both report it, so a client can compare what it holds with
+// either.
+func Version(versionHash string, acl []string) string {
 	sorted := slices.Clone(acl)
 	slices.Sort(sorted)
-	sum := sha256.Sum256([]byte(contentHash + "\x1f" + strings.Join(sorted, "\x1f")))
+	sum := sha256.Sum256([]byte(versionHash + "\x1f" + strings.Join(sorted, "\x1f")))
 	return hex.EncodeToString(sum[:])[:32]
 }

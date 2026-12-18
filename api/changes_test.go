@@ -28,7 +28,7 @@ func (en *env) versionOf(id string) string {
 	if !ok {
 		en.t.Fatalf("document %s is not stored", id)
 	}
-	return model.Version(s.ContentHash, s.ACL)
+	return model.Version(s.VersionHash, s.ACL)
 }
 
 // lookupRaw looks uris up and returns each entry as raw JSON.

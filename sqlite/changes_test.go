@@ -169,3 +169,31 @@ func TestPreReleaseLogIsReplaced(t *testing.T) {
 		t.Fatalf("after replacing the log: %+v, %v", p, err)
 	}
 }
+
+// A file from before documents had a version hash gains the column on
+// open, empty for the documents it holds.
+func TestFileGainsVersionHashes(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "q.db")
+	db := openAt(t, path)
+	src := source(t, db, "s")
+	id := put(t, db, store.Fence{}, src.ID, "a", "A", "alpha", acl.Public)
+	db.Close()
+	raw, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`DROP TRIGGER documents_log_insert; DROP TRIGGER documents_log_update; DROP TRIGGER documents_log_delete;
+		ALTER TABLE documents DROP COLUMN version_hash`); err != nil {
+		t.Fatal(err)
+	}
+	raw.Close()
+	for range 2 {
+		db = openAt(t, path)
+		docs, err := db.Documents(ctx, tenant, []string{id}, false)
+		if err != nil || docs[id].ID != id || docs[id].VersionHash != "" {
+			t.Fatalf("after adding the column: %+v, %v", docs, err)
+		}
+		db.Close()
+	}
+}

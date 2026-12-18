@@ -17,6 +17,9 @@ import (
 type DocState struct {
 	ContentHash string
 	ACL         []string
+	// VersionHash is the stored Document.VersionHash. Matches does not
+	// compare it.
+	VersionHash string
 }
 
 // Matches reports whether two states have the same hash and the same ACL
@@ -33,7 +36,7 @@ func (s DocState) Matches(o DocState) bool {
 
 // DocStates returns the stored hash and ACL of the given documents.
 func (s *Store) DocStates(ctx context.Context, ids []string) (map[string]DocState, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT id, content_hash, acl FROM documents WHERE id = ANY($1)`, ids)
+	rows, err := s.Pool.Query(ctx, `SELECT id, content_hash, acl, version_hash FROM documents WHERE id = ANY($1)`, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -42,7 +45,7 @@ func (s *Store) DocStates(ctx context.Context, ids []string) (map[string]DocStat
 	for rows.Next() {
 		var id string
 		var st DocState
-		if err := rows.Scan(&id, &st.ContentHash, &st.ACL); err != nil {
+		if err := rows.Scan(&id, &st.ContentHash, &st.ACL, &st.VersionHash); err != nil {
 			return nil, err
 		}
 		out[id] = st
@@ -111,7 +114,7 @@ func (s *Store) PutDocuments(ctx context.Context, f Fence, docs []DocumentWrite,
 		if ids := ExpectedIDs(docs); len(ids) > 0 {
 			// Lock the rows so a sync's write, delete or permission change
 			// waits for this one, or this one sees it.
-			rows, err := tx.Query(ctx, `SELECT id, content_hash, acl FROM documents WHERE id = ANY($1) ORDER BY `+lockOrder+` FOR UPDATE`, ids)
+			rows, err := tx.Query(ctx, `SELECT id, content_hash, acl, version_hash FROM documents WHERE id = ANY($1) ORDER BY `+lockOrder+` FOR UPDATE`, ids)
 			if err != nil {
 				return err
 			}
@@ -119,7 +122,7 @@ func (s *Store) PutDocuments(ctx context.Context, f Fence, docs []DocumentWrite,
 			for rows.Next() {
 				var id string
 				var st DocState
-				if err := rows.Scan(&id, &st.ContentHash, &st.ACL); err != nil {
+				if err := rows.Scan(&id, &st.ContentHash, &st.ACL, &st.VersionHash); err != nil {
 					rows.Close()
 					return err
 				}
@@ -140,12 +143,12 @@ func (s *Store) PutDocuments(ctx context.Context, f Fence, docs []DocumentWrite,
 			d := w.Doc
 			ids[i] = d.ID
 			batch.Queue(`
-				INSERT INTO documents (id, tenant_id, source_id, external_id, title, url, author, updated_at, content_hash, acl, body, indexed_at)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now())
+				INSERT INTO documents (id, tenant_id, source_id, external_id, title, url, author, updated_at, content_hash, acl, body, indexed_at, version_hash)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now(), $12)
 				ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title, url = EXCLUDED.url, author = EXCLUDED.author,
 					updated_at = EXCLUDED.updated_at, content_hash = EXCLUDED.content_hash, acl = EXCLUDED.acl,
-					body = EXCLUDED.body, indexed_at = now()`,
-				d.ID, d.TenantID, d.SourceID, d.ExternalID, d.Title, d.URL, d.Author, d.UpdatedAt, d.ContentHash, d.ACL, d.Body)
+					body = EXCLUDED.body, indexed_at = now(), version_hash = EXCLUDED.version_hash`,
+				d.ID, d.TenantID, d.SourceID, d.ExternalID, d.Title, d.URL, d.Author, d.UpdatedAt, d.ContentHash, d.ACL, d.Body, d.VersionHash)
 			for j, p := range w.Passages {
 				var emb any
 				dims := 0
@@ -285,7 +288,7 @@ func (s *Store) Documents(ctx context.Context, tenantID string, ids []string, wi
 	if withBody {
 		body = "body"
 	}
-	rows, err := s.Pool.Query(ctx, `SELECT id, source_id, external_id, title, url, author, updated_at, acl, content_hash, `+body+`
+	rows, err := s.Pool.Query(ctx, `SELECT id, source_id, external_id, title, url, author, updated_at, acl, content_hash, version_hash, `+body+`
 		FROM documents WHERE tenant_id = $1 AND id = ANY($2)`, tenantID, ids)
 	if err != nil {
 		return nil, err
@@ -294,7 +297,7 @@ func (s *Store) Documents(ctx context.Context, tenantID string, ids []string, wi
 	out := map[string]model.Document{}
 	for rows.Next() {
 		d := model.Document{TenantID: tenantID}
-		if err := rows.Scan(&d.ID, &d.SourceID, &d.ExternalID, &d.Title, &d.URL, &d.Author, &d.UpdatedAt, &d.ACL, &d.ContentHash, &d.Body); err != nil {
+		if err := rows.Scan(&d.ID, &d.SourceID, &d.ExternalID, &d.Title, &d.URL, &d.Author, &d.UpdatedAt, &d.ACL, &d.ContentHash, &d.VersionHash, &d.Body); err != nil {
 			return nil, err
 		}
 		out[d.ID] = d

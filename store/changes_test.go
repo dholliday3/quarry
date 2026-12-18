@@ -302,7 +302,7 @@ func TestChangesAnswerFromTheDocumentNow(t *testing.T) {
 		t.Fatal(err)
 	}
 	put("newer")
-	if _, err := older.Exec(ctx, `UPDATE documents SET content_hash = 'older', acl = '{user:ana@example.com}' WHERE id = $1`, id); err != nil {
+	if _, err := older.Exec(ctx, `UPDATE documents SET content_hash = 'older', version_hash = 'older', acl = '{user:ana@example.com}' WHERE id = $1`, id); err != nil {
 		t.Fatal(err)
 	}
 	if err := older.Commit(ctx); err != nil {
@@ -312,7 +312,7 @@ func TestChangesAnswerFromTheDocumentNow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	now := model.Version(stored[id].ContentHash, stored[id].ACL)
+	now := model.Version(stored[id].VersionHash, stored[id].ACL)
 	var all []store.Change
 	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 		all = nil

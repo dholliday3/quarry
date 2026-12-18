@@ -25,6 +25,7 @@ var changeTests = []struct {
 	{"ChangeLogKeepsTenantsApart", changeLogTenants},
 	{"ChangeLogPrune", changeLogPrune},
 	{"ChangeLogAnswersFromTheDocumentNow", changeLogAnswersNow},
+	{"ChangeLogBeforeVersionHashes", changeLogBeforeVersionHashes},
 	{"LookupURIs", lookupURIs},
 }
 
@@ -137,7 +138,7 @@ func version(t testing.TB, e *engine.Engine, docID string) string {
 	if !ok {
 		t.Fatalf("document %s is not stored", docID)
 	}
-	return model.Version(s.ContentHash, s.ACL)
+	return model.Version(s.VersionHash, s.ACL)
 }
 
 func linked(id, title, text, url string, tokens ...string) connector.Event {
@@ -228,24 +229,46 @@ func changeLogWritePaths(t *testing.T, e *engine.Engine) {
 	if err := e.Upgrade(ctx, Tenant); err != nil {
 		t.Fatal(err)
 	}
+	before := map[string]string{}
+	stored, err := e.Store.DocStates(ctx, []string{id("1"), id("3"), id("5")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ext := range []string{"1", "3", "5"} {
+		before[ext] = version(t, e, id(ext))
+	}
 	e.Embedder = &hookedEmbedder{Embedder: e.Embedder, model: e.Embedder.Model() + "-next"}
 	if err := e.Upgrade(ctx, Tenant); err != nil {
 		t.Fatal(err)
 	}
-	// The content hash covers the embedding model, so a rebuild for a new
-	// model gives each document a new version, under the same uri.
-	expectAny(t, e, &cur, "an upgrade's rebuild", id("1")+" "+version(t, e, id("1")), id("3")+" "+version(t, e, id("3")),
-		id("5")+" "+version(t, e, id("5")))
+	// A version covers what readers see, not how it is indexed: a rebuild
+	// for a new embedding model rewrites every document (a new content
+	// hash), keeps every version and logs nothing.
+	rebuilt, err := e.Store.DocStates(ctx, []string{id("1"), id("3"), id("5")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ext := range []string{"1", "3", "5"} {
+		if rebuilt[id(ext)].ContentHash == stored[id(ext)].ContentHash {
+			t.Errorf("document %s was not rebuilt", ext)
+		}
+		if v := version(t, e, id(ext)); v != before[ext] {
+			t.Errorf("document %s: version %s after the rebuild, %s before", ext, v, before[ext])
+		}
+	}
 	if err := e.Upgrade(ctx, Tenant); err != nil {
 		t.Fatal(err)
 	}
-	expect(t, e, &cur, "an upgrade with nothing to rebuild")
+	// Then a write, so a rebuild's entries, had it logged any, would show
+	// before it.
+	apply(t, e, src.ID, doc("6", "Six", "six", acl.Public))
+	expect(t, e, &cur, "an upgrade's rebuild, then a write", id("6")+" "+version(t, e, id("6")))
 
 	// Deleting the source removes what it held.
 	if err := e.Store.DeleteSource(ctx, Tenant, src.ID); err != nil {
 		t.Fatal(err)
 	}
-	got = expectAny(t, e, &cur, "a deleted source", id("1")+" removed", id("3")+" removed", id("5")+" removed")
+	got = expectAny(t, e, &cur, "a deleted source", id("1")+" removed", id("3")+" removed", id("5")+" removed", id("6")+" removed")
 	for _, c := range got {
 		if c.SourceID != src.ID || !c.Removed || c.At < start-1 {
 			t.Errorf("removal entry %+v", c)
@@ -428,7 +451,7 @@ func lookupURIs(t *testing.T, e *engine.Engine) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d.SourceID != a.ID || d.ContentHash != st[noURL].ContentHash || !slices.Equal(d.ACL, []string{"user:ana@example.com"}) || d.Body != "" {
+	if d.SourceID != a.ID || d.ContentHash != st[noURL].ContentHash || d.VersionHash == "" || d.VersionHash != st[noURL].VersionHash || !slices.Equal(d.ACL, []string{"user:ana@example.com"}) || d.Body != "" {
 		t.Errorf("looked up %+v", d)
 	}
 	if got, err := e.Store.LookupURIs(ctx, Tenant, []string{}); err != nil || len(got) != 0 {
@@ -475,5 +498,55 @@ func changeLogAnswersNow(t *testing.T, e *engine.Engine) {
 	}
 	if d := describe(p.Changes); !slices.Equal(d, []string{"https://wiki.example/1 removed"}) {
 		t.Errorf("the first entry after a new url: %v", d)
+	}
+}
+
+// A document stored before documents had a version hash has none until
+// the source writes it again: an upgrade's rebuild leaves it without one
+// and logs nothing, and the source's next new content fills it in and is
+// logged.
+func changeLogBeforeVersionHashes(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src := source(t, e, "docs")
+	id := model.DocumentID(src.ID, "1")
+	apply(t, e, src.ID, doc("1", "One", "first", acl.Public))
+	docs, err := e.Store.Documents(ctx, Tenant, []string{id}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := docs[id]
+	if d.VersionHash == "" {
+		t.Fatal("a document written without a version hash")
+	}
+	// As stored before the column: no version hash.
+	d.TenantID, d.VersionHash = Tenant, ""
+	if err := e.Store.PutDocument(ctx, store.Fence{}, d, nil, e.Embedder.Model()); err != nil {
+		t.Fatal(err)
+	}
+	var cur store.ChangeCursor
+	expect(t, e, &cur, "the version hash taken away", id+" "+model.Version("", d.ACL))
+	stored := func() store.DocState {
+		t.Helper()
+		st, err := e.Store.DocStates(ctx, []string{id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st[id]
+	}
+	if err := e.Upgrade(ctx, Tenant); err != nil {
+		t.Fatal(err)
+	}
+	before := stored()
+	e.Embedder = &hookedEmbedder{Embedder: e.Embedder, model: e.Embedder.Model() + "-next"}
+	if err := e.Upgrade(ctx, Tenant); err != nil {
+		t.Fatal(err)
+	}
+	if after := stored(); after.ContentHash == before.ContentHash || after.VersionHash != "" {
+		t.Errorf("rebuilt: %+v, before %+v", after, before)
+	}
+	apply(t, e, src.ID, doc("1", "One", "second", acl.Public))
+	expect(t, e, &cur, "a rebuild, then new content", id+" "+version(t, e, id))
+	if stored().VersionHash == "" {
+		t.Error("new content left the version hash empty")
 	}
 }

@@ -130,6 +130,19 @@ func Open(ctx context.Context, path string, opt Options) (*DB, error) {
 			}
 		}
 	}
+	// documents.version_hash came after schema 2; added in place, so an
+	// older build can still open the file. A new file gains it with the
+	// table, below.
+	var hasDocs, hasVersion bool
+	if err := db.w.QueryRowContext(ctx, `SELECT count(*) > 0, coalesce(sum(name = 'version_hash'), 0) > 0
+		FROM pragma_table_info('documents')`).Scan(&hasDocs, &hasVersion); err != nil {
+		return fail(err)
+	}
+	if hasDocs && !hasVersion {
+		if _, err := db.w.ExecContext(ctx, `ALTER TABLE documents ADD COLUMN version_hash TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fail(fmt.Errorf("sqlite: migrate: %w", err))
+		}
+	}
 	// Builds before the change log was released kept each entry's hash
 	// and ACL; their log is dropped and started again.
 	var oldLog bool
@@ -341,7 +354,10 @@ CREATE TABLE IF NOT EXISTS documents (
 	content_hash TEXT NOT NULL,
 	acl          TEXT NOT NULL, -- JSON array; document_acl is the same, for filtering
 	body         TEXT NOT NULL DEFAULT '',
-	indexed_at   INTEGER NOT NULL
+	indexed_at   INTEGER NOT NULL,
+	-- What readers see, digested (model.Document.VersionHash); empty until
+	-- a document is next written after the column was added (see Open).
+	version_hash TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS documents_source ON documents (source_id, external_id);
 -- No index on tenant_id alone: the planner preferred it to primary-key
@@ -410,7 +426,8 @@ CREATE INDEX IF NOT EXISTS document_changes_at ON document_changes (changed_at);
 CREATE INDEX IF NOT EXISTS document_changes_document ON document_changes (document_id, changed_at);
 
 -- One row of the log per document written, unless only what readers do
--- not see changed (title, body, passages: a rewrite such as an upgrade's).
+-- not see changed: version_hash covers what they see, so a document
+-- indexed anew (an upgrade's rewrite, a new embedding model) logs nothing.
 -- A new url logs both uris: the old one reads as removed. Dropped and made
 -- again on every open, so a newer build's definition replaces an older
 -- one; the file lock means no other process writes meanwhile.
@@ -423,7 +440,7 @@ END;
 DROP TRIGGER IF EXISTS documents_log_update;
 CREATE TRIGGER documents_log_update AFTER UPDATE ON documents
 WHEN coalesce(nullif(old.url, ''), old.id) IS NOT coalesce(nullif(new.url, ''), new.id)
-	OR old.content_hash IS NOT new.content_hash OR old.acl IS NOT new.acl
+	OR old.version_hash IS NOT new.version_hash OR old.acl IS NOT new.acl
 BEGIN
 	INSERT INTO document_changes (tenant_id, source_id, document_id, uri, changed_at)
 	SELECT old.tenant_id, old.source_id, old.id, coalesce(nullif(old.url, ''), old.id),

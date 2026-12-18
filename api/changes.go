@@ -96,7 +96,7 @@ func (s *server) lookup(w http.ResponseWriter, r *http.Request, c *caller) error
 		out[i] = lookupEntry{URI: uri}
 		for _, d := range matches[uri] {
 			if c.principal.CanSee(d.ACL) && c.principal.InScope(d.SourceID) {
-				out[i] = lookupEntry{URI: uri, Found: true, ACL: d.ACL, Version: model.Version(d.ContentHash, d.ACL), UpdatedAt: d.UpdatedAt}
+				out[i] = lookupEntry{URI: uri, Found: true, ACL: d.ACL, Version: model.Version(d.VersionHash, d.ACL), UpdatedAt: d.UpdatedAt}
 				break
 			}
 		}

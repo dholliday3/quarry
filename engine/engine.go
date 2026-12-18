@@ -298,6 +298,20 @@ func (e *Engine) contentHash(d connector.Document, text string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// versionHash digests what readers see of a document: model.Document's
+// VersionHash. Unlike contentHash it leaves out how the document is
+// indexed (the passage format, the embedding model), so indexing it anew
+// keeps its version. It hashes the document as stored (its title falls back
+// to its id), so a rewrite from what is stored gives the same digest.
+func versionHash(d model.Document, text string) string {
+	h := sha256.New()
+	for _, part := range []string{d.Title, text, d.URL, d.Author, strconv.FormatInt(d.UpdatedAt, 10)} {
+		h.Write([]byte(part))
+		h.Write([]byte{0x1f})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 func sameStrings(a, b []string) bool {
 	if len(a) != len(b) {
 		return false
@@ -366,6 +380,14 @@ func (e *Engine) upsertExpecting(ctx context.Context, f store.Fence, src model.S
 			ACL: acl.Normalize(tokens), Body: text,
 		}
 		doc.ContentHash = e.contentHash(d, text)
+		doc.VersionHash = versionHash(doc, text)
+		if old, ok := expect[doc.ID]; ok && old.VersionHash == "" {
+			// A rewrite keeps a document stored before it had a version
+			// hash without one: filling it in would change its version
+			// (and log a change) though readers see nothing new. Its next
+			// write from the source fills it in.
+			doc.VersionHash = ""
+		}
 		preps = append(preps, prepared{doc: doc})
 		ids = append(ids, doc.ID)
 	}

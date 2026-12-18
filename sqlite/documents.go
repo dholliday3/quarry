@@ -22,7 +22,7 @@ func (db *DB) DocStates(ctx context.Context, ids []string) (map[string]store.Doc
 func docStates(ctx context.Context, q interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }, ids []string) (map[string]store.DocState, error) {
-	rows, err := q.QueryContext(ctx, `SELECT id, content_hash, acl FROM documents WHERE id IN (SELECT value FROM json_each(?))`, list(ids))
+	rows, err := q.QueryContext(ctx, `SELECT id, content_hash, acl, version_hash FROM documents WHERE id IN (SELECT value FROM json_each(?))`, list(ids))
 	if err != nil {
 		return nil, err
 	}
@@ -31,7 +31,7 @@ func docStates(ctx context.Context, q interface {
 	for rows.Next() {
 		var id, acl string
 		var st store.DocState
-		if err := rows.Scan(&id, &st.ContentHash, &acl); err != nil {
+		if err := rows.Scan(&id, &st.ContentHash, &acl, &st.VersionHash); err != nil {
 			return nil, err
 		}
 		if st.ACL, err = parseACL(acl); err != nil {
@@ -90,11 +90,11 @@ func (db *DB) PutDocuments(ctx context.Context, f store.Fence, docs []store.Docu
 			}
 		}
 		upsert, err := tx.PrepareContext(ctx, `
-			INSERT INTO documents (id, tenant_id, source_id, external_id, title, url, author, updated_at, content_hash, acl, body, indexed_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			INSERT INTO documents (id, tenant_id, source_id, external_id, title, url, author, updated_at, content_hash, acl, body, indexed_at, version_hash)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT (id) DO UPDATE SET title = excluded.title, url = excluded.url, author = excluded.author,
 				updated_at = excluded.updated_at, content_hash = excluded.content_hash, acl = excluded.acl,
-				body = excluded.body, indexed_at = excluded.indexed_at`)
+				body = excluded.body, indexed_at = excluded.indexed_at, version_hash = excluded.version_hash`)
 		if err != nil {
 			return err
 		}
@@ -117,7 +117,7 @@ func (db *DB) PutDocuments(ctx context.Context, f store.Fence, docs []store.Docu
 				d.ACL = []string{}
 			}
 			if _, err := upsert.ExecContext(ctx, d.ID, d.TenantID, d.SourceID, d.ExternalID, d.Title, d.URL, d.Author,
-				d.UpdatedAt, d.ContentHash, list(d.ACL), d.Body, now); err != nil {
+				d.UpdatedAt, d.ContentHash, list(d.ACL), d.Body, now, d.VersionHash); err != nil {
 				return err
 			}
 			if err := writeACL(ctx, tx, d.ID, d.ACL); err != nil {
@@ -259,7 +259,7 @@ func (db *DB) Documents(ctx context.Context, tenantID string, ids []string, with
 	}
 	// Look up each id by primary key; the + keeps the planner from walking
 	// the tenant's documents instead.
-	rows, err := db.r.QueryContext(ctx, `SELECT d.id, d.source_id, d.external_id, d.title, d.url, d.author, d.updated_at, d.acl, d.content_hash, `+body+`
+	rows, err := db.r.QueryContext(ctx, `SELECT d.id, d.source_id, d.external_id, d.title, d.url, d.author, d.updated_at, d.acl, d.content_hash, d.version_hash, `+body+`
 		FROM documents d WHERE d.id IN (SELECT value FROM json_each(?)) AND +d.tenant_id = ?`, list(ids), tenantID)
 	if err != nil {
 		return nil, err
@@ -269,7 +269,7 @@ func (db *DB) Documents(ctx context.Context, tenantID string, ids []string, with
 	for rows.Next() {
 		d := model.Document{TenantID: tenantID}
 		var acl string
-		if err := rows.Scan(&d.ID, &d.SourceID, &d.ExternalID, &d.Title, &d.URL, &d.Author, &d.UpdatedAt, &acl, &d.ContentHash, &d.Body); err != nil {
+		if err := rows.Scan(&d.ID, &d.SourceID, &d.ExternalID, &d.Title, &d.URL, &d.Author, &d.UpdatedAt, &acl, &d.ContentHash, &d.VersionHash, &d.Body); err != nil {
 			return nil, err
 		}
 		if d.ACL, err = parseACL(acl); err != nil {
