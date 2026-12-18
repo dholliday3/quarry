@@ -422,8 +422,12 @@ CREATE TABLE IF NOT EXISTS document_changes (
 );
 CREATE INDEX IF NOT EXISTS document_changes_tenant ON document_changes (tenant_id, seq);
 CREATE INDEX IF NOT EXISTS document_changes_at ON document_changes (changed_at);
--- When a document last changed under a uri, for a read's answer.
-CREATE INDEX IF NOT EXISTS document_changes_document ON document_changes (document_id, changed_at);
+-- When a document last changed under a uri, for a read's answer: the max
+-- changed_at under one (document_id, uri) is the last entry of its range.
+-- It replaces an index on (document_id, changed_at), which left the read
+-- to visit every entry of the document under any uri.
+DROP INDEX IF EXISTS document_changes_document;
+CREATE INDEX IF NOT EXISTS document_changes_document_uri ON document_changes (document_id, uri, changed_at);
 
 -- One row of the log per document written, unless only what readers do
 -- not see changed: version_hash covers what they see, so a document

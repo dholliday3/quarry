@@ -361,7 +361,8 @@ func (s *Store) Changes(ctx context.Context, tenantID string, after ChangeCursor
 			d.id IS NULL OR COALESCE(NULLIF(d.url, ''), d.id) <> p.uri AS removed,
 			COALESCE(d.version_hash, ''), COALESCE(d.acl, '{}'),
 			COALESCE((SELECT max(c.changed_at) FROM document_changes c
-				WHERE c.document_id = p.document_id AND c.uri = p.uri), p.changed_at) AS at
+				WHERE c.document_id = p.document_id AND hashtextextended(c.uri, 0) = hashtextextended(p.uri, 0)
+				  AND c.uri = p.uri), p.changed_at) AS at
 		FROM page p LEFT JOIN documents d ON d.id = p.document_id AND d.tenant_id = $1
 		ORDER BY p.xid, p.seq`, tenantID, strconv.FormatInt(after.TX, 10), after.Seq, strconv.FormatInt(horizon, 10), sources, limit+1)
 	if err != nil {
