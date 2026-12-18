@@ -66,7 +66,9 @@ type lookupEntry struct {
 
 // lookup is POST /v1/lookup {"uris": [...]}: for each uri, in order, the
 // first document matching it (by url, then by id) that the caller's person
-// may read in the token's scope.
+// may read in the token's scope. It answers with ACLs, which a reader is
+// never shown (see documentView), so it takes an admin or service token:
+// the service checking on its people's behalf, not the people themselves.
 func (s *server) lookup(w http.ResponseWriter, r *http.Request, c *caller) error {
 	var body struct {
 		URIs []string `json:"uris"`
@@ -77,19 +79,22 @@ func (s *server) lookup(w http.ResponseWriter, r *http.Request, c *caller) error
 	if len(body.URIs) == 0 || len(body.URIs) > maxLookupURIs {
 		return badRequest("uris takes 1 to %d values", maxLookupURIs)
 	}
+	// An empty or overlong uri cannot match a document: it is answered not
+	// found in its place, rather than failing the others.
+	var uris []string
 	for _, u := range body.URIs {
-		if u == "" {
-			return badRequest("uris may not hold an empty string")
-		}
-		if len(u) > maxLookupURIBytes {
-			return badRequest("a uri is over %d bytes", maxLookupURIBytes)
+		if u != "" && len(u) <= maxLookupURIBytes {
+			uris = append(uris, u)
 		}
 	}
 	// One read whatever the caller may see, so the time taken says
 	// nothing about documents they may not read.
-	matches, err := s.Engine.Store.LookupURIs(r.Context(), c.tenant, body.URIs)
-	if err != nil {
-		return err
+	matches := map[string][]model.Document{}
+	if len(uris) > 0 {
+		var err error
+		if matches, err = s.Engine.Store.LookupURIs(r.Context(), c.tenant, uris); err != nil {
+			return err
+		}
 	}
 	out := make([]lookupEntry, len(body.URIs))
 	for i, uri := range body.URIs {

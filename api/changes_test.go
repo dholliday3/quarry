@@ -110,12 +110,12 @@ func TestLookup(t *testing.T) {
 		t.Errorf("not readable %s, not indexed %s", raw[0], raw[1])
 	}
 
-	// Who asks: nobody sees public documents only, a user token its own
-	// person, an admin the person it names.
+	// Who asks: nobody sees public documents only, a service or admin
+	// token the person it names.
 	for _, c := range []struct {
 		token, as string
 		secret    bool
-	}{{en.service, "", false}, {en.admin, "", false}, {en.user, "", false}, {en.admin, "cfo@acme.com", true}, {en.service, "cfo@acme.com", true}} {
+	}{{en.service, "", false}, {en.admin, "", false}, {en.admin, "cfo@acme.com", true}, {en.service, "cfo@acme.com", true}} {
 		got := en.lookup(c.token, c.as, en.secret, en.public)
 		if got[0].Found != c.secret || !got[1].Found {
 			t.Errorf("as %q: %+v", c.as, got)
@@ -153,8 +153,6 @@ func TestLookup(t *testing.T) {
 		"no uris":       map[string]any{"uris": []string{}},
 		"no body":       nil,
 		"101 uris":      map[string]any{"uris": many},
-		"an empty uri":  map[string]any{"uris": []string{"a", ""}},
-		"a long uri":    map[string]any{"uris": []string{long + "x"}},
 		"unknown field": map[string]any{"uris": []string{"a"}, "limit": 3},
 		"not strings":   map[string]any{"uris": []int{1}},
 	} {
@@ -165,8 +163,22 @@ func TestLookup(t *testing.T) {
 	if got := en.lookup(en.service, "", append(many[:99], long)...); len(got) != 100 || got[99].URI != long {
 		t.Errorf("100 uris, one of 4 KB: %d entries", len(got))
 	}
-	if r := en.do("POST", "/v1/lookup", en.connector, nil, map[string]any{"uris": []string{"a"}}); r.status != http.StatusForbidden {
-		t.Errorf("connector: %d", r.status)
+	// An empty or overlong uri is not found, in its place; the rest are
+	// answered.
+	got = en.lookup(en.service, "", en.public, "", long+"x", "")
+	if len(got) != 4 || !got[0].Found || got[1].Found || got[1].URI != "" || got[2].Found || got[2].URI != long+"x" || got[3].Found {
+		t.Errorf("with empty and overlong uris: %+v", got)
+	}
+	if got := en.lookup(en.service, "", ""); len(got) != 1 || got[0].Found {
+		t.Errorf("an empty uri alone: %+v", got)
+	}
+	// It answers with ACLs, which readers are never shown: user and
+	// connector tokens may not ask.
+	for _, tok := range []string{en.user, en.connector} {
+		r := en.do("POST", "/v1/lookup", tok, nil, map[string]any{"uris": []string{en.public}})
+		if r.status != http.StatusForbidden || r.json(t)["error"].(map[string]any)["code"] != "forbidden" {
+			t.Errorf("%d %s", r.status, r.body)
+		}
 	}
 }
 

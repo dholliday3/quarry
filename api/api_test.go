@@ -63,7 +63,7 @@ func TestTokenKindsAgainstRoutes(t *testing.T) {
 		{"PUT", "/v1/secrets/s1", func(int) any { return map[string]any{"value": "v"} }, admin},
 		{"DELETE", "/v1/secrets/s1", nil, admin},
 		{"POST", "/oc/memory", func(int) any { return recall }, []model.TokenKind{model.Admin, model.Service}},
-		{"POST", "/v1/lookup", func(int) any { return map[string]any{"uris": []string{en.public}} }, reader},
+		{"POST", "/v1/lookup", func(int) any { return map[string]any{"uris": []string{en.public}} }, []model.TokenKind{model.Admin, model.Service}},
 		{"GET", "/v1/changes", nil, []model.TokenKind{model.Admin, model.Service}},
 		{"GET", "/v1/me/acl", nil, reader},
 	}
