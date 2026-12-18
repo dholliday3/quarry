@@ -218,6 +218,20 @@ func (en *env) changesAtLeast(token, cursor string, n int) changeList {
 	}
 }
 
+// changesUntil is changes, waiting until they are want (as describe
+// writes them), as changesAtLeast does.
+func (en *env) changesUntil(token, cursor string, want ...string) changeList {
+	en.t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		p := en.changes(token, cursor, 0)
+		if slices.Equal(p.describe(), want) || time.Now().After(deadline) {
+			return p
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // describe is each change as "uri version" or "uri removed".
 func (l changeList) describe() []string {
 	out := []string{}
@@ -282,8 +296,10 @@ func TestChanges(t *testing.T) {
 	push(map[string]any{"upsert": []map[string]any{{"external_id": "temp", "title": "Temp", "text": "temporary", "acl": []string{"public"}}}})
 	push(map[string]any{"retain": []string{"onboarding"}})
 	temp := model.DocumentID(en.wiki, "temp")
-	p = en.changesAtLeast(en.admin, cur, 3)
-	if d := p.describe(); len(d) != 3 || d[0] != en.secret+" removed" || !strings.HasPrefix(d[1], temp+" ") || d[2] != temp+" removed" {
+	// One page answers each uri once, from the document now: temp's insert
+	// and removal are one entry.
+	p = en.changesUntil(en.admin, cur, en.secret+" removed", temp+" removed")
+	if d := p.describe(); !slices.Equal(d, []string{en.secret + " removed", temp + " removed"}) {
 		t.Errorf("a delete, an insert and a retain: %v", d)
 	}
 	cur = p.Cursor

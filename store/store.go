@@ -299,31 +299,46 @@ CREATE TABLE IF NOT EXISTS partitions (
 DROP INDEX IF EXISTS documents_url;
 CREATE INDEX IF NOT EXISTS documents_url_hash ON documents USING hash (url) WHERE url <> '';
 
--- The change log: every document written, whose ACL changed, or removed,
--- kept for QUARRY_CHANGES_KEEP_DAYS. The trigger below writes it, so every
--- write path is in it, cascades from sources and tenants included. No
--- foreign keys: a tenant's or source's removals are logged as it goes, and
--- a reference to it would refuse them. xid is the writing transaction,
--- which orders reads (see store.ChangeCursor).
+-- The change log: an entry for every document written, whose ACL changed,
+-- or removed, kept for QUARRY_CHANGES_KEEP_DAYS. An entry says only that
+-- the uri changed then: a read answers it from the document's state at the
+-- time of the read (see Store.Changes), so the log's order, which need not
+-- be the order writes committed in, never makes it report an older state.
+-- The trigger below writes it, so every write path is in it, cascades from
+-- sources and tenants included. No foreign keys: a tenant's or source's
+-- removals are logged as it goes, and a reference to it would refuse them.
+-- xid is the writing transaction, which orders reads (see
+-- store.ChangeCursor).
+--
+-- Builds before the log was released kept each entry's hash and ACL; their
+-- log is dropped and started again.
+DO $do$
+BEGIN
+	IF EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('document_changes')
+			AND attname = 'content_hash' AND NOT attisdropped) THEN
+		DROP TABLE document_changes;
+	END IF;
+END
+$do$;
 CREATE TABLE IF NOT EXISTS document_changes (
-	seq          bigserial PRIMARY KEY,
-	xid          xid8 NOT NULL DEFAULT pg_current_xact_id(),
-	tenant_id    text NOT NULL,
-	source_id    text NOT NULL,
-	document_id  text NOT NULL,
-	uri          text NOT NULL,
-	content_hash text NOT NULL,
-	acl          text[] NOT NULL,
-	removed      boolean NOT NULL DEFAULT false,
-	changed_at   bigint NOT NULL
+	seq         bigserial PRIMARY KEY,
+	xid         xid8 NOT NULL DEFAULT pg_current_xact_id(),
+	tenant_id   text NOT NULL,
+	source_id   text NOT NULL,
+	document_id text NOT NULL,
+	uri         text NOT NULL,
+	changed_at  bigint NOT NULL
 );
 CREATE INDEX IF NOT EXISTS document_changes_tenant ON document_changes (tenant_id, xid, seq);
 CREATE INDEX IF NOT EXISTS document_changes_at ON document_changes (changed_at);
+-- When a document last changed under a uri, for a read's answer.
+CREATE INDEX IF NOT EXISTS document_changes_document ON document_changes (document_id, changed_at);
 
 -- One row of the log per document written, unless only what readers do
 -- not see changed (title, body, passages: a rewrite such as an upgrade's).
--- A new url is the old uri removed, then the new one. search_path is fixed
--- to the schema's, so a session with another one still finds the table.
+-- A new url logs both uris: the old one reads as removed. search_path is
+-- fixed to the schema's, so a session with another one still finds the
+-- table.
 CREATE OR REPLACE FUNCTION quarry_log_document_change() RETURNS trigger
 LANGUAGE plpgsql SET search_path FROM CURRENT AS $fn$
 DECLARE
@@ -338,13 +353,13 @@ BEGIN
 		new_uri := COALESCE(NULLIF(NEW.url, ''), NEW.id);
 	END IF;
 	IF TG_OP = 'DELETE' OR (TG_OP = 'UPDATE' AND old_uri IS DISTINCT FROM new_uri) THEN
-		INSERT INTO document_changes (tenant_id, source_id, document_id, uri, content_hash, acl, removed, changed_at)
-		VALUES (OLD.tenant_id, OLD.source_id, OLD.id, old_uri, OLD.content_hash, OLD.acl, true, at);
+		INSERT INTO document_changes (tenant_id, source_id, document_id, uri, changed_at)
+		VALUES (OLD.tenant_id, OLD.source_id, OLD.id, old_uri, at);
 	END IF;
 	IF TG_OP = 'INSERT' OR (TG_OP = 'UPDATE' AND (old_uri IS DISTINCT FROM new_uri
 			OR OLD.content_hash IS DISTINCT FROM NEW.content_hash OR OLD.acl IS DISTINCT FROM NEW.acl)) THEN
-		INSERT INTO document_changes (tenant_id, source_id, document_id, uri, content_hash, acl, removed, changed_at)
-		VALUES (NEW.tenant_id, NEW.source_id, NEW.id, new_uri, NEW.content_hash, NEW.acl, false, at);
+		INSERT INTO document_changes (tenant_id, source_id, document_id, uri, changed_at)
+		VALUES (NEW.tenant_id, NEW.source_id, NEW.id, new_uri, at);
 	END IF;
 	RETURN NULL;
 END

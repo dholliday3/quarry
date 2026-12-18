@@ -24,6 +24,7 @@ var changeTests = []struct {
 	{"ChangeLogPagesAndScopes", changeLogPaging},
 	{"ChangeLogKeepsTenantsApart", changeLogTenants},
 	{"ChangeLogPrune", changeLogPrune},
+	{"ChangeLogAnswersFromTheDocumentNow", changeLogAnswersNow},
 	{"LookupURIs", lookupURIs},
 }
 
@@ -432,5 +433,47 @@ func lookupURIs(t *testing.T, e *engine.Engine) {
 	}
 	if got, err := e.Store.LookupURIs(ctx, Tenant, []string{}); err != nil || len(got) != 0 {
 		t.Errorf("no uris: %v, %v", got, err)
+	}
+}
+
+// An entry is answered from the document as it is when read: an older
+// entry read on its own page shows the later version, and a page holds
+// each uri once.
+func changeLogAnswersNow(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src := source(t, e, "docs")
+	id := model.DocumentID(src.ID, "1")
+	apply(t, e, src.ID, linked("1", "One", "first", "https://wiki.example/1", acl.Public))
+	apply(t, e, src.ID, linked("1", "One", "second", "https://wiki.example/1", acl.Public))
+	apply(t, e, src.ID, doc("2", "Two", "two", acl.Public))
+	apply(t, e, src.ID, connector.Delete{ExternalID: "2"})
+	now := "https://wiki.example/1 " + version(t, e, id)
+	all, _ := settled(t, e, store.ChangeCursor{}, 2)
+	if d := describe(all); !slices.Equal(d, []string{now, model.DocumentID(src.ID, "2") + " removed"}) {
+		t.Errorf("in one page: %v", d)
+	}
+	// The first entry alone, on a page of one, is the document now.
+	p, err := e.Store.Changes(ctx, Tenant, store.ChangeCursor{}, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := describe(p.Changes); !p.More || !slices.Equal(d, []string{now}) {
+		t.Errorf("the first entry on its own: %v, more %v", d, p.More)
+	}
+	// Each entry of a uri gives the time of its last change, the time of
+	// the state it reports.
+	second, _ := changeLog(t, e, p.Next)
+	if len(second) == 0 || second[0].URI != "https://wiki.example/1" || p.Changes[0].At != second[0].At {
+		t.Errorf("entries of one state at different times: %+v then %+v", p.Changes, second)
+	}
+	// A new url: the old uri reads as removed under every entry it has.
+	apply(t, e, src.ID, linked("1", "One", "second", "https://wiki.example/one", acl.Public))
+	settled(t, e, store.ChangeCursor{}, 3)
+	p, err = e.Store.Changes(ctx, Tenant, store.ChangeCursor{}, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := describe(p.Changes); !slices.Equal(d, []string{"https://wiki.example/1 removed"}) {
+		t.Errorf("the first entry after a new url: %v", d)
 	}
 }

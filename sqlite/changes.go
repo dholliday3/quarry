@@ -56,12 +56,22 @@ func (db *DB) Changes(ctx context.Context, tenantID string, after store.ChangeCu
 	if err := db.r.QueryRowContext(ctx, `SELECT coalesce(max(seq), 0) FROM document_changes`).Scan(&horizon); err != nil {
 		return store.ChangePage{}, err
 	}
+	// Entries in log order, each answered from its document now.
 	rows, err := db.r.QueryContext(ctx, `
-		SELECT seq, source_id, document_id, uri, content_hash, acl, removed, changed_at
-		FROM document_changes
-		WHERE tenant_id = ?1 AND seq > ?2 AND seq <= ?3
-		  AND (json_array_length(?4) = 0 OR source_id IN (SELECT value FROM json_each(?4)))
-		ORDER BY seq LIMIT ?5`, tenantID, after.Seq, horizon, list(sources), limit+1)
+		WITH page AS (
+			SELECT seq, source_id, document_id, uri, changed_at
+			FROM document_changes
+			WHERE tenant_id = ?1 AND seq > ?2 AND seq <= ?3
+			  AND (json_array_length(?4) = 0 OR source_id IN (SELECT value FROM json_each(?4)))
+			ORDER BY seq LIMIT ?5
+		)
+		SELECT p.seq, p.source_id, p.document_id, p.uri,
+			d.id IS NULL OR coalesce(nullif(d.url, ''), d.id) <> p.uri,
+			coalesce(d.content_hash, ''), coalesce(d.acl, '[]'),
+			coalesce((SELECT max(c.changed_at) FROM document_changes c
+				WHERE c.document_id = p.document_id AND c.uri = p.uri), p.changed_at)
+		FROM page p LEFT JOIN documents d ON d.id = p.document_id AND d.tenant_id = ?1
+		ORDER BY p.seq`, tenantID, after.Seq, horizon, list(sources), limit+1)
 	if err != nil {
 		return store.ChangePage{}, err
 	}
@@ -72,10 +82,12 @@ func (db *DB) Changes(ctx context.Context, tenantID string, after store.ChangeCu
 		var c store.Change
 		var seq int64
 		var acl string
-		if err := rows.Scan(&seq, &c.SourceID, &c.DocumentID, &c.URI, &c.ContentHash, &acl, &c.Removed, &c.At); err != nil {
+		if err := rows.Scan(&seq, &c.SourceID, &c.DocumentID, &c.URI, &c.Removed, &c.ContentHash, &acl, &c.At); err != nil {
 			return store.ChangePage{}, err
 		}
-		if c.ACL, err = parseACL(acl); err != nil {
+		if c.Removed {
+			c.ContentHash = ""
+		} else if c.ACL, err = parseACL(acl); err != nil {
 			return store.ChangePage{}, err
 		}
 		out = append(out, c)

@@ -141,3 +141,31 @@ func TestFileGainsTheChangeLog(t *testing.T) {
 		t.Errorf("%d triggers on documents, %v", triggers, err)
 	}
 }
+
+// A log written by a build from before the log was released, which kept
+// each entry's hash and ACL, is replaced by an empty one on open.
+func TestPreReleaseLogIsReplaced(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "q.db")
+	db := openAt(t, path)
+	db.Close()
+	raw, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`DROP TABLE document_changes; CREATE TABLE document_changes (
+		seq INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id TEXT NOT NULL, source_id TEXT NOT NULL, document_id TEXT NOT NULL,
+		uri TEXT NOT NULL, content_hash TEXT NOT NULL, acl TEXT NOT NULL, removed INTEGER NOT NULL DEFAULT 0, changed_at INTEGER NOT NULL);
+		INSERT INTO document_changes (tenant_id, source_id, document_id, uri, content_hash, acl, changed_at)
+		VALUES ('` + tenant + `', 's', 'd', 'u', 'h', '[]', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	raw.Close()
+	db = openAt(t, path)
+	src := source(t, db, "s")
+	id := put(t, db, store.Fence{}, src.ID, "a", "A", "alpha", acl.Public)
+	p, err := db.Changes(ctx, tenant, store.ChangeCursor{}, 10, nil)
+	if err != nil || len(p.Changes) != 1 || p.Changes[0].DocumentID != id {
+		t.Fatalf("after replacing the log: %+v, %v", p, err)
+	}
+}

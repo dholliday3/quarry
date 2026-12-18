@@ -12,20 +12,25 @@ import (
 	"github.com/dholliday3/quarry/model"
 )
 
-// Change is one entry of the change log: a document written, its ACL
-// changed, or the document removed. Triggers on documents write the log,
-// so every write path is in it, cascades included.
+// Change is one entry of the change log, as a read answers it: a uri whose
+// document was written, given a new ACL or removed. Triggers on documents
+// write the log, so every write path is in it, cascades included. An entry
+// records only that the uri changed; a read reports the document's state at
+// the time of the read, so a later write never shows under an earlier
+// entry as an older state (it also has an entry of its own, later on).
 type Change struct {
 	SourceID   string
 	DocumentID string
-	// URI is the document's url, or its id when it has none.
+	// URI is the document's url, or its id when it has none, as it was
+	// when the entry was written.
 	URI string
-	// ContentHash and ACL are the document's after the change; for a
-	// removal, what it had before.
+	// Removed: the document is gone, or now has another uri.
+	Removed bool
+	// ContentHash and ACL are the document's now, when not removed.
 	ContentHash string
 	ACL         []string
-	Removed     bool
-	// At is when Quarry recorded the change, in Unix seconds.
+	// At is when Quarry last recorded a change to the document under this
+	// uri, in Unix seconds: the time of the state reported.
 	At int64
 }
 
@@ -101,11 +106,31 @@ type ChangePage struct {
 // cursors. after is where the read began, and horizon a cursor before
 // which every entry was committed when the read began: when there is no
 // further page, the next read starts there, past entries the read skipped.
+// A uri's entries in the page are answered alike, so only its last stays,
+// in its place; the cursor still ends the page.
 func PageOf(rows []Change, cursors []ChangeCursor, limit int, after, horizon ChangeCursor) ChangePage {
 	if len(rows) > limit {
-		return ChangePage{Changes: rows[:limit], Next: cursors[limit-1], More: true}
+		return ChangePage{Changes: lastPerURI(rows[:limit]), Next: cursors[limit-1], More: true}
 	}
-	return ChangePage{Changes: rows, Next: after.Max(horizon)}
+	return ChangePage{Changes: lastPerURI(rows), Next: after.Max(horizon)}
+}
+
+// lastPerURI keeps each uri's last entry, in order.
+func lastPerURI(rows []Change) []Change {
+	last := make(map[string]int, len(rows))
+	for i, c := range rows {
+		last[c.URI] = i
+	}
+	if len(last) == len(rows) {
+		return rows
+	}
+	out := make([]Change, 0, len(last))
+	for i, c := range rows {
+		if last[c.URI] == i {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // LookupURIs finds, for each uri, the documents of the tenant whose url is
@@ -161,12 +186,24 @@ func (s *Store) Changes(ctx context.Context, tenantID string, after ChangeCursor
 	if err := s.Pool.QueryRow(ctx, `SELECT pg_snapshot_xmin(pg_current_snapshot())::text::bigint`).Scan(&horizon); err != nil {
 		return ChangePage{}, err
 	}
+	// Entries in log order, each answered from its document now. The
+	// output's transaction column is named tx, so ORDER BY xid is the
+	// table's column and the (tenant_id, xid, seq) index serves it.
 	rows, err := s.Pool.Query(ctx, `
-		SELECT xid::text::bigint, seq, source_id, document_id, uri, content_hash, acl, removed, changed_at
-		FROM document_changes
-		WHERE tenant_id = $1 AND (xid, seq) > ($2::text::xid8, $3) AND xid < $4::text::xid8
-		  AND (cardinality($5::text[]) = 0 OR source_id = ANY($5))
-		ORDER BY xid, seq LIMIT $6`, tenantID, strconv.FormatInt(after.TX, 10), after.Seq, strconv.FormatInt(horizon, 10), sources, limit+1)
+		WITH page AS (
+			SELECT xid, seq, source_id, document_id, uri, changed_at
+			FROM document_changes
+			WHERE tenant_id = $1 AND (xid, seq) > ($2::text::xid8, $3) AND xid < $4::text::xid8
+			  AND (cardinality($5::text[]) = 0 OR source_id = ANY($5))
+			ORDER BY xid, seq LIMIT $6
+		)
+		SELECT p.xid::text::bigint AS tx, p.seq, p.source_id, p.document_id, p.uri,
+			d.id IS NULL OR COALESCE(NULLIF(d.url, ''), d.id) <> p.uri AS removed,
+			COALESCE(d.content_hash, ''), COALESCE(d.acl, '{}'),
+			COALESCE((SELECT max(c.changed_at) FROM document_changes c
+				WHERE c.document_id = p.document_id AND c.uri = p.uri), p.changed_at) AS at
+		FROM page p LEFT JOIN documents d ON d.id = p.document_id AND d.tenant_id = $1
+		ORDER BY p.xid, p.seq`, tenantID, strconv.FormatInt(after.TX, 10), after.Seq, strconv.FormatInt(horizon, 10), sources, limit+1)
 	if err != nil {
 		return ChangePage{}, err
 	}
@@ -176,8 +213,11 @@ func (s *Store) Changes(ctx context.Context, tenantID string, after ChangeCursor
 	for rows.Next() {
 		var c Change
 		var at ChangeCursor
-		if err := rows.Scan(&at.TX, &at.Seq, &c.SourceID, &c.DocumentID, &c.URI, &c.ContentHash, &c.ACL, &c.Removed, &c.At); err != nil {
+		if err := rows.Scan(&at.TX, &at.Seq, &c.SourceID, &c.DocumentID, &c.URI, &c.Removed, &c.ContentHash, &c.ACL, &c.At); err != nil {
 			return ChangePage{}, err
+		}
+		if c.Removed {
+			c.ContentHash, c.ACL = "", nil
 		}
 		out = append(out, c)
 		cursors = append(cursors, at)

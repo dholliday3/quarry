@@ -130,6 +130,17 @@ func Open(ctx context.Context, path string, opt Options) (*DB, error) {
 			}
 		}
 	}
+	// Builds before the change log was released kept each entry's hash
+	// and ACL; their log is dropped and started again.
+	var oldLog bool
+	if err := db.w.QueryRowContext(ctx, `SELECT count(*) > 0 FROM pragma_table_info('document_changes') WHERE name = 'content_hash'`).Scan(&oldLog); err != nil {
+		return fail(err)
+	}
+	if oldLog {
+		if _, err := db.w.ExecContext(ctx, `DROP TABLE document_changes`); err != nil {
+			return fail(fmt.Errorf("sqlite: migrate: %w", err))
+		}
+	}
 	if _, err := db.w.ExecContext(ctx, schema+fmt.Sprintf("PRAGMA user_version = %d;", schemaVersion)); err != nil {
 		return fail(fmt.Errorf("sqlite: migrate: %w", err))
 	}
@@ -375,35 +386,38 @@ END;
 -- Finds documents by url for lookups; most documents have one.
 CREATE INDEX IF NOT EXISTS documents_url ON documents (tenant_id, url) WHERE url <> '';
 
--- The change log: every document written, whose ACL changed, or removed,
--- kept for QUARRY_CHANGES_KEEP_DAYS. The trigger below writes it, so every
+-- The change log: an entry for every document written, whose ACL changed,
+-- or removed, kept for QUARRY_CHANGES_KEEP_DAYS. An entry says only that
+-- the uri changed then; a read answers it from the document's state at the
+-- time of the read (see DB.Changes). The triggers below write it, so every
 -- write path is in it, cascades from sources and tenants included (they
 -- fire triggers with foreign_keys on, as Open sets). No foreign keys: a
 -- tenant's or source's removals are logged as it goes. AUTOINCREMENT: a
 -- seq is never reused, so a reader's cursor never points at a later entry.
+-- (Open drops a log from before the log was released, which kept each
+-- entry's hash and ACL.)
 CREATE TABLE IF NOT EXISTS document_changes (
-	seq          INTEGER PRIMARY KEY AUTOINCREMENT,
-	tenant_id    TEXT NOT NULL,
-	source_id    TEXT NOT NULL,
-	document_id  TEXT NOT NULL,
-	uri          TEXT NOT NULL,
-	content_hash TEXT NOT NULL,
-	acl          TEXT NOT NULL, -- JSON array, as in documents
-	removed      INTEGER NOT NULL DEFAULT 0,
-	changed_at   INTEGER NOT NULL -- Unix seconds
+	seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+	tenant_id   TEXT NOT NULL,
+	source_id   TEXT NOT NULL,
+	document_id TEXT NOT NULL,
+	uri         TEXT NOT NULL,
+	changed_at  INTEGER NOT NULL -- Unix seconds
 );
 CREATE INDEX IF NOT EXISTS document_changes_tenant ON document_changes (tenant_id, seq);
 CREATE INDEX IF NOT EXISTS document_changes_at ON document_changes (changed_at);
+-- When a document last changed under a uri, for a read's answer.
+CREATE INDEX IF NOT EXISTS document_changes_document ON document_changes (document_id, changed_at);
 
 -- One row of the log per document written, unless only what readers do
 -- not see changed (title, body, passages: a rewrite such as an upgrade's).
--- A new url is the old uri removed, then the new one. Dropped and made
+-- A new url logs both uris: the old one reads as removed. Dropped and made
 -- again on every open, so a newer build's definition replaces an older
 -- one; the file lock means no other process writes meanwhile.
 DROP TRIGGER IF EXISTS documents_log_insert;
 CREATE TRIGGER documents_log_insert AFTER INSERT ON documents BEGIN
-	INSERT INTO document_changes (tenant_id, source_id, document_id, uri, content_hash, acl, removed, changed_at)
-	VALUES (new.tenant_id, new.source_id, new.id, coalesce(nullif(new.url, ''), new.id), new.content_hash, new.acl, 0,
+	INSERT INTO document_changes (tenant_id, source_id, document_id, uri, changed_at)
+	VALUES (new.tenant_id, new.source_id, new.id, coalesce(nullif(new.url, ''), new.id),
 		CAST(strftime('%s', 'now') AS INTEGER));
 END;
 DROP TRIGGER IF EXISTS documents_log_update;
@@ -411,18 +425,18 @@ CREATE TRIGGER documents_log_update AFTER UPDATE ON documents
 WHEN coalesce(nullif(old.url, ''), old.id) IS NOT coalesce(nullif(new.url, ''), new.id)
 	OR old.content_hash IS NOT new.content_hash OR old.acl IS NOT new.acl
 BEGIN
-	INSERT INTO document_changes (tenant_id, source_id, document_id, uri, content_hash, acl, removed, changed_at)
-	SELECT old.tenant_id, old.source_id, old.id, coalesce(nullif(old.url, ''), old.id), old.content_hash, old.acl, 1,
+	INSERT INTO document_changes (tenant_id, source_id, document_id, uri, changed_at)
+	SELECT old.tenant_id, old.source_id, old.id, coalesce(nullif(old.url, ''), old.id),
 		CAST(strftime('%s', 'now') AS INTEGER)
 	WHERE coalesce(nullif(old.url, ''), old.id) IS NOT coalesce(nullif(new.url, ''), new.id);
-	INSERT INTO document_changes (tenant_id, source_id, document_id, uri, content_hash, acl, removed, changed_at)
-	VALUES (new.tenant_id, new.source_id, new.id, coalesce(nullif(new.url, ''), new.id), new.content_hash, new.acl, 0,
+	INSERT INTO document_changes (tenant_id, source_id, document_id, uri, changed_at)
+	VALUES (new.tenant_id, new.source_id, new.id, coalesce(nullif(new.url, ''), new.id),
 		CAST(strftime('%s', 'now') AS INTEGER));
 END;
 DROP TRIGGER IF EXISTS documents_log_delete;
 CREATE TRIGGER documents_log_delete AFTER DELETE ON documents BEGIN
-	INSERT INTO document_changes (tenant_id, source_id, document_id, uri, content_hash, acl, removed, changed_at)
-	VALUES (old.tenant_id, old.source_id, old.id, coalesce(nullif(old.url, ''), old.id), old.content_hash, old.acl, 1,
+	INSERT INTO document_changes (tenant_id, source_id, document_id, uri, changed_at)
+	VALUES (old.tenant_id, old.source_id, old.id, coalesce(nullif(old.url, ''), old.id),
 		CAST(strftime('%s', 'now') AS INTEGER));
 END;
 
