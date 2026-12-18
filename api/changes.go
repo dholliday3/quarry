@@ -13,10 +13,14 @@ import (
 	"github.com/dholliday3/quarry/store"
 )
 
-// Lookup and change log limits.
+// Lookup and change log limits. A uri is a document's url (or id), which
+// has no length limit of its own: lookup takes uris up to 64 KiB, and its
+// body up to lookupMaxBody (or the server's limit, if larger), so 100 of
+// them fit with room for JSON's escapes.
 const (
 	maxLookupURIs     = 100
-	maxLookupURIBytes = 4 << 10
+	maxLookupURIBytes = 64 << 10
+	lookupMaxBody     = 16 << 20
 	defaultChanges    = 500
 	maxChanges        = 500
 )

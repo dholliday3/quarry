@@ -212,7 +212,7 @@ func New(d Deps) *Server {
 	s.route(mux, "GET /v1/sources/{id}/runs", admin, s.sourceRuns)
 	s.route(mux, "GET /v1/status", admin, s.status)
 	s.route(mux, "GET /v1/search-log", admin, s.listSearchLog)
-	s.route(mux, "POST /v1/lookup", []model.TokenKind{model.Admin, model.Service}, s.lookup)
+	s.routeWith(mux, "POST /v1/lookup", []model.TokenKind{model.Admin, model.Service}, max(s.MaxBody, lookupMaxBody), defaultTimeout, s.lookup)
 	s.routeAsNobody(mux, "GET /v1/changes", []model.TokenKind{model.Admin, model.Service}, s.changes)
 	s.route(mux, "GET /v1/me/acl", all, s.myACL)
 	s.route(mux, "PUT /v1/principals/{email}", admin, s.putPrincipal)

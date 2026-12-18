@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"slices"
@@ -148,7 +149,7 @@ func TestLookup(t *testing.T) {
 	for i := range many {
 		many[i] = "u"
 	}
-	long := strings.Repeat("x", 4<<10)
+	long := strings.Repeat("x", 64<<10)
 	for name, body := range map[string]any{
 		"no uris":       map[string]any{"uris": []string{}},
 		"no body":       nil,
@@ -160,8 +161,20 @@ func TestLookup(t *testing.T) {
 			t.Errorf("%s: %d %s", name, r.status, r.body)
 		}
 	}
-	if got := en.lookup(en.service, "", append(many[:99], long)...); len(got) != 100 || got[99].URI != long {
-		t.Errorf("100 uris, one of 4 KB: %d entries", len(got))
+	longs := make([]string, 100)
+	for i := range longs {
+		longs[i] = long[:len(long)-3] + fmt.Sprintf("%03d", i)
+	}
+	if got := en.lookup(en.service, "", longs...); len(got) != 100 || got[99].URI != longs[99] {
+		t.Errorf("100 uris of 64 KiB: %d entries", len(got))
+	}
+	// A document's url can be longer than a search query: one of 10 KB is
+	// found.
+	longURL := "https://wiki.example/" + strings.Repeat("y", 10<<10)
+	en.must(en.do("POST", "/v1/sources/"+en.wiki+"/documents", en.connector, nil, map[string]any{"upsert": []map[string]any{
+		{"external_id": "long", "title": "Long", "text": "a long url", "url": longURL, "acl": []string{"public"}}}}), http.StatusOK, nil)
+	if got := en.lookup(en.service, "", longURL); len(got) != 1 || !got[0].Found {
+		t.Errorf("a 10 KB url: %d entries, found %v", len(got), len(got) == 1 && got[0].Found)
 	}
 	// An empty or overlong uri is not found, in its place; the rest are
 	// answered.
