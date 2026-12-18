@@ -88,15 +88,19 @@ func Open(ctx context.Context, url string, maxConns int32) (*Store, error) {
 func (s *Store) Close() { s.Pool.Close() }
 
 func migrate(ctx context.Context, conn *pgx.Conn) error {
-	return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", migrationLock); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, schema); err != nil {
-			return fmt.Errorf("migrate: %w", err)
-		}
-		return nil
-	})
+	return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error { return migrateIn(ctx, tx) })
+}
+
+// migrateIn brings the schema up to date in tx. Other servers may be
+// writing meanwhile: it holds the migration lock, not the tables.
+func migrateIn(ctx context.Context, tx pgx.Tx) error {
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", migrationLock); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, schema); err != nil {
+		return fmt.Errorf("migrate: %w", err)
+	}
+	return nil
 }
 
 // Tx runs fn in a transaction, committing if it returns nil.
@@ -348,13 +352,17 @@ CREATE TABLE IF NOT EXISTS document_changes_pruned (
 -- under transaction ids this database has not reached, as after a dump and
 -- restore into another cluster, cannot be read in order with the entries
 -- to come: its entries are put before them all (xid 0, in seq order) and
--- the log gets a new id, so cursors into the old order expire.
+-- the log gets a new id, so cursors into the old order expire. The test
+-- is against this statement's snapshot: no committed entry it sees can
+-- reach its xmax, whatever wrote meanwhile. (Not this transaction's own
+-- id: it may have been taken early in the migration, and other servers
+-- may have written entries under later ids since.)
 INSERT INTO quarry_meta (key, value) VALUES ('change_log.id', replace(gen_random_uuid()::text, '-', ''))
 	ON CONFLICT (key) DO NOTHING;
 DO $do$
 BEGIN
 	IF EXISTS (SELECT 1 FROM document_changes WHERE seq = (SELECT max(seq) FROM document_changes)
-			AND xid >= pg_current_xact_id()) THEN
+			AND xid >= pg_snapshot_xmax(pg_current_snapshot())) THEN
 		UPDATE document_changes SET xid = '0';
 		UPDATE document_changes_pruned SET xid = '0';
 		UPDATE quarry_meta SET value = replace(gen_random_uuid()::text, '-', '') WHERE key = 'change_log.id';

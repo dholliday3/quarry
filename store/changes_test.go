@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/dholliday3/quarry/acl"
 	"github.com/dholliday3/quarry/connector"
 	"github.com/dholliday3/quarry/internal/testdb"
@@ -463,5 +465,74 @@ func TestRestoredLogStartsOver(t *testing.T) {
 	}
 	if want := []string{model.DocumentID(src.ID, "a"), model.DocumentID(src.ID, "b"), model.DocumentID(src.ID, "c")}; !slices.Equal(got, want) {
 		t.Errorf("after the restore: %v, want %v", got, want)
+	}
+}
+
+// A migration's transaction can take its id early (the schema's first
+// write does) and check the log only after another server has written to
+// it under a later id. That is not a restore: the log keeps its id and its
+// order.
+func TestMigrationBesideWritesKeepsTheLog(t *testing.T) {
+	ctx := context.Background()
+	url := testdb.URL(t)
+	st, err := store.Open(ctx, url, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.EnsureTenant(ctx, testenv.Tenant, "Test"); err != nil {
+		t.Fatal(err)
+	}
+	src, err := st.CreateSource(ctx, model.Source{TenantID: testenv.Tenant, Kind: "push", Name: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutDocument(ctx, store.Fence{}, document(src.ID, "a"), nil, "m"); err != nil {
+		t.Fatal(err)
+	}
+	logID := func() string {
+		t.Helper()
+		var id string
+		if err := st.Pool.QueryRow(ctx, `SELECT value FROM quarry_meta WHERE key = $1`, store.MetaChangeLogID).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	before := logID()
+
+	conn, err := pgx.Connect(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	// The migration's transaction has its id...
+	if _, err := tx.Exec(ctx, `SELECT pg_current_xact_id()`); err != nil {
+		t.Fatal(err)
+	}
+	// ...another server writes and commits under a later one...
+	if err := st.PutDocument(ctx, store.Fence{}, document(src.ID, "b"), nil, "m"); err != nil {
+		t.Fatal(err)
+	}
+	// ...and then the migration runs.
+	if err := store.MigrateIn(ctx, tx); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if after := logID(); after != before {
+		t.Errorf("the log started over: id %s, was %s", after, before)
+	}
+	var zeroed int
+	if err := st.Pool.QueryRow(ctx, `SELECT count(*) FROM document_changes WHERE xid = '0'`).Scan(&zeroed); err != nil {
+		t.Fatal(err)
+	}
+	if zeroed != 0 {
+		t.Errorf("%d entries were put before the rest", zeroed)
 	}
 }
