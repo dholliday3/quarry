@@ -2,6 +2,8 @@ package store_test
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"slices"
 	"testing"
@@ -181,7 +183,7 @@ func TestDatabaseGainsTheChangeLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := st.Pool.Exec(ctx, `DROP TRIGGER documents_log_change ON documents; DROP FUNCTION quarry_log_document_change();
-		DROP TABLE document_changes; DROP INDEX documents_url`); err != nil {
+		DROP TABLE document_changes; DROP INDEX documents_url_hash`); err != nil {
 		t.Fatal(err)
 	}
 	st.Close()
@@ -215,4 +217,58 @@ func TestDatabaseGainsTheChangeLog(t *testing.T) {
 	if err := st.Pool.QueryRow(ctx, `SELECT count(*) FROM pg_trigger WHERE tgrelid = 'documents'::regclass AND NOT tgisinternal`).Scan(&triggers); err != nil || triggers != 1 {
 		t.Errorf("%d triggers on documents, %v", triggers, err)
 	}
+}
+
+// A url has no length limit: a long one is written and found, and a
+// database already holding one still starts (its url index cannot
+// overflow, as a btree entry would past about 2.7 KB).
+func TestLongURLs(t *testing.T) {
+	ctx := context.Background()
+	url := testdb.URL(t)
+	st, err := store.Open(ctx, url, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.EnsureTenant(ctx, testenv.Tenant, "Test"); err != nil {
+		t.Fatal(err)
+	}
+	src, err := st.CreateSource(ctx, model.Source{TenantID: testenv.Tenant, Kind: "push", Name: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Random, so Postgres cannot compress it to fit.
+	b := make([]byte, 5<<10)
+	rand.Read(b)
+	long := "https://docs.example/" + hex.EncodeToString(b)
+	d := document(src.ID, "long")
+	d.URL = long
+	if err := st.PutDocument(ctx, store.Fence{}, d, nil, "m"); err != nil {
+		t.Fatalf("writing a %d-byte url: %v", len(long), err)
+	}
+	found := func(st *store.Store) {
+		t.Helper()
+		got, err := st.LookupURIs(ctx, testenv.Tenant, []string{long, long[:len(long)-1]})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got[long]) != 1 || got[long][0].ID != d.ID || len(got) != 1 {
+			t.Errorf("looked up a long url: %+v", got)
+		}
+	}
+	found(st)
+	// A database that took the url before its index existed.
+	if _, err := st.Pool.Exec(ctx, `DROP INDEX documents_url_hash`); err != nil {
+		t.Fatal(err)
+	}
+	d2 := document(src.ID, "long2")
+	d2.URL = long + "/2"
+	if err := st.PutDocument(ctx, store.Fence{}, d2, nil, "m"); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	if st, err = store.Open(ctx, url, 2); err != nil {
+		t.Fatalf("starting on a database holding a long url: %v", err)
+	}
+	defer st.Close()
+	found(st)
 }

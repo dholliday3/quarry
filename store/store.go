@@ -291,8 +291,13 @@ CREATE TABLE IF NOT EXISTS partitions (
 	PRIMARY KEY (tenant_id, partition)
 );
 
--- Finds documents by url for lookups; most documents have one.
-CREATE INDEX IF NOT EXISTS documents_url ON documents (tenant_id, url) WHERE url <> '';
+-- Finds documents by url for lookups; most documents have one. A hash
+-- index, because a url has no length limit and a btree entry does (about
+-- 2.7 KB): one long url would fail its document's write, and this index's
+-- creation on a database already holding one. The lookup checks the
+-- tenant and the url itself on the rows it finds.
+DROP INDEX IF EXISTS documents_url;
+CREATE INDEX IF NOT EXISTS documents_url_hash ON documents USING hash (url) WHERE url <> '';
 
 -- The change log: every document written, whose ACL changed, or removed,
 -- kept for QUARRY_CHANGES_KEEP_DAYS. The trigger below writes it, so every
