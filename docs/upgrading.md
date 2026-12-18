@@ -61,12 +61,35 @@ speeds up listing the sources a person can read in; on a large database
 writes wait while it builds.
 
 The change log (`GET /v1/changes`) starts empty on an existing database:
-documents written before the upgrade appear once they next change. The
-first start that has it also builds an index of document urls
-(`documents_url`), for `POST /v1/lookup`; on a large database writes wait
-while it builds, as above. Older servers still running write to the log
-too (the triggers live in the database), so a rolling upgrade loses no
-entries; on Postgres the log needs Postgres 13 or later.
+documents written before the upgrade appear once they next change. On
+Postgres the log needs Postgres 13 or later. The first start that has it
+also builds an index of document urls, for `POST /v1/lookup`
+(`documents_url_hash` in Postgres, a hash index, so a url of any length
+fits; `documents_url` in SQLite); on a large database writes wait while it
+builds, as above.
+
+The same start adds a `version_hash` column to documents, empty to begin
+with (adding it is instant). It digests what readers see of a document, and
+the `version` in lookups and changes is made from it and the ACL, so
+indexing a document anew (a new embedding model) changes no version and
+logs nothing. A document written before the upgrade has none until its
+source next writes new content to it; until then its version is made from
+its ACL alone, and an upgrade's rebuild leaves it so. When its source does
+write it, its version changes once and the change is logged, like any
+other.
+
+Older servers still running write to the log too (the triggers live in the
+database), but not to `version_hash`: new content an older server writes
+keeps the document's version and is not logged (a new ACL or url still
+is). Stop older servers before starting this release, or, in a rolling
+upgrade, expect clients of the change log to miss content changes written
+in between.
+
+The log keeps an id, which every cursor names. On Postgres, a start that
+finds the log written under transaction ids the database has not reached
+yet (a dump restored into another cluster) keeps its entries, puts them
+before the ones to come, and gives the log a new id: readers' cursors are
+then answered 410 `cursor_expired`, and they start again without one.
 
 ## Admin token
 

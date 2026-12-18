@@ -125,7 +125,7 @@ Quarry logs every document written, given new permissions or removed, for
 
 | Key | Variable | Default | What it does | Security |
 | --- | --- | --- | --- | --- |
-| `changes.keep_days` | `QUARRY_CHANGES_KEEP_DAYS` | `30` | Days each entry of the change log is kept (1 to 3650); older ones are deleted every hour. A client that polls less often than this misses what fell out in between, and should read everything again. | |
+| `changes.keep_days` | `QUARRY_CHANGES_KEEP_DAYS` | `30` | Days each entry of the change log is kept (1 to 3650); older ones are deleted every hour. A client that polls less often than this misses what fell out in between: its cursor, from before entries deleted since, is answered 410 `cursor_expired`, and it should start again without one and check what it holds. | |
 
 ## assist
 
