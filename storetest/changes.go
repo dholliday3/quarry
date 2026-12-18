@@ -26,6 +26,7 @@ var changeTests = []struct {
 	{"ChangeLogPrune", changeLogPrune},
 	{"ChangeLogAnswersFromTheDocumentNow", changeLogAnswersNow},
 	{"ChangeLogBeforeVersionHashes", changeLogBeforeVersionHashes},
+	{"ChangeLogTimesAreNeverEarly", changeLogTimes},
 	{"LookupURIs", lookupURIs},
 }
 
@@ -548,5 +549,30 @@ func changeLogBeforeVersionHashes(t *testing.T, e *engine.Engine) {
 	expect(t, e, &cur, "a rebuild, then new content", id+" "+version(t, e, id))
 	if stored().VersionHash == "" {
 		t.Error("new content left the version hash empty")
+	}
+}
+
+// A change is dated no earlier than the second it was written in, rounded
+// up: a client compares it with times it took itself, and a change after
+// one of those must not read as before it.
+func changeLogTimes(t *testing.T, e *engine.Engine) {
+	src := source(t, e, "docs")
+	ceil := func(at time.Time) int64 {
+		if at.Equal(at.Truncate(time.Second)) {
+			return at.Unix()
+		}
+		return at.Unix() + 1
+	}
+	var cur store.ChangeCursor
+	for i := range 3 {
+		ext := fmt.Sprint(i)
+		before := time.Now()
+		apply(t, e, src.ID, doc(ext, "Doc", "text", acl.Public))
+		after := time.Now()
+		got := expect(t, e, &cur, "write "+ext, model.DocumentID(src.ID, ext)+" "+version(t, e, model.DocumentID(src.ID, ext)))
+		if len(got) == 1 && (got[0].At < ceil(before) || got[0].At > ceil(after)) {
+			t.Errorf("written between %v and %v, dated %d (%v)", before, after, got[0].At, time.Unix(got[0].At, 0))
+		}
+		time.Sleep(300 * time.Millisecond)
 	}
 }

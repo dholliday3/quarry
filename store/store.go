@@ -340,13 +340,16 @@ CREATE INDEX IF NOT EXISTS document_changes_document ON document_changes (docume
 -- One row of the log per document written, unless only what readers do
 -- not see changed: version_hash covers what they see, so a document
 -- indexed anew (an upgrade's rewrite, a new embedding model) logs nothing.
--- A new url logs both uris: the old one reads as removed. search_path is
+-- A new url logs both uris: the old one reads as removed. Times are the
+-- write's own (not its transaction's start), rounded up to the next
+-- second, so a change is never dated before it happened (a client compares
+-- them with times it took itself). search_path is
 -- fixed to the schema's, so a session with another one still finds the
 -- table.
 CREATE OR REPLACE FUNCTION quarry_log_document_change() RETURNS trigger
 LANGUAGE plpgsql SET search_path FROM CURRENT AS $fn$
 DECLARE
-	at bigint := floor(extract(epoch FROM now()))::bigint;
+	at bigint := ceil(extract(epoch FROM clock_timestamp()))::bigint;
 	old_uri text;
 	new_uri text;
 BEGIN

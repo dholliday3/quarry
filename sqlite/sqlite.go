@@ -428,14 +428,16 @@ CREATE INDEX IF NOT EXISTS document_changes_document ON document_changes (docume
 -- One row of the log per document written, unless only what readers do
 -- not see changed: version_hash covers what they see, so a document
 -- indexed anew (an upgrade's rewrite, a new embedding model) logs nothing.
--- A new url logs both uris: the old one reads as removed. Dropped and made
--- again on every open, so a newer build's definition replaces an older
--- one; the file lock means no other process writes meanwhile.
+-- A new url logs both uris: the old one reads as removed. Times are
+-- rounded up to the next second, so a change is never dated before it
+-- happened (a client compares them with times it took itself). Dropped
+-- and made again on every open, so a newer build's definition replaces an
+-- older one; the file lock means no other process writes meanwhile.
 DROP TRIGGER IF EXISTS documents_log_insert;
 CREATE TRIGGER documents_log_insert AFTER INSERT ON documents BEGIN
 	INSERT INTO document_changes (tenant_id, source_id, document_id, uri, changed_at)
 	VALUES (new.tenant_id, new.source_id, new.id, coalesce(nullif(new.url, ''), new.id),
-		CAST(strftime('%s', 'now') AS INTEGER));
+		CAST(ceil(unixepoch('subsec')) AS INTEGER));
 END;
 DROP TRIGGER IF EXISTS documents_log_update;
 CREATE TRIGGER documents_log_update AFTER UPDATE ON documents
@@ -444,17 +446,17 @@ WHEN coalesce(nullif(old.url, ''), old.id) IS NOT coalesce(nullif(new.url, ''), 
 BEGIN
 	INSERT INTO document_changes (tenant_id, source_id, document_id, uri, changed_at)
 	SELECT old.tenant_id, old.source_id, old.id, coalesce(nullif(old.url, ''), old.id),
-		CAST(strftime('%s', 'now') AS INTEGER)
+		CAST(ceil(unixepoch('subsec')) AS INTEGER)
 	WHERE coalesce(nullif(old.url, ''), old.id) IS NOT coalesce(nullif(new.url, ''), new.id);
 	INSERT INTO document_changes (tenant_id, source_id, document_id, uri, changed_at)
 	VALUES (new.tenant_id, new.source_id, new.id, coalesce(nullif(new.url, ''), new.id),
-		CAST(strftime('%s', 'now') AS INTEGER));
+		CAST(ceil(unixepoch('subsec')) AS INTEGER));
 END;
 DROP TRIGGER IF EXISTS documents_log_delete;
 CREATE TRIGGER documents_log_delete AFTER DELETE ON documents BEGIN
 	INSERT INTO document_changes (tenant_id, source_id, document_id, uri, changed_at)
 	VALUES (old.tenant_id, old.source_id, old.id, coalesce(nullif(old.url, ''), old.id),
-		CAST(strftime('%s', 'now') AS INTEGER));
+		CAST(ceil(unixepoch('subsec')) AS INTEGER));
 END;
 
 CREATE TABLE IF NOT EXISTS quarry_meta (
