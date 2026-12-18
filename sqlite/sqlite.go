@@ -464,6 +464,14 @@ CREATE TABLE IF NOT EXISTS quarry_meta (
 	value TEXT NOT NULL
 );
 
+-- The change log's id, in every cursor (see store.ChangeCursor), and each
+-- tenant's highest entry pruned (see DB.PruneChanges).
+INSERT OR IGNORE INTO quarry_meta (key, value) VALUES ('change_log.id', lower(hex(randomblob(16))));
+CREATE TABLE IF NOT EXISTS document_changes_pruned (
+	tenant_id TEXT PRIMARY KEY,
+	seq       INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS sync_runs (
 	id          INTEGER PRIMARY KEY,
 	tenant_id   TEXT NOT NULL REFERENCES tenants ON DELETE CASCADE,

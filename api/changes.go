@@ -131,13 +131,26 @@ func (s *server) changes(w http.ResponseWriter, r *http.Request, c *caller) erro
 	if errors.Is(err, store.ErrBadCursor) {
 		return badRequest("cursor is not one this route gave")
 	}
-	if err != nil {
-		return err
+	if err == nil {
+		var page store.ChangePage
+		if page, err = s.Engine.Store.Changes(r.Context(), c.tenant, after, limit, c.principal.Sources); err == nil {
+			return writeChanges(w, page)
+		}
 	}
-	page, err := s.Engine.Store.Changes(r.Context(), c.tenant, after, limit, c.principal.Sources)
-	if err != nil {
-		return err
+	if errors.Is(err, store.ErrCursorExpired) {
+		return errCursorExpired
 	}
+	return err
+}
+
+// errCursorExpired answers a cursor the change log can no longer read on
+// from (see store.ErrCursorExpired).
+var errCursorExpired = newError(http.StatusGone, "cursor_expired",
+	"the change log no longer holds everything after this cursor (entries past changes.keep_days were deleted, "+
+		"or the database was restored or moved); start again without a cursor, and check what you hold against POST /v1/lookup")
+
+// writeChanges answers a page of the change log.
+func writeChanges(w http.ResponseWriter, page store.ChangePage) error {
 	out := make([]changeEntry, len(page.Changes))
 	for i, ch := range page.Changes {
 		out[i] = changeEntry{URI: ch.URI, Removed: ch.Removed, UpdatedAt: ch.At}

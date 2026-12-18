@@ -2,6 +2,7 @@ package storetest
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -27,6 +28,7 @@ var changeTests = []struct {
 	{"ChangeLogAnswersFromTheDocumentNow", changeLogAnswersNow},
 	{"ChangeLogBeforeVersionHashes", changeLogBeforeVersionHashes},
 	{"ChangeLogTimesAreNeverEarly", changeLogTimes},
+	{"ChangeLogCursorsExpire", changeLogCursorsExpire},
 	{"LookupURIs", lookupURIs},
 }
 
@@ -574,5 +576,73 @@ func changeLogTimes(t *testing.T, e *engine.Engine) {
 			t.Errorf("written between %v and %v, dated %d (%v)", before, after, got[0].At, time.Unix(got[0].At, 0))
 		}
 		time.Sleep(300 * time.Millisecond)
+	}
+}
+
+// A cursor of another log, or from before an entry since pruned, has
+// expired; one at or after every entry pruned reads on.
+func changeLogCursorsExpire(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src := source(t, e, "docs")
+	expired := func(after store.ChangeCursor, what string) {
+		t.Helper()
+		if _, err := e.Store.Changes(ctx, Tenant, after, 10, nil); !errors.Is(err, store.ErrCursorExpired) {
+			t.Errorf("%s: %v, want expired", what, err)
+		}
+	}
+	reads := func(after store.ChangeCursor, what string) {
+		t.Helper()
+		if _, err := e.Store.Changes(ctx, Tenant, after, 10, nil); err != nil {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
+	empty, err := e.Store.Changes(ctx, Tenant, store.ChangeCursor{}, 10, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if empty.Next.Log == "" {
+		t.Fatal("a cursor that names no log")
+	}
+	other := empty.Next
+	other.Log = "0123456789abcdef"
+	expired(other, "another log's cursor")
+
+	// Entries a second apart, so a prune can take the first alone.
+	apply(t, e, src.ID, doc("1", "One", "one", acl.Public))
+	settled(t, e, empty.Next, 1)
+	first, err := e.Store.Changes(ctx, Tenant, empty.Next, 10, nil)
+	if err != nil || len(first.Changes) != 1 {
+		t.Fatalf("the first entry: %+v, %v", first, err)
+	}
+	time.Sleep(time.Until(time.Unix(first.Changes[0].At, 0)) + 50*time.Millisecond)
+	apply(t, e, src.ID, doc("2", "Two", "two", acl.Public))
+	settled(t, e, first.Next, 1)
+	// Exactly at the first entry: a page of one with more to come ends there.
+	at, err := e.Store.Changes(ctx, Tenant, empty.Next, 1, nil)
+	if err != nil || !at.More {
+		t.Fatalf("a page of one: %+v, %v", at, err)
+	}
+	all, end := changeLog(t, e, store.ChangeCursor{})
+	if len(all) != 2 || all[1].At <= all[0].At {
+		t.Fatalf("entries %+v", all)
+	}
+	if n, err := e.Store.PruneChanges(ctx, time.Unix(all[1].At, 0)); err != nil || n != 1 {
+		t.Fatalf("pruning the first entry: %d, %v", n, err)
+	}
+	expired(empty.Next, "a cursor before the entry pruned")
+	if p, err := e.Store.Changes(ctx, Tenant, at.Next, 10, nil); err != nil || len(p.Changes) != 1 || p.Changes[0].DocumentID != model.DocumentID(src.ID, "2") {
+		t.Errorf("a cursor at the entry pruned: %+v, %v", p, err)
+	}
+	reads(end, "a cursor after it")
+	reads(store.ChangeCursor{}, "no cursor")
+	if got, _ := changeLog(t, e, store.ChangeCursor{}); len(got) != 1 {
+		t.Errorf("from the start after pruning: %v", describe(got))
+	}
+	// Another tenant's prune is not this tenant's.
+	if err := e.Store.EnsureTenant(ctx, "other", "Other"); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := e.Store.Changes(ctx, "other", empty.Next, 10, nil); err != nil || len(p.Changes) != 0 {
+		t.Errorf("another tenant: %+v, %v", p, err)
 	}
 }

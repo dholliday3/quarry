@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
@@ -389,5 +390,78 @@ func TestPreReleaseLogIsReplaced(t *testing.T) {
 	}
 	if err := st.PutDocument(ctx, store.Fence{}, document(src.ID, "a"), nil, "m"); err != nil {
 		t.Fatalf("writing into the new log: %v", err)
+	}
+}
+
+// A dump restored into another cluster brings its log, written under
+// transaction ids the new cluster has not reached. Cursors into it expire:
+// at once, a cursor past every id the database has given out; on the next
+// start, every cursor of the log, which is put in order before the entries
+// to come and given a new id.
+func TestRestoredLogStartsOver(t *testing.T) {
+	ctx := context.Background()
+	url := testdb.URL(t)
+	st, err := store.Open(ctx, url, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.EnsureTenant(ctx, testenv.Tenant, "Test"); err != nil {
+		t.Fatal(err)
+	}
+	src, err := st.CreateSource(ctx, model.Source{TenantID: testenv.Tenant, Kind: "push", Name: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ext := range []string{"a", "b"} {
+		if err := st.PutDocument(ctx, store.Fence{}, document(src.ID, ext), nil, "m"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var before store.ChangePage
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline) && len(before.Changes) < 2; time.Sleep(10 * time.Millisecond) {
+		if before, err = st.Changes(ctx, testenv.Tenant, store.ChangeCursor{}, 10, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(before.Changes) != 2 {
+		t.Fatalf("before: %+v", before)
+	}
+	// As if written by a cluster far ahead of this one.
+	const ahead = 1 << 40
+	if _, err := st.Pool.Exec(ctx, `UPDATE document_changes SET xid = ($1::bigint + seq)::text::xid8`, int64(ahead)); err != nil {
+		t.Fatal(err)
+	}
+	past := before.Next
+	past.TX = ahead + 100
+	if _, err := st.Changes(ctx, testenv.Tenant, past, 10, nil); !errors.Is(err, store.ErrCursorExpired) {
+		t.Errorf("a cursor past every transaction: %v", err)
+	}
+	st.Close()
+	if st, err = store.Open(ctx, url, 2); err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.Changes(ctx, testenv.Tenant, before.Next, 10, nil); !errors.Is(err, store.ErrCursorExpired) {
+		t.Errorf("a cursor of the log before: %v", err)
+	}
+	if err := st.PutDocument(ctx, store.Fence{}, document(src.ID, "c"), nil, "m"); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline) && len(got) < 3; time.Sleep(10 * time.Millisecond) {
+		p, err := st.Changes(ctx, testenv.Tenant, store.ChangeCursor{}, 10, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.Next.Log == before.Next.Log {
+			t.Fatal("the log kept its id")
+		}
+		got = nil
+		for _, c := range p.Changes {
+			got = append(got, c.DocumentID)
+		}
+	}
+	if want := []string{model.DocumentID(src.ID, "a"), model.DocumentID(src.ID, "b"), model.DocumentID(src.ID, "c")}; !slices.Equal(got, want) {
+		t.Errorf("after the restore: %v, want %v", got, want)
 	}
 }

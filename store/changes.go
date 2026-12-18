@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/dholliday3/quarry/model"
 )
 
@@ -47,18 +49,25 @@ func (c Change) Version() string { return model.Version(c.VersionHash, c.ACL) }
 // commits, so reading by Seq alone could step past an entry that commits
 // later under a lower number. SQLite has one writer, so entries commit in
 // Seq order and TX is always 0.
+//
+// Log names the log the cursor is a place in: an id each database makes
+// once, and a new one when its log starts over (on Postgres, when it finds
+// its log was written under transaction ids it has not reached, as after a
+// dump and restore). A cursor of another log has expired. The zero cursor
+// has none, and is good in any log.
 type ChangeCursor struct {
+	Log     string
 	TX, Seq int64
 }
 
-// less orders cursors.
-func (c ChangeCursor) less(o ChangeCursor) bool {
+// Less orders places in one log.
+func (c ChangeCursor) Less(o ChangeCursor) bool {
 	return c.TX < o.TX || (c.TX == o.TX && c.Seq < o.Seq)
 }
 
 // Max is the later of two cursors.
 func (c ChangeCursor) Max(o ChangeCursor) ChangeCursor {
-	if c.less(o) {
+	if c.Less(o) {
 		return o
 	}
 	return c
@@ -66,11 +75,22 @@ func (c ChangeCursor) Max(o ChangeCursor) ChangeCursor {
 
 // String encodes the cursor for clients, who treat it as opaque.
 func (c ChangeCursor) String() string {
-	return "c1." + strconv.FormatInt(c.TX, 10) + "." + strconv.FormatInt(c.Seq, 10)
+	return cursorVersion + "." + c.Log + "." + strconv.FormatInt(c.TX, 10) + "." + strconv.FormatInt(c.Seq, 10)
 }
+
+// cursorVersion begins every cursor String makes. c1 cursors, which named
+// no log, came from builds before the log was released.
+const cursorVersion = "c2"
 
 // ErrBadCursor is returned for a cursor String did not make.
 var ErrBadCursor = errors.New("malformed change cursor")
+
+// ErrCursorExpired is returned for a cursor the log can no longer read on
+// from: one of another log (see ChangeCursor), past every transaction the
+// database has started, from before entries since pruned, or from an
+// older build. Its reader starts again without one, and checks what it
+// holds against the documents as they are.
+var ErrCursorExpired = errors.New("change cursor expired")
 
 // ParseChangeCursor reads a cursor String made. An empty string is the
 // zero cursor.
@@ -79,16 +99,57 @@ func ParseChangeCursor(s string) (ChangeCursor, error) {
 		return ChangeCursor{}, nil
 	}
 	parts := strings.Split(s, ".")
-	if len(parts) != 3 || parts[0] != "c1" {
-		return ChangeCursor{}, ErrBadCursor
+	number := func(p string) (int64, bool) {
+		n, err := strconv.ParseInt(p, 10, 64)
+		return n, err == nil && n >= 0 && strconv.FormatInt(n, 10) == p
 	}
-	tx, err1 := strconv.ParseInt(parts[1], 10, 64)
-	seq, err2 := strconv.ParseInt(parts[2], 10, 64)
-	if err1 != nil || err2 != nil || tx < 0 || seq < 0 ||
-		strconv.FormatInt(tx, 10) != parts[1] || strconv.FormatInt(seq, 10) != parts[2] {
-		return ChangeCursor{}, ErrBadCursor
+	switch {
+	case len(parts) == 3 && parts[0] == "c1":
+		_, ok1 := number(parts[1])
+		_, ok2 := number(parts[2])
+		if ok1 && ok2 {
+			return ChangeCursor{}, ErrCursorExpired
+		}
+	case len(parts) == 4 && parts[0] == cursorVersion && isLogID(parts[1]):
+		tx, ok1 := number(parts[2])
+		seq, ok2 := number(parts[3])
+		if ok1 && ok2 {
+			return ChangeCursor{Log: parts[1], TX: tx, Seq: seq}, nil
+		}
 	}
-	return ChangeCursor{TX: tx, Seq: seq}, nil
+	return ChangeCursor{}, ErrBadCursor
+}
+
+// isLogID reports whether s could be a log id: lowercase hex, as the
+// backends make them.
+func isLogID(s string) bool {
+	if s == "" || len(s) > 64 {
+		return false
+	}
+	for _, r := range s {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// MetaChangeLogID is the quarry_meta key of the database's log id (see
+// ChangeCursor).
+const MetaChangeLogID = "change_log.id"
+
+// CheckCursor returns ErrCursorExpired when after cannot be read on from in
+// the log named log, whose highest entry pruned is pruned (the zero cursor
+// when none was): after is of another log, or before an entry pruned, which
+// its reader never saw. A cursor at or after every entry pruned is good.
+func CheckCursor(after ChangeCursor, log string, pruned ChangeCursor) error {
+	if after.Log == "" {
+		return nil // the start: whatever the log still keeps
+	}
+	if after.Log != log || after.Less(pruned) {
+		return ErrCursorExpired
+	}
+	return nil
 }
 
 // ChangePage is one read of the change log.
@@ -104,15 +165,18 @@ type ChangePage struct {
 
 // PageOf makes a page of rows read with limit+1, whose cursors are
 // cursors. after is where the read began, and horizon a cursor before
-// which every entry was committed when the read began: when there is no
-// further page, the next read starts there, past entries the read skipped.
-// A uri's entries in the page are answered alike, so only its last stays,
-// in its place; the cursor still ends the page.
+// which every entry was committed when the read began, in the log it
+// names: when there is no further page, the next read starts there, past
+// entries the read skipped. A uri's entries in the page are answered
+// alike, so only its last stays, in its place; the cursor still ends the
+// page.
 func PageOf(rows []Change, cursors []ChangeCursor, limit int, after, horizon ChangeCursor) ChangePage {
+	p := ChangePage{Changes: lastPerURI(rows), Next: after.Max(horizon)}
 	if len(rows) > limit {
-		return ChangePage{Changes: lastPerURI(rows[:limit]), Next: cursors[limit-1], More: true}
+		p = ChangePage{Changes: lastPerURI(rows[:limit]), Next: cursors[limit-1], More: true}
 	}
-	return ChangePage{Changes: lastPerURI(rows), Next: after.Max(horizon)}
+	p.Next.Log = horizon.Log
+	return p
 }
 
 // lastPerURI keeps each uri's last entry, in order.
@@ -183,9 +247,21 @@ func (s *Store) Changes(ctx context.Context, tenantID string, after ChangeCursor
 	// entry still to come belongs to this one or a newer one. Read first,
 	// in its own statement, so the entries it vouches for are visible to
 	// the read that follows.
-	var horizon int64
-	if err := s.Pool.QueryRow(ctx, `SELECT pg_snapshot_xmin(pg_current_snapshot())::text::bigint`).Scan(&horizon); err != nil {
+	// The newest transaction id given out (xmax) bounds a good cursor's: a
+	// cursor past it is of a log written under ids this database has not
+	// reached, as before a dump and restore.
+	var horizon, newest int64
+	var log string
+	if err := s.Pool.QueryRow(ctx, `SELECT pg_snapshot_xmin(s)::text::bigint, pg_snapshot_xmax(s)::text::bigint,
+			COALESCE((SELECT value FROM quarry_meta WHERE key = $1), '')
+		FROM pg_current_snapshot() s`, MetaChangeLogID).Scan(&horizon, &newest, &log); err != nil {
 		return ChangePage{}, err
+	}
+	if log == "" {
+		return ChangePage{}, errors.New("changes: the database has no change log id")
+	}
+	if after.Log != "" && after.TX > newest {
+		return ChangePage{}, ErrCursorExpired
 	}
 	// Entries in log order, each answered from its document now. The
 	// output's transaction column is named tx, so ORDER BY xid is the
@@ -226,21 +302,48 @@ func (s *Store) Changes(ctx context.Context, tenantID string, after ChangeCursor
 	if err := rows.Err(); err != nil {
 		return ChangePage{}, err
 	}
-	return PageOf(out, cursors, limit, after, ChangeCursor{TX: horizon}), nil
+	rows.Close()
+	// Read after the entries: a prune that removed any the read could have
+	// returned has committed by now, so it is seen here.
+	var pruned ChangeCursor
+	err = s.Pool.QueryRow(ctx, `SELECT xid::text::bigint, seq FROM document_changes_pruned WHERE tenant_id = $1`,
+		tenantID).Scan(&pruned.TX, &pruned.Seq)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return ChangePage{}, err
+	}
+	if err := CheckCursor(after, log, pruned); err != nil {
+		return ChangePage{}, err
+	}
+	return PageOf(out, cursors, limit, after, ChangeCursor{Log: log, TX: horizon}), nil
 }
 
 // PruneChanges deletes change log entries recorded before the time, a
-// chunk per transaction.
+// chunk per transaction, and records each tenant's highest entry pruned,
+// so a cursor before it is answered as expired rather than read on past
+// what its reader never saw. Servers prune concurrently: the record only
+// moves forward.
 func (s *Store) PruneChanges(ctx context.Context, before time.Time) (int64, error) {
 	var total int64
 	for {
-		tag, err := s.Pool.Exec(ctx, `DELETE FROM document_changes WHERE seq = ANY(ARRAY(
-			SELECT seq FROM document_changes WHERE changed_at < $1 LIMIT $2))`, before.Unix(), deleteChunk)
+		var n int64
+		err := s.Pool.QueryRow(ctx, `
+			WITH gone AS (
+				DELETE FROM document_changes WHERE seq = ANY(ARRAY(
+					SELECT seq FROM document_changes WHERE changed_at < $1 LIMIT $2))
+				RETURNING tenant_id, xid, seq
+			), top AS (
+				SELECT DISTINCT ON (tenant_id) tenant_id, xid, seq FROM gone ORDER BY tenant_id, xid DESC, seq DESC
+			), mark AS (
+				INSERT INTO document_changes_pruned AS p (tenant_id, xid, seq) SELECT tenant_id, xid, seq FROM top
+				ON CONFLICT (tenant_id) DO UPDATE SET xid = EXCLUDED.xid, seq = EXCLUDED.seq
+				WHERE (p.xid, p.seq) < (EXCLUDED.xid, EXCLUDED.seq)
+			)
+			SELECT count(*) FROM gone`, before.Unix(), deleteChunk).Scan(&n)
 		if err != nil {
 			return total, err
 		}
-		total += tag.RowsAffected()
-		if tag.RowsAffected() < int64(deleteChunk) {
+		total += n
+		if n < int64(deleteChunk) {
 			return total, nil
 		}
 	}

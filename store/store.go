@@ -337,6 +337,31 @@ CREATE INDEX IF NOT EXISTS document_changes_at ON document_changes (changed_at);
 -- When a document last changed under a uri, for a read's answer.
 CREATE INDEX IF NOT EXISTS document_changes_document ON document_changes (document_id, changed_at);
 
+-- Each tenant's highest entry pruned (see Store.PruneChanges).
+CREATE TABLE IF NOT EXISTS document_changes_pruned (
+	tenant_id text PRIMARY KEY,
+	xid       xid8 NOT NULL,
+	seq       bigint NOT NULL
+);
+
+-- The log's id, in every cursor (see store.ChangeCursor). A log written
+-- under transaction ids this database has not reached, as after a dump and
+-- restore into another cluster, cannot be read in order with the entries
+-- to come: its entries are put before them all (xid 0, in seq order) and
+-- the log gets a new id, so cursors into the old order expire.
+INSERT INTO quarry_meta (key, value) VALUES ('change_log.id', replace(gen_random_uuid()::text, '-', ''))
+	ON CONFLICT (key) DO NOTHING;
+DO $do$
+BEGIN
+	IF EXISTS (SELECT 1 FROM document_changes WHERE seq = (SELECT max(seq) FROM document_changes)
+			AND xid >= pg_current_xact_id()) THEN
+		UPDATE document_changes SET xid = '0';
+		UPDATE document_changes_pruned SET xid = '0';
+		UPDATE quarry_meta SET value = replace(gen_random_uuid()::text, '-', '') WHERE key = 'change_log.id';
+	END IF;
+END
+$do$;
+
 -- One row of the log per document written, unless only what readers do
 -- not see changed: version_hash covers what they see, so a document
 -- indexed anew (an upgrade's rewrite, a new embedding model) logs nothing.

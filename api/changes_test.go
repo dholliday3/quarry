@@ -333,9 +333,23 @@ func TestChanges(t *testing.T) {
 		t.Errorf("with a principal that is not an email: %d %s", r.status, r.body)
 	}
 	// Bad requests, and tokens that may not read the log.
-	for _, q := range []string{"limit=0", "limit=501", "limit=x", "limit=-1", "cursor=nope", "cursor=c1.1", "cursor=c1.-1.2", "cursor=c1.01.2"} {
+	for _, q := range []string{"limit=0", "limit=501", "limit=x", "limit=-1", "cursor=nope", "cursor=c1.1", "cursor=c1.-1.2", "cursor=c1.01.2",
+		"cursor=c2.1.2", "cursor=c2.XYZ.1.2", "cursor=c2.ab.1.-2"} {
 		if r := en.do("GET", "/v1/changes?"+q, en.admin, nil, nil); r.status != http.StatusBadRequest {
 			t.Errorf("%s: %d %s", q, r.status, r.body)
+		}
+	}
+	// Cursors the log can no longer read on from: an older build's, and
+	// another log's.
+	logID := strings.Split(cur, ".")[1]
+	otherLog := "0123456789abcdef"
+	if logID == otherLog {
+		otherLog = "fedcba9876543210"
+	}
+	for _, c := range []string{"c1.5.6", strings.Replace(cur, logID, otherLog, 1)} {
+		r := en.do("GET", "/v1/changes?cursor="+url.QueryEscape(c), en.admin, nil, nil)
+		if r.status != http.StatusGone || r.json(t)["error"].(map[string]any)["code"] != "cursor_expired" {
+			t.Errorf("%s: %d %s", c, r.status, r.body)
 		}
 	}
 	if p := en.changes(en.admin, "", 500); len(p.Changes) == 0 {
