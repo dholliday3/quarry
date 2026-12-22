@@ -111,12 +111,13 @@ func styleOf(id string, custom map[string]string) dateStyle {
 	return dateStyle{date: strings.ContainsAny(code, "yd") || (strings.Contains(code, "m") && !clock), clock: clock}
 }
 
-// text writes a numeric cell's value as the date or time its style shows;
-// a value of any other style, or out of a date's range, stays as it is.
+// text writes a numeric cell's value as the date or time its style shows,
+// and one of any other style as a plain number; one out of a date's range
+// stays as it is.
 func (d dateStyles) text(style, value string) string {
 	s, ok := d.byIndex[style]
 	if !ok {
-		return value
+		return plainNumber(value)
 	}
 	days, err := strconv.ParseFloat(value, 64)
 	if err != nil || days < 0 || days >= 2958466 { // the year 10000
@@ -135,4 +136,16 @@ func (d dateStyles) text(style, value string) string {
 		return at.Format("2006-01-02")
 	}
 	return at.Format(clock)
+}
+
+// plainNumber writes a number stored as 12000.0 or 1.2E7, as some programs
+// do, the way a sheet shows it: 12000 and 12000000, to the 15 digits a sheet
+// keeps. Any other value stays as it is.
+func plainNumber(value string) string {
+	n, err := strconv.ParseFloat(value, 64)
+	if err != nil || !strings.ContainsAny(value, ".eE") || math.Abs(n) >= 1e21 || (n != 0 && math.Abs(n) < 1e-9) {
+		return value
+	}
+	n, _ = strconv.ParseFloat(strconv.FormatFloat(n, 'g', 15, 64), 64)
+	return strconv.FormatFloat(n, 'f', -1, 64)
 }

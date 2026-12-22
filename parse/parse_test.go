@@ -75,6 +75,18 @@ func TestXlsxDates(t *testing.T) {
 	}
 }
 
+// Numbers read as a sheet shows them, however the program that wrote the file
+// stored them.
+func TestXlsxNumbers(t *testing.T) {
+	for stored, want := range map[string]string{"12000": "12000", "12000.0": "12000", "1.2E7": "12000000", "0.30000000000000004": "0.3",
+		"-2.50": "-2.5", "1e-05": "0.00001", "1E+300": "1E+300", "0012": "0012", "n/a.": "n/a.", "12345678901234567890": "12345678901234567890"} {
+		doc := zipOf(t, map[string]string{"xl/worksheets/sheet1.xml": `<worksheet><sheetData><row><c><v>` + stored + `</v></c></row></sheetData></worksheet>`})
+		if got, err := Extract("book.xlsx", doc); err != nil || got != want {
+			t.Errorf("%s: got %q %v, want %q", stored, got, err, want)
+		}
+	}
+}
+
 func TestUnsupportedAndTooLarge(t *testing.T) {
 	if _, err := Extract("a.exe", nil); err == nil {
 		t.Fatal("exe should be unsupported")
