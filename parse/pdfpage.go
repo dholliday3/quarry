@@ -149,8 +149,11 @@ func (w *pdfPage) advance(x float64) { w.text = shift(x*w.scale, 0).then(w.text)
 
 // show writes one string and moves past it.
 func (w *pdfPage) show(raw string) {
-	if raw == "" || w.font == nil || w.out.Len() > MaxTextBytes {
+	if raw == "" || w.out.Len() > MaxTextBytes {
 		return
+	}
+	if w.font == nil { // none was set; its text is still text
+		w.font = w.fontNamed("")
 	}
 	s := w.font.enc.Decode(raw)
 	at := w.text.then(w.ctm)
@@ -230,10 +233,18 @@ func (w *pdfPage) fontNamed(name string) *pdfFont {
 	src := w.page.Font(name)
 	f := &pdfFont{enc: src.Encoder(), widths: map[int]float64{}, other: unknownWidth}
 	w.fonts[name] = f
+	f.readWidths(src)
+	return f
+}
+
+// readWidths reads the widths of a font's glyphs. Damaged ones leave the rest
+// unknown: they say where text goes, not what it is.
+func (f *pdfFont) readWidths(src pdf.Font) {
+	defer func() { _ = recover() }()
 	if src.V.Key("Subtype").Name() == "Type0" {
 		f.wide = true
 		f.cidWidths(src.V.Key("DescendantFonts").Index(0))
-		return f
+		return
 	}
 	unit := 1.0
 	if m := src.V.Key("FontMatrix"); m.Len() == 6 { // Type3
@@ -243,7 +254,6 @@ func (w *pdfPage) fontNamed(name string) *pdfFont {
 	for i, width := range src.Widths() {
 		f.widths[first+i] = width * unit
 	}
-	return f
 }
 
 // cidWidths reads a Type0 font's widths: its W array holds runs of either

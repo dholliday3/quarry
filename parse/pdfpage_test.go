@@ -61,6 +61,9 @@ func TestPDFWordsAndLines(t *testing.T) {
 		// "all" ends 12 points on, where the next run starts: one word.
 		"two-byte glyphs placed run by run": {"BT /F1 12 Tf 1 0 0 1 72 700 Tm <0061006c006c> Tj 1 0 0 1 84 700 Tm <00610061> Tj 1 0 0 1 102 700 Tm <0061> Tj ET",
 			"allaa a", wide},
+		"text with no font set": {"q /F1 12 Tf BT 72 700 Td (one) Tj ET Q BT 72 600 Td (two) Tj ET", "one\ntwo", helvetica},
+		"widths that can't be read": {"BT /F1 12 Tf 72 700 Td (Enterprise plan) Tj ET", "Enterprise plan",
+			[]string{"<< /Type /Font /Subtype /Type1 /BaseFont /X /FirstChar 32 /Widths 5 0 R >>", ") damaged"}},
 	} {
 		got, err := Extract("a.pdf", pdfOf(c.content, c.fonts...))
 		if err != nil || got != c.want {
