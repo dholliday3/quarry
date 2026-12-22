@@ -90,9 +90,17 @@ func (s *Stats) Add(o Stats) {
 	s.Failed += o.Failed
 }
 
-// Apply applies events in order for one source.
-func (e *Engine) Apply(ctx context.Context, f store.Fence, tenantID, sourceID string, events []connector.Event) (Stats, error) {
-	var st Stats
+// Apply applies events in order for one source. If text cannot be embedded,
+// it is not stored and Apply fails, but only once the other events, the
+// deletes and permission changes among them, have been applied.
+func (e *Engine) Apply(ctx context.Context, f store.Fence, tenantID, sourceID string, events []connector.Event) (st Stats, err error) {
+	var down error             // the first failure to embed
+	stale := map[string]bool{} // documents whose newer text it kept out
+	defer func() {
+		if err == nil {
+			err = down
+		}
+	}()
 	src, err := e.Store.GetSource(ctx, tenantID, sourceID)
 	if err != nil {
 		return st, fmt.Errorf("source %s: %w", sourceID, err)
@@ -107,10 +115,16 @@ func (e *Engine) Apply(ctx context.Context, f store.Fence, tenantID, sourceID st
 		if len(pending) == 0 {
 			return nil
 		}
-		up, same, failed, err := e.upsert(ctx, f, src, pending)
+		up, same, failed, err := e.upsert(ctx, f, src, pending, down)
 		st.Upserted += up
 		st.Unchanged += same
 		st.Failed += failed
+		if errors.As(err, new(notEmbedded)) && ctx.Err() == nil {
+			for _, d := range pending {
+				stale[d.ExternalID] = true
+			}
+			down, err = err, nil
+		}
 		pending = pending[:0]
 		passages = 0
 		clear(queued)
@@ -122,7 +136,7 @@ func (e *Engine) Apply(ctx context.Context, f store.Fence, tenantID, sourceID st
 		if len(aclQueue) == 0 {
 			return nil
 		}
-		n, failed, err := e.refreshACLs(ctx, f, src, aclQueue)
+		n, failed, err := e.refreshACLs(ctx, f, src, aclQueue, stale)
 		st.Upserted += n
 		st.Failed += failed
 		clear(aclQueue)
@@ -252,9 +266,10 @@ func aboutPassages(d connector.Document) int {
 
 // refreshACLs applies SetACL events: each stored document of the source
 // named whose ACL differs is given the new one; ids not stored are
-// skipped. It returns how many changed, and how many could not (see
-// setACLs).
-func (e *Engine) refreshACLs(ctx context.Context, f store.Fence, src model.Source, byExternal map[string][]string) (changed, failed int, err error) {
+// skipped. The new ACL of a stale document is for text not stored yet, so
+// the stored text is open only to people both allow. It returns how many
+// changed, and how many could not (see setACLs).
+func (e *Engine) refreshACLs(ctx context.Context, f store.Fence, src model.Source, byExternal map[string][]string, stale map[string]bool) (changed, failed int, err error) {
 	ids := make([]string, 0, len(byExternal))
 	next := make(map[string][]string, len(byExternal))
 	for ext, tokens := range byExternal {
@@ -274,6 +289,11 @@ func (e *Engine) refreshACLs(ctx context.Context, f store.Fence, src model.Sourc
 	states, err := e.Store.DocStates(ctx, ids)
 	if err != nil {
 		return 0, 0, err
+	}
+	for ext := range next {
+		if old, ok := states[model.DocumentID(src.ID, ext)]; ok && stale[ext] {
+			next[ext] = acl.Narrow(old.ACL, next[ext])
+		}
 	}
 	maps.DeleteFunc(next, func(ext string, tokens []string) bool {
 		old, ok := states[model.DocumentID(src.ID, ext)]
@@ -383,8 +403,16 @@ func sameStrings(a, b []string) bool {
 	return true
 }
 
-func (e *Engine) upsert(ctx context.Context, f store.Fence, src model.Source, docs []connector.Document) (upserted, unchanged, failed int, err error) {
-	return e.upsertExpecting(ctx, f, src, docs, nil)
+// notEmbedded is a failure to embed: the documents' new text was not
+// stored, but their permission changes were.
+type notEmbedded struct{ error }
+
+func (e notEmbedded) Unwrap() error { return e.error }
+
+// upsert applies a source's Upserts. With down, an earlier failure to
+// embed, it embeds nothing and returns down if there was text to embed.
+func (e *Engine) upsert(ctx context.Context, f store.Fence, src model.Source, docs []connector.Document, down error) (upserted, unchanged, failed int, err error) {
+	return e.upsertExpecting(ctx, f, src, docs, nil, down)
 }
 
 // upsertExpecting writes docs. With expect (the state each document was
@@ -392,7 +420,7 @@ func (e *Engine) upsert(ctx context.Context, f store.Fence, src model.Source, do
 // events: change detection compares with expect instead of reading the
 // store again, and each write happens only if the document is still stored
 // that way (store.DocumentWrite.Expect).
-func (e *Engine) upsertExpecting(ctx context.Context, f store.Fence, src model.Source, docs []connector.Document, expect map[string]store.DocState) (upserted, unchanged, failed int, err error) {
+func (e *Engine) upsertExpecting(ctx context.Context, f store.Fence, src model.Source, docs []connector.Document, expect map[string]store.DocState, down error) (upserted, unchanged, failed int, err error) {
 	tenantID, sourceID := src.TenantID, src.ID
 	preps := make([]prepared, 0, len(docs))
 	ids := make([]string, 0, len(docs))
@@ -505,9 +533,12 @@ func (e *Engine) upsertExpecting(ctx context.Context, f store.Fence, src model.S
 	}
 	var vectors [][]float32
 	if len(texts) > 0 {
+		if down != nil {
+			return upserted, unchanged, failed, down
+		}
 		var dims int
 		if vectors, dims, err = e.embedPassages(ctx, texts); err != nil {
-			return upserted, unchanged, failed, err
+			return upserted, unchanged, failed, notEmbedded{err}
 		}
 		if d, ok := e.Index.(dimsEnsurer); ok {
 			if err := d.EnsureDims(ctx, dims); err != nil {

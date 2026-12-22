@@ -46,6 +46,7 @@ func Run(t *testing.T, f Factory) {
 		{"UnchangedSkippedAndACLChangesApply", unchangedSkippedAndACLChangesApply},
 		{"ACLNarrowingAppliesToEveryMode", aclNarrowing},
 		{"PermissionsNarrowWhileEmbeddingsAreDown", narrowingWithoutEmbeddings},
+		{"LaterEventsApplyWhileEmbeddingsAreDown", laterEventsWithoutEmbeddings},
 		{"RefusedPassagesAreFoundByKeyword", refusedPassages},
 		{"AHungEmbedderLeavesKeywords", hungEmbedder},
 		{"SetACLEventChangesOnlyTheACL", setACLEvent},
@@ -287,6 +288,46 @@ func narrowingWithoutEmbeddings(t *testing.T, e *engine.Engine) {
 	}
 	if got := titles(t, e, "cfo@x.com", q); len(got) != 3 {
 		t.Errorf("the cfo should still find all three: %v", got)
+	}
+}
+
+// Text that cannot be embedded holds back none of the deletes and
+// permission changes after it, and a new ACL for text not yet stored opens
+// the stored text to nobody new.
+func laterEventsWithoutEmbeddings(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src := source(t, e, "docs")
+	eng := connector.Group{Group: "group:docs:eng", Members: []string{"bob@x.com"}}
+	apply(t, e, src.ID, eng,
+		doc("1", "Salary one", "salary", acl.Public), doc("2", "Salary two", "salary", acl.Public),
+		doc("3", "Salary three", "salary", acl.Public), doc("4", "Salary four", "salary", eng.Group),
+		doc("5", "Salary five", "salary with names", "user:cfo@x.com"))
+	works := e.Embedder
+	e.Embedder = faultyEmbedder{Embedder: works, down: errors.New("quota exhausted")}
+	eng.Members = nil
+	events := []connector.Event{
+		doc("new", "Lunch", "salad", acl.Public),
+		connector.SetACL{ExternalID: "1", ACL: []string{"user:cfo@x.com"}},
+		connector.Delete{ExternalID: "2"},
+		doc("3", "Salary three", "salary", "user:cfo@x.com"),
+		eng,
+		doc("5", "Salary five", "salary, names removed", "user:cfo@x.com"),
+		connector.SetACL{ExternalID: "5", ACL: []string{acl.Public}},
+	}
+	if _, err := e.Apply(ctx, store.Fence{}, Tenant, src.ID, events); err == nil || !strings.Contains(err.Error(), "quota exhausted") {
+		t.Fatalf("the run should fail for the embeddings, to be tried again: %v", err)
+	}
+	q := engine.Request{Query: "salary", Mode: search.Keyword}
+	if got := titles(t, e, "bob@x.com", q); len(got) != 0 {
+		t.Errorf("bob still finds %v", got)
+	}
+	if got := titles(t, e, "cfo@x.com", q); len(got) != 3 {
+		t.Errorf("the cfo should find one, three and five: %v", got)
+	}
+	e.Embedder = works
+	apply(t, e, src.ID, events...)
+	if got := titles(t, e, "bob@x.com", q); !slices.Equal(got, []string{"Salary five"}) {
+		t.Errorf("once embeddings work bob finds %v", got)
 	}
 }
 

@@ -117,7 +117,7 @@ func (e *Engine) reembed(ctx context.Context, src model.Source) (int, error) {
 			rewrite = append(rewrite, connector.Document{ExternalID: d.ExternalID, Title: d.Title, Text: d.Body,
 				URL: d.URL, Author: d.Author, UpdatedAt: d.UpdatedAt, ACL: d.ACL})
 		}
-		up, _, _, err := e.upsertExpecting(ctx, store.Fence{}, src, rewrite, expect)
+		up, _, _, err := e.upsertExpecting(ctx, store.Fence{}, src, rewrite, expect, nil)
 		if err != nil {
 			return done, err
 		}
