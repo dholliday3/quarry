@@ -419,3 +419,21 @@ func TestRateLimitIsNotLostAccess(t *testing.T) {
 		t.Errorf("roadmap after the limits passed: %+v", doc)
 	}
 }
+
+// A spreadsheet Drive won't export whole, being too large, keeps its first
+// tab, which a CSV export gives.
+func TestSheetTooLargeAsAWorkbookKeepsItsFirstTab(t *testing.T) {
+	w := driveWorld()
+	fake := newFakeGoogle(t, func() *gWorld { return w })
+	fake.refuse = func(_ string, r *http.Request) string {
+		if strings.HasSuffix(r.URL.Query().Get("mimeType"), "spreadsheetml.sheet") {
+			return "exportSizeLimitExceeded"
+		}
+		return ""
+	}
+	s := conformance.NewSink()
+	s.Run(t, fake.drive(t, map[string]any{"users": []string{"ben@acme.com"}}), "drive", "")
+	if doc := s.Doc("drive", "f-budget"); doc == nil || doc.Text != "Laptops 12000" {
+		t.Errorf("the budget sheet: %+v", doc)
+	}
+}

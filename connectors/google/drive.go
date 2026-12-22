@@ -547,24 +547,30 @@ func readBody(resp *http.Response) ([]byte, error) {
 // the parsed file for others Quarry reads, and nothing (title only) for the
 // rest or what cannot be read.
 func (d *Drive) text(ctx context.Context, srv *drive.Service, f *drive.File) (string, error) {
-	var export string
-	name := f.Name // its extension says how to read it
 	switch f.MimeType {
 	case "application/vnd.google-apps.document", "application/vnd.google-apps.presentation":
-		export, name = "text/plain", "export.txt"
+		text, _, err := d.read(ctx, srv, f, "text/plain", "export.txt")
+		return text, err
 	case "application/vnd.google-apps.spreadsheet":
-		// An export as text/csv holds the first tab only.
-		export, name = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "export.xlsx"
-	default:
-		if strings.HasPrefix(f.MimeType, "application/vnd.google-apps.") {
-			return "", nil
+		text, ok, err := d.read(ctx, srv, f, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "export.xlsx")
+		if err == nil && !ok {
+			// Too large as a workbook, perhaps: a CSV holds the first tab only.
+			text, _, err = d.read(ctx, srv, f, "text/csv", "export.csv")
 		}
+		return text, err
 	}
-	if export == "" && (f.Size > int64(parse.MaxFileBytes) || !parse.Supported(name)) {
+	if strings.HasPrefix(f.MimeType, "application/vnd.google-apps.") || f.Size > int64(parse.MaxFileBytes) || !parse.Supported(f.Name) {
 		return "", nil
 	}
+	text, _, err := d.read(ctx, srv, f, "", f.Name)
+	return text, err
+}
+
+// read downloads a file, exported as a type unless export is empty, and
+// reads its text by name's extension. ok is false when Drive won't give the
+// file, or it can't be read.
+func (d *Drive) read(ctx context.Context, srv *drive.Service, f *drive.File, export, name string) (text string, ok bool, err error) {
 	var resp *http.Response
-	var err error
 	if export != "" {
 		resp, err = srv.Files.Export(f.Id, export).Context(ctx).Download()
 	} else {
@@ -573,23 +579,22 @@ func (d *Drive) text(ctx context.Context, srv *drive.Service, f *drive.File) (st
 	if err != nil {
 		if unreadable(err) {
 			// Such as a file over the export size limit.
-			d.auth.log.Warn("could not download a Drive file; indexing its title only", "file", f.Id, "error", err)
-			return "", nil
+			d.auth.log.Warn("could not download a Drive file; indexing it without this text", "file", f.Id, "as", export, "error", err)
+			return "", false, nil
 		}
-		return "", fmt.Errorf("drive download %s: %w", f.Id, err)
+		return "", false, fmt.Errorf("drive download %s: %w", f.Id, err)
 	}
 	data, err := readBody(resp)
 	if err != nil && !errors.Is(err, parse.ErrTooLarge) {
-		return "", fmt.Errorf("drive download %s: %w", f.Id, err)
+		return "", false, fmt.Errorf("drive download %s: %w", f.Id, err)
 	}
 	if err == nil {
-		var text string
 		if text, err = parse.Extract(name, data); err == nil {
-			return text, nil
+			return text, true, nil
 		}
 	}
-	d.auth.log.Warn("could not read a Drive file; indexing its title only", "file", f.Name, "error", err)
-	return "", nil
+	d.auth.log.Warn("could not read a Drive file; indexing it without this text", "file", f.Id, "as", export, "error", err)
+	return "", false, nil
 }
 
 // document builds a file's document, or nil for a folder or trashed file.
