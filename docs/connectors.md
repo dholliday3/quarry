@@ -381,12 +381,14 @@ Per connector:
   deleted; the prune is tried again within the hour. A user Drive refuses
   (a 403, or no token) is passed over instead, so the others' permissions
   are still refreshed; that prune removes nothing either, and the next is
-  due after `prune_hours`. A file someone lost that only such a user might
-  still have is kept, readable by that user alone. The union is kept in
-  memory, not in the cursor, so a prune runs to its end within one run,
-  holding the source's Changes until it ends, and a prune interrupted by a
-  restart starts over ([settings](settings.md#connectors) says what it
-  costs). A new source, or one whose config changed, prunes right after
+  due after `prune_hours`. A file someone lost, that nobody else
+  read can open, is removed though such a user might still have it: Quarry
+  can't tell, and won't show it to them on a guess. Once they can be read
+  again they are crawled from the start, which brings back what they have.
+  The union is kept in memory, not in the cursor, so a prune runs to its
+  end within one run, holding the source's Changes until it ends, and a
+  prune interrupted by a restart starts over
+  ([settings](settings.md#connectors) says what it costs). A new source, or one whose config changed, prunes right after
   its first crawl, so files only a user no longer listed could see go at
   once. A shared drive is listed as one member, so a folder with limited
   access that this member cannot open, but another crawled member can,

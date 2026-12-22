@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -541,8 +542,9 @@ func TestDrivePruneFailingOnASharedDriveRemovesNothing(t *testing.T) {
 
 // Someone Drive can't be read as any more, suspended or refused the API,
 // holds up nobody else: the others' changes are read, and a prune refreshes
-// their files' permissions but removes nothing. A file only that person may
-// still have is kept for them alone.
+// their files' permissions but removes nothing. A file someone else lost is
+// never opened to that person on the chance that they have it: it goes, and
+// comes back if they do, once they can be read.
 func TestDriveGoesOnWithoutABlockedUser(t *testing.T) {
 	for _, how := range []string{"suspended", "domainPolicy"} {
 		t.Run(how, func(t *testing.T) {
@@ -563,8 +565,9 @@ func TestDriveGoesOnWithoutABlockedUser(t *testing.T) {
 				}
 			}
 			fake.mu.Lock()
-			w.file("f-budget").Trashed = true
-			w.file("f-pricing").VisibleTo = []string{"ana@acme.com"} // ben lost it
+			// ben deletes a file of his for good, and loses another ana has.
+			w.Files = slices.DeleteFunc(w.Files, func(f *gFile) bool { return f.ID == "f-budget" })
+			w.file("f-pricing").VisibleTo = []string{"ana@acme.com"}
 			w.file("f-board").Perms = []map[string]any{perm("user", "carl@acme.com")}
 			w.Files = append(w.Files, &gFile{ID: "f-plan", Name: "Plan", Mime: "application/vnd.google-apps.document",
 				Owner: "eve@acme.com", Perms: []map[string]any{perm("user", "eve@acme.com")}, Content: []byte("Hire two people")})
@@ -575,7 +578,7 @@ func TestDriveGoesOnWithoutABlockedUser(t *testing.T) {
 			later(d, 25*time.Hour)
 			_, cur, _ = s.Run(t, d, "drive", cur)
 			if s.Doc("drive", "f-budget") != nil {
-				t.Error("ben's trashed file is still indexed")
+				t.Errorf("ben's deleted file is still indexed: %+v", s.Doc("drive", "f-budget"))
 			}
 			if !canRead(s, "eve@acme.com", "hire two") {
 				t.Error("eve's new file was not indexed")
@@ -583,8 +586,8 @@ func TestDriveGoesOnWithoutABlockedUser(t *testing.T) {
 			if got := joined(s.Doc("drive", "f-board").ACL); got != "user:carl@acme.com" {
 				t.Errorf("a permission changed with no change listed: %s", got)
 			}
-			if doc := s.Doc("drive", "f-pricing"); doc == nil || joined(doc.ACL) != "user:ana@acme.com" {
-				t.Errorf("the file only ana may still have: %+v", doc)
+			if doc := s.Doc("drive", "f-pricing"); doc != nil {
+				t.Errorf("a file nobody asked can open: %+v", doc)
 			}
 			if s.Doc("drive", "f-roadmap") == nil {
 				t.Error("a prune without ana's listing removed her file")
@@ -594,6 +597,11 @@ func TestDriveGoesOnWithoutABlockedUser(t *testing.T) {
 			}
 			if _, err := d.Fetch(context.Background(), "f-pricing"); err == nil || errors.Is(err, connector.ErrGone) {
 				t.Errorf("fetching a file only she may have: %v", err)
+			}
+			fake.suspended, fake.refuse = nil, nil
+			s.Run(t, d, "drive", cur)
+			if s.Doc("drive", "f-pricing") == nil || s.Doc("drive", "f-budget") != nil {
+				t.Error("once ana could be read again, her file did not come back")
 			}
 		})
 	}

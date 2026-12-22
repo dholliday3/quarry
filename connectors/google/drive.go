@@ -435,14 +435,6 @@ func aclFor(subject string, perms []*drive.Permission) []string {
 	return acl.Normalize(out)
 }
 
-func usersACL(emails []string) []string {
-	out := make([]string, len(emails))
-	for i, e := range emails {
-		out[i] = acl.User(e)
-	}
-	return acl.Normalize(out)
-}
-
 // fileACL is a file's ACL: from its permissions when they could be read,
 // else unreadableACL.
 func (d *Drive) fileACL(ctx context.Context, subject string, f *drive.File, perms []*drive.Permission) ([]string, error) {
@@ -1121,13 +1113,13 @@ func (d *Drive) changes(ctx context.Context, st *driveCursor, subject string, sr
 			if err != nil {
 				return nil, false, err
 			}
-			if f == nil && len(unasked) > 0 {
-				// Only they might still have it: keep it, for them alone,
-				// until a prune can tell.
-				events = append(events, connector.SetACL{ExternalID: c.FileId, ACL: usersACL(unasked)})
-				continue
-			}
 			if f == nil {
+				// Someone who could not be asked may still have it, or may
+				// never have had it, so it goes. They are crawled again from
+				// the start once they can be read, which brings it back.
+				for _, u := range unasked {
+					delete(st.Tokens, u)
+				}
 				events = append(events, connector.Delete{ExternalID: c.FileId})
 				continue
 			}
