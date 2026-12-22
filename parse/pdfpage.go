@@ -20,6 +20,11 @@ const (
 	// lineShift is how far off the baseline, in font sizes, text is on
 	// another line: more than a superscript, less than the tightest leading.
 	lineShift = 0.5
+	// maxSaved is how deep q may nest, and maxWidths how many widths a font
+	// may list, repeats included: far more than any real file needs, so a
+	// crafted one can't use up the parser's memory or time.
+	maxSaved  = 10_000
+	maxWidths = 1 << 20
 )
 
 // affine maps (x, y) to (a*x + c*y + e, b*x + d*y + f), as PDF matrices do.
@@ -89,7 +94,9 @@ func (w *pdfPage) op(stk *pdf.Stack, op string) {
 	num := func(i int) float64 { return args[i].Float64() }
 	switch op {
 	case "q":
-		w.saved = append(w.saved, w.pdfState)
+		if len(w.saved) < maxSaved {
+			w.saved = append(w.saved, w.pdfState)
+		}
 	case "Q":
 		if n := len(w.saved); n > 0 {
 			w.pdfState, w.saved = w.saved[n-1], w.saved[:n-1]
@@ -263,19 +270,21 @@ func (f *pdfFont) cidWidths(d pdf.Value) {
 	if dw := d.Key("DW"); !dw.IsNull() {
 		f.other = dw.Float64()
 	}
-	runs := d.Key("W")
-	for i := 0; i+1 < runs.Len(); {
+	runs, listed := d.Key("W"), 0
+	for i := 0; i+1 < runs.Len() && listed < maxWidths; {
 		first, next := int(runs.Index(i).Int64()), runs.Index(i+1)
 		if next.Kind() == pdf.Array {
 			for j := range next.Len() {
 				f.widths[first+j] = next.Index(j).Float64()
 			}
+			listed += next.Len()
 			i += 2
 			continue
 		}
 		width := runs.Index(i + 2).Float64()
 		for c := max(first, 0); c <= min(int(next.Int64()), 0xFFFF); c++ {
 			f.widths[c] = width
+			listed++
 		}
 		i += 3
 	}

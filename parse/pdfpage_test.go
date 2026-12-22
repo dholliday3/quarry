@@ -3,8 +3,10 @@ package parse
 import (
 	"bytes"
 	"fmt"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 // pdfOf builds a one-page PDF with this content and font F1, defined by
@@ -68,6 +70,32 @@ func TestPDFWordsAndLines(t *testing.T) {
 		got, err := Extract("a.pdf", pdfOf(c.content, c.fonts...))
 		if err != nil || got != c.want {
 			t.Errorf("%s: got %q %v, want %q", name, got, err, c.want)
+		}
+	}
+}
+
+// A small file can't make the reader work or remember without end: state
+// saved over and over, and widths listed for every glyph again and again.
+func TestPDFCraftedToExhaust(t *testing.T) {
+	for name, c := range map[string]struct {
+		content string
+		fonts   []string
+	}{
+		"saved state": {strings.Repeat("q\n", 1_000_000) + "BT /F1 12 Tf 72 700 Td (hello) Tj ET",
+			[]string{"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"}},
+		"widths": {"BT /F1 12 Tf 72 700 Td (hell) Tj ET", []string{
+			"<< /Type /Font /Subtype /Type0 /BaseFont /X /DescendantFonts [5 0 R] >>",
+			"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /X /W [" + strings.Repeat("0 65535 1 ", 20_000) + "] >>"}},
+	} {
+		file := pdfOf(c.content, c.fonts...)
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		start := time.Now()
+		got, err := PDFInProcess(file)
+		took := time.Since(start)
+		runtime.ReadMemStats(&after)
+		if used := (after.TotalAlloc - before.TotalAlloc) >> 20; err != nil || !strings.HasPrefix(got, "hell") || used > 200 || took > 10*time.Second {
+			t.Errorf("%s: %q %v, %d MiB, %v", name, got, err, used, took)
 		}
 	}
 }
