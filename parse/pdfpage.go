@@ -53,8 +53,11 @@ type pdfPage struct {
 	// Where the last run of text ended, and its size, once there is one.
 	endX, endY, endSize float64
 	begun               bool
-	out                 *strings.Builder
-	spaceWritten        bool
+	// guessed: the font does not say how wide that run was, so where it
+	// ended is not known. moved: text was put somewhere else since.
+	guessed, moved bool
+	out            *strings.Builder
+	spaceWritten   bool
 }
 
 // pageText adds a page's text to out, stopping once it passes MaxTextBytes.
@@ -94,8 +97,9 @@ func (w *pdfPage) op(stk *pdf.Stack, op string) {
 	case "cm":
 		w.ctm = affine{num(0), num(1), num(2), num(3), num(4), num(5)}.then(w.ctm)
 	case "BT":
-		w.text, w.line = shift(0, 0), shift(0, 0)
+		w.text, w.line, w.moved = shift(0, 0), shift(0, 0), true
 	case "Tm":
+		w.moved = true
 		w.line = affine{num(0), num(1), num(2), num(3), num(4), num(5)}
 		w.text = w.line
 	case "Td":
@@ -137,7 +141,7 @@ func (w *pdfPage) op(stk *pdf.Stack, op string) {
 
 func (w *pdfPage) nextLine(x, y float64) {
 	w.line = shift(x, y).then(w.line)
-	w.text = w.line
+	w.text, w.moved = w.line, true
 }
 
 // advance moves along the baseline by x, before horizontal scaling.
@@ -159,8 +163,9 @@ func (w *pdfPage) show(raw string) {
 		w.write(" ")
 	}
 	w.write(s)
-	glyphs, spaces, width := w.font.measure(raw)
+	glyphs, spaces, width, known := w.font.measure(raw)
 	w.advance(width/1000*w.size + glyphs*w.charSpace + spaces*w.wordSpace)
+	w.guessed, w.moved = !known, false
 	end := w.text.then(w.ctm)
 	w.endX, w.endY, w.endSize, w.begun = end.e, end.f, size, true
 }
@@ -183,8 +188,12 @@ func (w *pdfPage) newLine(at affine, size float64) bool {
 
 // gapBefore says whether a space parts at from the text before it: it starts
 // past a gap, or back along the line (another column, or text drawn right
-// to left).
+// to left). Text put in place after a run whose end is not known counts as a
+// word of its own: most programs that place text piece by piece place words.
 func (w *pdfPage) gapBefore(at affine, size float64) bool {
+	if w.guessed && w.moved {
+		return true
+	}
 	along, _ := w.offset(at)
 	return along > wordGap*size || along < -lineShift*size
 }
@@ -210,8 +219,8 @@ type pdfFont struct {
 	other  float64
 }
 
-// unknownWidth is about the average glyph's, for a font that names none, as
-// PDF's standard fonts may.
+// unknownWidth is about the average glyph's, for one whose font gives no
+// width, as PDF's standard fonts may not.
 const unknownWidth = 500
 
 func (w *pdfPage) fontNamed(name string) *pdfFont {
@@ -263,9 +272,11 @@ func (f *pdfFont) cidWidths(d pdf.Value) {
 }
 
 // measure counts a string's glyphs and one-byte spaces, and adds up its
-// glyphs' widths in thousandths of the font size.
-func (f *pdfFont) measure(raw string) (glyphs, spaces, width float64) {
+// glyphs' widths in thousandths of the font size. known is false when the
+// font gives no width for one of them.
+func (f *pdfFont) measure(raw string) (glyphs, spaces, width float64, known bool) {
 	step := 1
+	known = true
 	if f.wide {
 		step = 2
 	}
@@ -281,7 +292,8 @@ func (f *pdfFont) measure(raw string) (glyphs, spaces, width float64) {
 			width += w
 		} else {
 			width += f.other
+			known = known && f.wide // which always gives a default
 		}
 	}
-	return glyphs, spaces, width
+	return glyphs, spaces, width, known
 }

@@ -3,6 +3,7 @@ package parse
 import (
 	"bytes"
 	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -36,6 +37,8 @@ func pdfOf(content string, fonts ...string) []byte {
 // apart, and each line is a line.
 func TestPDFWordsAndLines(t *testing.T) {
 	helvetica := []string{"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"}
+	// Every glyph is half the font size wide.
+	half := []string{"<< /Type /Font /Subtype /Type1 /BaseFont /X /FirstChar 0 /Widths [" + strings.Repeat("500 ", 128) + "] >>"}
 	// Glyphs take two bytes, 600 thousandths wide except the l, at 200.
 	const letters = "1 begincodespacerange <0000> <ffff> endcodespacerange 1 beginbfrange <0061> <007a> <0061> endbfrange"
 	wide := []string{
@@ -51,7 +54,10 @@ func TestPDFWordsAndLines(t *testing.T) {
 		"lines by Td, T* and quote": {"BT /F1 12 Tf 14 TL 72 700 Td (one) Tj 0 -14 Td (two) Tj T* (three) Tj (four) ' ET",
 			"one\ntwo\nthree\nfour", helvetica},
 		"a superscript and a scaled, flipped page": {"q 0.5 0 0 -0.5 0 792 cm BT /F1 24 Tf 1 0 0 -1 144 200 Tm (mc) Tj /F1 14 Tf 0 8 Td 24 0 Td (2) Tj ET Q",
-			"mc2", helvetica},
+			"mc2", half},
+		"words placed one by one": {"BT /F1 12 Tf 1 0 0 1 72 700 Tm (will) Tj 1 0 0 1 99 700 Tm (it) Tj 1 0 0 1 114 700 Tm (fit) Tj ET", "will it fit", half},
+		// Helvetica's narrow letters end well before a guess says they do.
+		"words placed one by one, of unknown widths": {"BT /F1 12 Tf 1 0 0 1 72 700 Tm (will) Tj 1 0 0 1 91.3 700 Tm (it) Tj 9.3 0 Td (fit) Tj ET", "will it fit", helvetica},
 		// "all" ends 12 points on, where the next run starts: one word.
 		"two-byte glyphs placed run by run": {"BT /F1 12 Tf 1 0 0 1 72 700 Tm <0061006c006c> Tj 1 0 0 1 84 700 Tm <00610061> Tj 1 0 0 1 102 700 Tm <0061> Tj ET",
 			"allaa a", wide},
