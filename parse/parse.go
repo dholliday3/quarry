@@ -241,23 +241,8 @@ func pdfText(b []byte) (text string, err error) {
 		if p.V.IsNull() {
 			continue
 		}
-		rows, err := p.GetTextByRow()
-		if err != nil {
-			return "", err
-		}
-		for _, row := range rows {
-			if out.Len() > MaxTextBytes {
-				break
-			}
-			for j, w := range row.Content {
-				if j > 0 {
-					out.WriteByte(' ')
-				}
-				out.WriteString(w.S)
-			}
-			out.WriteByte('\n')
-		}
-		out.WriteString("\n")
+		pageText(p, &out)
+		out.WriteString("\n\n")
 		if out.Len() > MaxTextBytes {
 			break
 		}
