@@ -326,8 +326,12 @@ Per connector:
 
   A channel the bot was removed from is acted on by the run's directory
   listing, which removes its threads whole: the bot can no longer read it,
-  which Onyx also treats as gone. A failed read (including `not_in_channel`
-  mid-run) never removes anything. The first prune of each channel after
+  which Onyx also treats as gone. A failed read never removes anything: a
+  channel the bot loses mid-run is passed over, and the next directory
+  removes it. A run whose directory is over 30 minutes old (a long first
+  sync, or one taken up after a failure) reads it again, then goes on with
+  the channels it had left, so memberships and privacy never wait for the
+  run to end. The first prune of each channel after
   upgrading reads again every old thread that has replies, since when each
   was last read is not known.
 - **Google Drive.** After a run's crawls and Changes, a due prune lists

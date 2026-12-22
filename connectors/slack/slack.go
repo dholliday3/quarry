@@ -28,7 +28,10 @@
 // threads are removed; channels the bot left are removed whole. A channel
 // whose privacy changed is read again in full, so every thread carries the
 // new ACL; one made private has its threads removed in the directory batch,
-// so none stays readable by the workspace until its own batch.
+// so none stays readable by the workspace until its own batch. A channel
+// the bot can no longer read when its batch comes is passed over, and a run
+// whose directory is more than half an hour old reads it again before going
+// on, so memberships and privacy stay current however long the run takes.
 //
 // Every prune_hours (168 by default; 0 means every run) a channel is also
 // pruned: its history older than the lookback window, back to
@@ -142,6 +145,10 @@ type workspace struct {
 // workspaceTTL is how long Fetch trusts the workspace it read last.
 const workspaceTTL = 10 * time.Minute
 
+// directoryTTL is how long a run's channel batches trust its directory: two
+// of the server's default sync intervals.
+const directoryTTL = 30 * time.Minute
+
 // New is the slack Factory.
 func New(config json.RawMessage, env connector.Env) (connector.Connector, error) {
 	var cfg Config
@@ -209,6 +216,8 @@ type cursorState struct {
 	Private map[string]bool `json:"private,omitempty"`
 	// Pending channels are still to read in this run.
 	Pending []channel `json:"pending,omitempty"`
+	// Directory is when the directory Pending came from was read (Unix).
+	Directory int64 `json:"directory,omitempty"`
 	// Checked is, per channel, when its last complete listing began (Unix):
 	// a full read or a prune. Its next prune re-reads the threads changed
 	// since.
@@ -279,7 +288,8 @@ var skipSubtypes = map[string]bool{
 	"channel_name": true, "bot_add": true, "bot_remove": true,
 }
 
-// NextBatch reads the directory when a run starts, then one channel per batch.
+// NextBatch reads the directory when a run starts, and again when it is out
+// of date, then one channel per batch.
 func (c *Connector) NextBatch(ctx context.Context, cursor string) (connector.Batch, error) {
 	var st cursorState
 	if cursor != "" {
@@ -306,6 +316,8 @@ func (c *Connector) NextBatch(ctx context.Context, cursor string) (connector.Bat
 	var events []connector.Event
 	var err error
 	switch {
+	case len(st.Pending) > 0 && c.now().Unix()-st.Directory >= int64(directoryTTL/time.Second):
+		events, err = c.directory(ctx, &st)
 	case len(st.Pending) > 0:
 		ch := st.Pending[0]
 		st.Pending = st.Pending[1:]
@@ -436,6 +448,9 @@ func displayName(u slack.User) string {
 	return u.Name
 }
 
+// directory reads people, channels and memberships, and lists the channels
+// to read: every one when a run starts, else those the run has not read yet
+// and those whose privacy changed since it did.
 func (c *Connector) directory(ctx context.Context, st *cursorState) ([]connector.Event, error) {
 	auth, err := c.api.AuthTestContext(ctx)
 	if err != nil {
@@ -483,6 +498,10 @@ func (c *Connector) directory(ctx context.Context, st *cursorState) ([]connector
 	}
 	sort.Slice(channels, func(i, j int) bool { return channels[i].ID < channels[j].ID })
 
+	resumed, owed := len(st.Pending) > 0, map[string]bool{}
+	for _, ch := range st.Pending {
+		owed[ch.ID] = true
+	}
 	st.Pending, st.Pruned, st.PruneFailed = nil, false, nil
 	st.Budget = c.pruneCalls
 	kept := map[string]bool{}
@@ -524,6 +543,9 @@ func (c *Connector) directory(ctx context.Context, st *cursorState) ([]connector
 			// guards anything.
 			events = append(events, connector.Group{Group: ChannelGroup(ch.ID)})
 		}
+		if was, read := st.Private[ch.ID]; resumed && read && was == ch.IsPrivate && !owed[ch.ID] {
+			continue // read earlier in this run
+		}
 		st.Pending = append(st.Pending, channel{ID: ch.ID, Name: ch.Name, Private: ch.IsPrivate})
 	}
 	// Channels no longer read (left, archived, deleted, now private while
@@ -562,10 +584,23 @@ func (c *Connector) directory(ctx context.Context, st *cursorState) ([]connector
 		}
 	}
 	st.Prunes = prunes
+	st.Directory = now
 	return events, nil
 }
 
+// channel reads one channel's window. One the bot can no longer read (it was
+// removed, or the channel archived or deleted, since the directory) is left
+// as it is: the next directory removes it whole.
 func (c *Connector) channel(ctx context.Context, st *cursorState, ch channel) ([]connector.Event, error) {
+	events, err := c.readChannel(ctx, st, ch)
+	if err != nil && gone(err) {
+		c.log.Warn("slack: passing over a channel the bot can no longer read", "channel", ch.ID, "error", err)
+		return nil, nil
+	}
+	return events, err
+}
+
+func (c *Connector) readChannel(ctx context.Context, st *cursorState, ch channel) ([]connector.Event, error) {
 	now := c.now().Unix()
 	floor := now - c.maxHistory*86400
 	oldest := floor
@@ -605,6 +640,9 @@ func (c *Connector) channel(ctx context.Context, st *cursorState, ch channel) ([
 		thread := []slack.Message{m}
 		if m.ReplyCount > 0 {
 			replies, err := c.replies(ctx, ch.ID, m.Timestamp)
+			if threadGone(err) {
+				continue // deleted since the history page: not kept below
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -1013,10 +1051,17 @@ func gone(err error) bool {
 		return false
 	}
 	switch e.Err {
-	case "channel_not_found", "thread_not_found", "message_not_found", "not_in_channel", "is_archived":
+	case "channel_not_found", "not_in_channel", "is_archived":
 		return true
 	}
-	return false
+	return threadGone(err)
+}
+
+// threadGone reports Slack errors that mean one thread is not there, though
+// its channel is.
+func threadGone(err error) bool {
+	var e slack.SlackErrorResponse
+	return errors.As(err, &e) && (e.Err == "thread_not_found" || e.Err == "message_not_found")
 }
 
 func isRoot(m slack.Message) bool {

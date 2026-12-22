@@ -310,6 +310,76 @@ func TestDeletesAndLeftChannels(t *testing.T) {
 	}
 }
 
+// firstBatch runs a connector's first batch, the directory, and stops there,
+// as a run that is interrupted does.
+func firstBatch(t *testing.T, c *Connector, s *conformance.Sink, cur string) string {
+	t.Helper()
+	b, err := c.NextBatch(context.Background(), cur)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Apply("slack", b.Events); err != nil {
+		t.Fatal(err)
+	}
+	return b.Cursor
+}
+
+// The bot is removed from a channel between the directory and that channel's
+// batch: the run passes over it, and the next directory removes it and still
+// brings the other channels' memberships and messages up to date.
+func TestChannelLostMidRunDoesNotStopTheOthers(t *testing.T) {
+	base := time.Now().Unix()
+	sh := &shared{baseWorld(base)}
+	fake := newFake(t, sh.get)
+	c := fake.connector(t, nil)
+	s := conformance.NewSink()
+	_, cur, _ := s.Run(t, c, "slack", "")
+	cur = firstBatch(t, c, s, cur)
+	fake.mu.Lock()
+	sh.w.Channels[0].Member = false
+	sh.w.Channels[2].Members = []string{"U1"}
+	sh.w.Messages["G_EXEC"] = append(sh.w.Messages["G_EXEC"], fakeMsg{TS: ts(base, 5), User: "U1", Text: "signed the term sheet"})
+	fake.mu.Unlock()
+
+	_, cur, _ = s.Run(t, c, "slack", cur)
+	if find(s, "expense policy") == nil || find(s, "term sheet") == nil {
+		t.Error("a failed read removed #general, or kept #exec from being read")
+	}
+	s.Run(t, c, "slack", cur)
+	if find(s, "expense policy") != nil {
+		t.Error("the channel the bot was removed from is still indexed")
+	}
+	if canRead(s, "ben@acme.com", "globex") || !canRead(s, "ana@acme.com", "globex") {
+		t.Error("#exec's membership was not updated")
+	}
+}
+
+// A run taken up long after its directory reads the directory again first,
+// so a channel made private meanwhile is never indexed as public, and reads
+// only the channels it had left.
+func TestResumedRunReadsAnOldDirectoryAgain(t *testing.T) {
+	base := time.Now().Unix()
+	sh := &shared{baseWorld(base)}
+	sh.w.Channels[1].Member = true
+	fake := newFake(t, sh.get)
+	c := fake.connector(t, nil)
+	s := conformance.NewSink()
+	cur := firstBatch(t, c, s, "")
+	cur = firstBatch(t, c, s, cur) // #general
+	fake.mu.Lock()
+	sh.w.Channels[1].Private, sh.w.Channels[1].Members = true, []string{"U1"}
+	fake.mu.Unlock()
+	c.now = func() time.Time { return time.Unix(base, 0).Add(time.Hour) }
+	read := fake.count("conversations.history")
+	s.Run(t, c, "slack", cur)
+	if canRead(s, "ben@acme.com", "random chatter") || !canRead(s, "ana@acme.com", "random chatter") {
+		t.Errorf("a channel made private mid-run: %+v", find(s, "random chatter"))
+	}
+	if got := fake.count("conversations.history") - read; got != 2 {
+		t.Errorf("%d history calls after the new directory, want 2: #general was read already", got)
+	}
+}
+
 func TestFetch(t *testing.T) {
 	base := time.Now().Unix()
 	sh := &shared{baseWorld(base)}
