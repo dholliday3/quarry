@@ -516,3 +516,17 @@ func TestTextAndTitles(t *testing.T) {
 		}
 	}
 }
+
+// An article's body is HTML whatever it starts with.
+func TestArticleBodiesAreHTML(t *testing.T) {
+	c := &Connector{}
+	for in, want := range map[string]string{
+		"Welcome to <b>Acme</b><br>Start here":                    "Welcome to Acme\nStart here",
+		`<section class="x"><u>Refunds</u> take 5 days</section>`: "Refunds take 5 days",
+		"<!-- draft --><p>Fish &amp; chips</p><figure>x</figure>": "Fish & chips\nx",
+	} {
+		if got := c.articleDoc(&roster{}, article{ID: "1", Body: in}).Text; got != want {
+			t.Errorf("%q: got %q, want %q", in, got, want)
+		}
+	}
+}

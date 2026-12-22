@@ -819,7 +819,7 @@ func shorten(s string, n int) string {
 // as in "Bob <bob@example.com>".
 var markup = regexp.MustCompile(`(?i)^<(!doctype|html|body|p|div|h[1-6]|ul|ol|li|pre|blockquote|table|img|br|hr|a|b|i|em|strong|span|code)[\s/>]`)
 
-// text turns an Intercom body or title, HTML or plain, into plain text.
+// text turns a conversation's body or title, HTML or plain, into plain text.
 func text(s string) string {
 	s = strings.TrimSpace(s)
 	if markup.MatchString(s) {
@@ -942,7 +942,7 @@ func (c *Connector) articleDoc(r *roster, a article) connector.Document {
 	return connector.Document{
 		ExternalID: ArticleID(string(a.ID)),
 		Title:      orDefault(strings.TrimSpace(a.Title), "Article "+string(a.ID)),
-		Text:       text(a.Body),
+		Text:       strings.TrimSpace(parse.HTML(a.Body)),
 		URL:        a.URL,
 		Author:     r.admins[string(a.AuthorID)].name,
 		UpdatedAt:  a.UpdatedAt,
