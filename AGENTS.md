@@ -16,7 +16,7 @@ Quarry is a service, not a library. It is deployed once, next to the agents, and
 ## The loop
 
 1. Branch from `main`.
-2. Build the change with its tests. Database tests need `QUARRY_TEST_DATABASE_URL` (Postgres with pgvector).
+2. Build the change with its tests. Database tests need `QUARRY_TEST_DATABASE_URL` (Postgres with pgvector); without it they skip and the packages still print `ok`, so a run without it is not a full one.
 3. Run what CI runs: `gofmt -l .` prints nothing, `go vet ./...`, `go test -race ./...`, and `docker build .`.
 4. Open a pull request with what changed, what was proven, and what remains.
 

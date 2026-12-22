@@ -1041,7 +1041,7 @@ func TestSourceChangesAreLogged(t *testing.T) {
 	}
 	en.must(en.do("PUT", "/v1/secrets/tok", secret, nil, map[string]any{"value": "xoxb-1"}), 204, nil)
 	var src struct{ ID string }
-	en.must(en.do("POST", "/v1/sources", secret, nil, map[string]any{"kind": "slack", "name": "chat",
+	en.must(en.do("POST", "/v1/sources", secret, nil, map[string]any{"kind": "fake", "name": "chat",
 		"config": map[string]any{"token": "secret:tok"}}), 201, &src)
 	en.must(en.do("PATCH", "/v1/sources/"+src.ID, secret, nil, map[string]any{
 		"config": map[string]any{"token": "secret:tok", "channels": []string{"general-hush-hush"}}}), 200, nil)

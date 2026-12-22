@@ -71,6 +71,8 @@ type pushRange struct {
 const (
 	pushLease     = 2 * time.Minute
 	pushLeaseWait = 15 * time.Second
+	// pushFinish bounds releasing the lease and recording the push.
+	pushFinish = 10 * time.Second
 )
 
 func (b *pushBody) keyed() bool {
@@ -263,7 +265,11 @@ func (s *server) push(w http.ResponseWriter, r *http.Request, c *caller) error {
 	if cause := context.Cause(ctx); errors.Is(cause, store.ErrFenced) {
 		runErr = store.ErrFenced
 	}
-	if err := s.Engine.Store.EndSync(context.WithoutCancel(ctx), fence, runErr); err != nil {
+	// The push is recorded even if its context ended, but a database that
+	// does not answer cannot hold the handler, and with it shutdown.
+	fin, finCancel := context.WithTimeout(context.WithoutCancel(ctx), pushFinish)
+	defer finCancel()
+	if err := s.Engine.Store.EndSync(fin, fence, runErr); err != nil {
 		s.Log.Warn("could not release a push source's lease; it lapses by itself", "source", src.ID, "error", err)
 	}
 	if errors.Is(runErr, store.ErrFenced) {
@@ -272,7 +278,7 @@ func (s *server) push(w http.ResponseWriter, r *http.Request, c *caller) error {
 	if runErr != nil {
 		return runErr
 	}
-	if err := s.Engine.Store.RecordPush(context.WithoutCancel(ctx), src.ID); err != nil {
+	if err := s.Engine.Store.RecordPush(fin, src.ID); err != nil {
 		s.Log.Warn("could not record a push", "source", src.ID, "error", err)
 	}
 	writeJSON(w, http.StatusOK, stats)
