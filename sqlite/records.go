@@ -534,6 +534,14 @@ func (db *DB) EndSync(ctx context.Context, f store.Fence, runErr error) error {
 	return err
 }
 
+// StopSync releases the lease of a run its server stopped; see
+// store.Backend.
+func (db *DB) StopSync(ctx context.Context, f store.Fence) error {
+	_, err := db.plain(ctx, `UPDATE sources SET lease_until = NULL, lease_holder = '', sync_requested_at = COALESCE(sync_requested_at, ?)
+		WHERE id = ? AND lease_run = ?`, nowMS(), f.SourceID, f.Run)
+	return err
+}
+
 // RecordPush marks a push source as fresh.
 func (db *DB) RecordPush(ctx context.Context, sourceID string) error {
 	_, err := db.plain(ctx, `UPDATE sources SET last_sync_at = ?, last_error = '' WHERE id = ?`, nowMS(), sourceID)

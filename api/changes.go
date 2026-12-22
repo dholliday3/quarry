@@ -84,11 +84,11 @@ func (s *server) lookup(w http.ResponseWriter, r *http.Request, c *caller) error
 	if len(body.URIs) == 0 || len(body.URIs) > maxLookupURIs {
 		return badRequest("uris takes 1 to %d values", maxLookupURIs)
 	}
-	// An empty or overlong uri cannot match a document: it is answered not
+	// An empty or overlong uri, or one holding a NUL, cannot match a document: it is answered not
 	// found in its place, rather than failing the others.
 	var uris []string
 	for _, u := range body.URIs {
-		if u != "" && len(u) <= maxLookupURIBytes {
+		if u != "" && len(u) <= maxLookupURIBytes && !hasNUL(u) {
 			uris = append(uris, u)
 		}
 	}

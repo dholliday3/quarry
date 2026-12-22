@@ -28,7 +28,7 @@ func TestKeyTooLongIsADataError(t *testing.T) {
 	src := testenv.Source(t, e, "push", "s")
 	b := make([]byte, 3000)
 	rand.Read(b) // random, so Postgres cannot compress it to fit
-	err := st.PutDocument(context.Background(), store.Fence{}, document(src.ID, hex.EncodeToString(b)), nil, "m")
+	err := st.PutDocuments(context.Background(), store.Fence{}, []store.DocumentWrite{{Doc: document(src.ID, hex.EncodeToString(b))}}, "m")
 	if err == nil || !store.IsDataError(err) {
 		t.Fatalf("got %v, want a data error", err)
 	}

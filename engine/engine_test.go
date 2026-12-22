@@ -241,6 +241,22 @@ func TestOneLongDocumentDoesNotCrowdOutOthers(t *testing.T) {
 	}
 }
 
+// Showing many passages of each document leaves room for as many documents.
+func TestManyPassagesPerDocumentStillFillThePage(t *testing.T) {
+	e := testenv.Engine(t)
+	e.Limits.PassagesPerDoc = 10
+	src := testenv.Source(t, e, "push", "docs")
+	var evs []connector.Event
+	for i := range 12 {
+		evs = append(evs, doc(fmt.Sprint(i), fmt.Sprint("Doc ", i), strings.Repeat("vacation policy details ", 1000), acl.Public))
+	}
+	apply(t, e, src.ID, evs...)
+	rs, err := e.Search(context.Background(), testenv.Tenant, acl.Anonymous(), engine.Request{Query: "vacation policy", Limit: 10, Mode: search.Keyword})
+	if err != nil || len(rs) != 10 {
+		t.Fatalf("%d documents of the 10 asked for (%v)", len(rs), err)
+	}
+}
+
 type brokenQuery struct{ embed.Embedder }
 
 func (brokenQuery) EmbedQuery(context.Context, string) ([]float32, error) {
@@ -343,8 +359,5 @@ func TestWritesAfterTheLeaseEndedAreFenced(t *testing.T) {
 	e.Store.EndSync(ctx, f, nil)
 	if _, err := e.Apply(ctx, f, testenv.Tenant, src.ID, []connector.Event{doc("1", "Late", "late write", acl.Public)}); !errors.Is(err, store.ErrFenced) {
 		t.Fatalf("got %v, want ErrFenced", err)
-	}
-	if err := e.Store.SetACL(ctx, store.Fence{}, "another-tenant", "doc_x", []string{acl.Public}); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("SetACL across tenants: %v", err)
 	}
 }

@@ -29,10 +29,6 @@ func (f failingWrites) PutDocuments(context.Context, store.Fence, []store.Docume
 	return f.err
 }
 
-func (f failingWrites) PutDocument(context.Context, store.Fence, model.Document, []model.Passage, string) error {
-	return f.err
-}
-
 // Only a write refused for what the document holds removes the document;
 // a deadlock, a serialization failure or a timeout fails the run, which is
 // retried, and the stored copy stays.
@@ -117,42 +113,23 @@ func (s statesThenDelete) DocStates(ctx context.Context, ids []string) (map[stri
 	return st, err
 }
 
-// batchingStatesThenDelete is the same with the store's batch writes.
-type batchingStatesThenDelete struct {
-	statesThenDelete
-	*store.Store
-}
-
-func (b batchingStatesThenDelete) DocStates(ctx context.Context, ids []string) (map[string]store.DocState, error) {
-	return b.statesThenDelete.DocStates(ctx, ids)
-}
-
 // A document deleted between reading its state and changing its ACL is
 // skipped: the delete is the newer change, and the run goes on.
 func TestACLChangeOfADeletedDocumentIsSkipped(t *testing.T) {
-	for _, batch := range []bool{false, true} {
-		t.Run(fmt.Sprintf("batch=%v", batch), func(t *testing.T) {
-			e := testenv.Engine(t)
-			ctx := context.Background()
-			src := testenv.Source(t, e, "push", "docs")
-			apply(t, e, src.ID, doc("1", "Plan", "plan", acl.Public), doc("2", "Notes", "notes", acl.Public))
-			real := e.Store.(*store.Store)
-			racing := statesThenDelete{Backend: real, tenant: testenv.Tenant, source: src.ID, external: "1"}
-			e.Store = racing
-			if batch {
-				e.Store = batchingStatesThenDelete{racing, real}
-			}
-			st, err := e.Apply(ctx, store.Fence{}, testenv.Tenant, src.ID, []connector.Event{
-				doc("1", "Plan", "plan", "user:ana@example.com"), doc("2", "Notes", "notes", "user:ana@example.com"),
-			})
-			if err != nil || st.Upserted != 1 {
-				t.Fatalf("%+v %v", st, err)
-			}
-			docs, _ := real.Documents(ctx, testenv.Tenant, []string{model.DocumentID(src.ID, "1"), model.DocumentID(src.ID, "2")}, false)
-			if _, ok := docs[model.DocumentID(src.ID, "1")]; ok || len(docs) != 1 || docs[model.DocumentID(src.ID, "2")].ACL[0] != "user:ana@example.com" {
-				t.Fatalf("stored %+v", docs)
-			}
-		})
+	e := testenv.Engine(t)
+	ctx := context.Background()
+	src := testenv.Source(t, e, "push", "docs")
+	apply(t, e, src.ID, doc("1", "Plan", "plan", acl.Public), doc("2", "Notes", "notes", acl.Public))
+	real := e.Store
+	e.Store = statesThenDelete{Backend: real, tenant: testenv.Tenant, source: src.ID, external: "1"}
+	st := apply(t, e, src.ID, doc("1", "Plan", "plan", "user:ana@example.com"), doc("2", "Notes", "notes", "user:ana@example.com"))
+	if st.Upserted != 1 {
+		t.Fatalf("%+v", st)
+	}
+	one, two := model.DocumentID(src.ID, "1"), model.DocumentID(src.ID, "2")
+	docs, err := real.Documents(ctx, testenv.Tenant, []string{one, two}, false)
+	if err != nil || len(docs) != 1 || docs[two].ACL[0] != "user:ana@example.com" {
+		t.Fatalf("stored %+v %v", docs, err)
 	}
 }
 

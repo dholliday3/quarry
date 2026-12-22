@@ -71,6 +71,8 @@ type pushRange struct {
 const (
 	pushLease     = 2 * time.Minute
 	pushLeaseWait = 15 * time.Second
+	// pushFinish bounds releasing the lease and recording the push.
+	pushFinish = 10 * time.Second
 )
 
 func (b *pushBody) keyed() bool {
@@ -165,6 +167,9 @@ func (e pushEvent) event() (connector.Event, error) {
 		if e.To != "" && e.To <= e.From {
 			return nil, badRequest("a retain_range needs from < to")
 		}
+		if hasNUL(e.From, e.To) {
+			return nil, badRequest("a retain_range's from and to may not contain NUL bytes")
+		}
 		return connector.RetainRange{From: e.From, To: e.To, Keep: *e.Keep}, nil
 	case "acl":
 		if strings.TrimSpace(e.ExternalID) == "" {
@@ -178,6 +183,9 @@ func (e pushEvent) event() (connector.Event, error) {
 		if !acl.IsGroup(e.Group) {
 			return nil, badRequest("group %q must be a group token, starting with \"group:\"", e.Group)
 		}
+		if hasNUL(e.Group) || hasNUL(e.Members...) {
+			return nil, badRequest("group %q: a group and its members may not contain NUL bytes", e.Group)
+		}
 		members := make([]string, 0, len(e.Members))
 		for _, m := range e.Members {
 			if m = acl.NormalizeEmail(m); m != "" {
@@ -189,6 +197,9 @@ func (e pushEvent) event() (connector.Event, error) {
 		email := acl.NormalizeEmail(e.Email)
 		if !strings.Contains(email, "@") {
 			return nil, badRequest("a person needs email, an email address")
+		}
+		if hasNUL(email, e.Name) {
+			return nil, badRequest("a person's email and name may not contain NUL bytes")
 		}
 		return connector.Person{Email: email, Name: strings.TrimSpace(e.Name)}, nil
 	}
@@ -254,7 +265,11 @@ func (s *server) push(w http.ResponseWriter, r *http.Request, c *caller) error {
 	if cause := context.Cause(ctx); errors.Is(cause, store.ErrFenced) {
 		runErr = store.ErrFenced
 	}
-	if err := s.Engine.Store.EndSync(context.WithoutCancel(ctx), fence, runErr); err != nil {
+	// The push is recorded even if its context ended, but a database that
+	// does not answer cannot hold the handler, and with it shutdown.
+	fin, finCancel := context.WithTimeout(context.WithoutCancel(ctx), pushFinish)
+	defer finCancel()
+	if err := s.Engine.Store.EndSync(fin, fence, runErr); err != nil {
 		s.Log.Warn("could not release a push source's lease; it lapses by itself", "source", src.ID, "error", err)
 	}
 	if errors.Is(runErr, store.ErrFenced) {
@@ -263,7 +278,7 @@ func (s *server) push(w http.ResponseWriter, r *http.Request, c *caller) error {
 	if runErr != nil {
 		return runErr
 	}
-	if err := s.Engine.Store.RecordPush(context.WithoutCancel(ctx), src.ID); err != nil {
+	if err := s.Engine.Store.RecordPush(fin, src.ID); err != nil {
 		s.Log.Warn("could not record a push", "source", src.ID, "error", err)
 	}
 	writeJSON(w, http.StatusOK, stats)

@@ -32,7 +32,7 @@ func TestPassageBatchesRunConcurrently(t *testing.T) {
 		var req struct{ Input []string }
 		json.NewDecoder(r.Body).Decode(&req)
 		if fail.Load() && strings.HasPrefix(req.Input[0], "7") {
-			http.Error(w, "bad key", http.StatusUnauthorized)
+			http.Error(w, `{"error":{"type":"bad_key"}}`, http.StatusUnauthorized)
 			return
 		}
 		type item struct {
@@ -68,7 +68,7 @@ func TestPassageBatchesRunConcurrently(t *testing.T) {
 	}
 	fail.Store(true)
 	_, err = o.EmbedPassages(context.Background(), texts)
-	if err == nil || !strings.Contains(err.Error(), "bad key") || errors.Is(err, context.Canceled) {
+	if err == nil || !strings.Contains(err.Error(), "bad_key") || errors.Is(err, context.Canceled) {
 		t.Errorf("a failing batch should fail the call with its own error: %v", err)
 	}
 }

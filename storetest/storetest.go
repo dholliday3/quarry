@@ -71,6 +71,7 @@ func Run(t *testing.T, f Factory) {
 		{"ContentModeIsKept", contentModeIsKept},
 		{"FailedSourcesBackOff", failedSourcesBackOff},
 		{"CrashedRunIsDue", crashedRunIsDue},
+		{"StoppedRunIsDueWithoutAFailure", stoppedRunIsDue},
 		{"ConcurrentSearchAndWrites", concurrentSearchAndWrites},
 		{"UpgradeYieldsToConcurrentChanges", upgradeYields},
 		{"ZeroMinSimilarityDropsOppositeMatches", zeroMinSimilarity},
@@ -1147,6 +1148,38 @@ func crashedRunIsDue(t *testing.T, e *engine.Engine) {
 	}
 }
 
+// A run its server stopped keeps the source's last result, is due again,
+// and is over: it can write nothing more.
+func stoppedRunIsDue(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src, err := e.Store.CreateSource(ctx, model.Source{TenantID: Tenant, Kind: "files", Name: "f"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stop := range []bool{false, true} {
+		f, _, err := e.Store.BeginSync(ctx, src.ID, "a", time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !stop {
+			err = e.Store.EndSync(ctx, f, nil)
+		} else if err = e.Store.StopSync(ctx, f); err == nil {
+			if err := e.Store.SaveCursor(ctx, f, "x"); !errors.Is(err, store.ErrFenced) {
+				t.Errorf("the stopped run saved its cursor: %v", err)
+			}
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := e.Store.GetSource(ctx, Tenant, src.ID); err != nil || got.LastError != "" || got.LastSyncAt == nil || got.Syncing {
+		t.Errorf("after the stop: %+v %v", got, err)
+	}
+	if due, err := e.Store.DueSources(ctx, time.Hour); err != nil || len(due) != 1 {
+		t.Errorf("due: %v %v", due, err)
+	}
+}
+
 // The upgrade clears a source's cursor while a run of the server that just
 // started may already hold it; that run must not put the old cursor back.
 func resettingACursor(t *testing.T, e *engine.Engine) {
@@ -1195,7 +1228,7 @@ func writeAfterEndSync(t *testing.T, e *engine.Engine) {
 	}
 }
 
-// SetACL with another tenant changes nothing.
+// SetACLs with another tenant changes nothing.
 func setACLStaysInTenant(t *testing.T, e *engine.Engine) {
 	ctx := context.Background()
 	src := source(t, e, "docs")
@@ -1204,11 +1237,11 @@ func setACLStaysInTenant(t *testing.T, e *engine.Engine) {
 	if err := e.Store.EnsureTenant(ctx, "other", "Other"); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.Store.SetACL(ctx, store.Fence{}, "other", id, []string{acl.Public}); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("SetACL in another tenant: got %v, want ErrNotFound", err)
+	if n, err := e.Store.SetACLs(ctx, store.Fence{}, "other", map[string][]string{id: {acl.Public}}); err != nil || n != 0 {
+		t.Fatalf("SetACLs in another tenant changed %d, %v", n, err)
 	}
 	if got := indexTitles(t, e, search.Keyword, "merger", []string{acl.Public}); len(got) != 0 {
-		t.Fatalf("another tenant's SetACL opened the document: %v", got)
+		t.Fatalf("another tenant's SetACLs opened the document: %v", got)
 	}
 }
 
@@ -1335,7 +1368,7 @@ func unstorableIDs(t *testing.T, e *engine.Engine) {
 	// An id that fit before ids were checked.
 	d := model.Document{ID: model.DocumentID(src.ID, older), TenantID: Tenant, SourceID: src.ID, ExternalID: older,
 		Title: "Older", ContentHash: "h", ACL: []string{acl.Public}}
-	if err := e.Store.PutDocument(ctx, store.Fence{}, d, []model.Passage{{Text: "zebra older"}}, e.Embedder.Model()); err != nil {
+	if err := e.Store.PutDocuments(ctx, store.Fence{}, []store.DocumentWrite{{Doc: d, Passages: []model.Passage{{Text: "zebra older"}}}}, e.Embedder.Model()); err != nil {
 		t.Fatal(err)
 	}
 	st, err := e.Apply(ctx, store.Fence{}, Tenant, src.ID, []connector.Event{

@@ -748,6 +748,41 @@ func TestNULsDoNotEraseTheSearchLog(t *testing.T) {
 	}
 }
 
+// Postgres refuses NUL and invalid UTF-8. A request holding one is the
+// client's mistake, or names nothing; it is not a server error to retry.
+func TestNULsAreNotServerErrors(t *testing.T) {
+	en := newEnv(t)
+	push := "/v1/sources/" + en.wiki + "/documents"
+	for _, tc := range []struct {
+		method, path, token string
+		body                any
+		status              int
+	}{
+		{"GET", "/v1/documents/a%00b", en.service, nil, 404},
+		{"GET", "/v1/documents/a%ffb", en.service, nil, 404},
+		{"DELETE", "/v1/sources/a%00b", en.admin, nil, 404},
+		{"POST", "/v1/sources", en.admin, map[string]any{"kind": "push", "name": "a\x00"}, 400},
+		{"PATCH", "/v1/sources/" + en.wiki, en.admin, map[string]any{"name": "a\x00"}, 400},
+		{"POST", "/v1/tokens", en.admin, map[string]any{"kind": "service", "label": "a\x00"}, 400},
+		{"POST", "/v1/search", en.service, map[string]any{"query": "payroll", "authors": []string{"a\x00"}}, 400},
+		{"POST", "/oc/memory", en.service, recall("a\x00", "payroll"), 400},
+		{"POST", push, en.connector, map[string]any{"groups": []any{map[string]any{"group": "group:wiki:x", "members": []string{"a\x00@x.com"}}}}, 400},
+		{"POST", push, en.connector, map[string]any{"retain_range": map[string]any{"from": "a\x00", "to": "b", "keep": []string{}}}, 400},
+		{"POST", push, en.connector, map[string]any{"people": []any{map[string]any{"email": "a@x.com", "name": "\x00"}}}, 400},
+	} {
+		if r := en.do(tc.method, tc.path, tc.token, nil, tc.body); r.status != tc.status {
+			t.Errorf("%s %s %v: %d %s, want %d", tc.method, tc.path, tc.body, r.status, r.body, tc.status)
+		}
+	}
+	if res := en.call(en.service, "", "fetch", map[string]any{"id": "a\x00b"}); !strings.Contains(text(res), "no document") {
+		t.Errorf("fetch tool: %v", res)
+	}
+	got := en.lookup(en.service, "", "https://wiki.example/onboarding", "a\x00b")
+	if !got[0].Found || got[1].Found {
+		t.Errorf("lookup: %+v", got)
+	}
+}
+
 func mustSource(t *testing.T, en *env, id string) model.Source {
 	t.Helper()
 	src, err := en.e.Store.GetSource(context.Background(), testenv.Tenant, id)
@@ -1006,7 +1041,7 @@ func TestSourceChangesAreLogged(t *testing.T) {
 	}
 	en.must(en.do("PUT", "/v1/secrets/tok", secret, nil, map[string]any{"value": "xoxb-1"}), 204, nil)
 	var src struct{ ID string }
-	en.must(en.do("POST", "/v1/sources", secret, nil, map[string]any{"kind": "slack", "name": "chat",
+	en.must(en.do("POST", "/v1/sources", secret, nil, map[string]any{"kind": "fake", "name": "chat",
 		"config": map[string]any{"token": "secret:tok"}}), 201, &src)
 	en.must(en.do("PATCH", "/v1/sources/"+src.ID, secret, nil, map[string]any{
 		"config": map[string]any{"token": "secret:tok", "channels": []string{"general-hush-hush"}}}), 200, nil)

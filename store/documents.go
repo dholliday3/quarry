@@ -92,13 +92,9 @@ func ExpectedIDs(docs []DocumentWrite) []string {
 	return ids
 }
 
-// PutDocument writes a document and replaces its passages.
-func (s *Store) PutDocument(ctx context.Context, f Fence, d model.Document, passages []model.Passage, embedModel string) error {
-	return s.PutDocuments(ctx, f, []DocumentWrite{{Doc: d, Passages: passages}}, embedModel)
-}
-
-// PutDocuments writes several documents in one transaction, which is much
-// faster than one each when search indexes live in Postgres.
+// PutDocuments writes documents and replaces their passages, in one
+// transaction: much faster than one each when search indexes live in
+// Postgres.
 func (s *Store) PutDocuments(ctx context.Context, f Fence, docs []DocumentWrite, embedModel string) error {
 	if len(docs) == 0 {
 		return nil
@@ -172,26 +168,8 @@ func (s *Store) PutDocuments(ctx context.Context, f Fence, docs []DocumentWrite,
 	})
 }
 
-// SetACL changes who can see a document, leaving its text alone.
-func (s *Store) SetACL(ctx context.Context, f Fence, tenantID, docID string, acl []string) error {
-	return s.Tx(ctx, func(tx pgx.Tx) error {
-		if err := checkFence(ctx, tx, f); err != nil {
-			return err
-		}
-		tag, err := tx.Exec(ctx, `UPDATE documents SET acl = $2 WHERE id = $1 AND tenant_id = $3`, docID, acl, tenantID)
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() == 0 {
-			return ErrNotFound
-		}
-		_, err = tx.Exec(ctx, `UPDATE passages SET acl = $2 WHERE document_id = $1 AND tenant_id = $3`, docID, acl, tenantID)
-		return err
-	})
-}
-
-// SetACLs changes who can see several documents in one transaction,
-// skipping documents that no longer exist.
+// SetACLs changes who can see documents, leaving their text alone, in one
+// transaction. It skips documents that no longer exist.
 func (s *Store) SetACLs(ctx context.Context, f Fence, tenantID string, acls map[string][]string) (int, error) {
 	if len(acls) == 0 {
 		return 0, nil
