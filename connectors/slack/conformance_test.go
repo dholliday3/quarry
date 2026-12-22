@@ -2,6 +2,7 @@ package slack
 
 import (
 	"fmt"
+	"net/http"
 	"sort"
 	"strings"
 	"testing"
@@ -67,14 +68,23 @@ func modelWorld(m *conformance.Model, base int64) *world {
 
 func TestConformance(t *testing.T) {
 	base := time.Now().Unix() - 3600
+	var fake *fakeSlack
 	conformance.Run(t, conformance.Case{
 		Start: func(t *testing.T, m *conformance.Model) []connector.Connector {
-			fake := newFake(t, func() *world {
+			fake = newFake(t, func() *world {
 				m.Lock()
 				defer m.Unlock()
 				return modelWorld(m, base)
 			})
 			return []connector.Connector{fake.connector(t, nil)}
+		},
+		Break: func(d *conformance.Doc) {
+			fake.failHistory = func(r *http.Request) string {
+				if r.FormValue("channel") == "G_"+strings.ToUpper(d.Key) {
+					return "not_in_channel"
+				}
+				return ""
+			}
 		},
 	})
 }

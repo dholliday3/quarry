@@ -1,6 +1,7 @@
 package google
 
 import (
+	"net/http"
 	"sort"
 	"testing"
 
@@ -59,35 +60,33 @@ func modelWorld(m *conformance.Model) *gWorld {
 	return w
 }
 
-func TestConformance(t *testing.T) {
-	conformance.Run(t, conformance.Case{
-		Start: func(t *testing.T, m *conformance.Model) []connector.Connector {
-			fake := newFakeGoogle(t, func() *gWorld {
-				m.Lock()
-				defer m.Unlock()
-				return modelWorld(m)
-			})
-			return []connector.Connector{
-				fake.groups(t, map[string]any{"admin": owner}),
-				fake.drive(t, map[string]any{"users": conformance.People}),
-			}
-		},
-	})
-}
+func TestConformance(t *testing.T) { testConformance(t, map[string]any{}) }
 
 // The scenario holds with a Drive prune on every run, permissions refreshed
 // from slim listings and Retain at the end of each.
 func TestConformancePruningEveryRun(t *testing.T) {
+	testConformance(t, map[string]any{"prune_hours": 0})
+}
+
+func testConformance(t *testing.T, drive map[string]any) {
+	drive["users"] = conformance.People
+	var fake *fakeGoogle
 	conformance.Run(t, conformance.Case{
 		Start: func(t *testing.T, m *conformance.Model) []connector.Connector {
-			fake := newFakeGoogle(t, func() *gWorld {
+			fake = newFakeGoogle(t, func() *gWorld {
 				m.Lock()
 				defer m.Unlock()
 				return modelWorld(m)
 			})
-			return []connector.Connector{
-				fake.groups(t, map[string]any{"admin": owner}),
-				fake.drive(t, map[string]any{"users": conformance.People, "prune_hours": 0}),
+			return []connector.Connector{fake.groups(t, map[string]any{"admin": owner}), fake.drive(t, drive)}
+		},
+		// The one user the document is shared with can't be read as.
+		Break: func(d *conformance.Doc) {
+			fake.refuse = func(who string, _ *http.Request) string {
+				if who == d.Audience.People[0] {
+					return "domainPolicy"
+				}
+				return ""
 			}
 		},
 	})

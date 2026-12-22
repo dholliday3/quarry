@@ -1,6 +1,7 @@
 package github
 
 import (
+	"net/http"
 	"sort"
 	"strings"
 	"testing"
@@ -64,14 +65,23 @@ func TestConformance(t *testing.T) {
 	// Updates happen now, as on GitHub, where an edit's update time is
 	// the server's clock.
 	base := time.Now().Unix()
+	var fake *fakeGitHub
 	conformance.Run(t, conformance.Case{
 		Start: func(t *testing.T, m *conformance.Model) []connector.Connector {
-			fake := newFake(t, func() *world {
+			fake = newFake(t, func() *world {
 				m.Lock()
 				defer m.Unlock()
 				return modelWorld(m, base)
 			})
 			return []connector.Connector{fake.connector(t, map[string]any{"emails": map[string]string{"dave": conformance.Dave}})}
+		},
+		Break: func(d *conformance.Doc) {
+			fake.failList = func(r *http.Request) int {
+				if strings.Contains(r.URL.Path, "/doc-"+d.Key+"/") {
+					return http.StatusUnprocessableEntity
+				}
+				return 0
+			}
 		},
 	})
 }

@@ -160,6 +160,8 @@ disk), applying events in memory exactly as the engine does:
 4. A document is shared with someone else instead.
 5. The team's membership changes.
 6. A document is deleted.
+7. One part of the source (a channel, a repository, a user) starts failing
+   for good, while other documents, permissions and the team keep changing.
 
 After each step it checks that the people who can see each document are
 exactly the people the source system lets open it. It also checks that every
@@ -167,6 +169,9 @@ event is well formed and every ACL token normalized, that replaying a batch
 from the previous cursor (as after a crash) changes nothing, that a fresh full
 run ends in the same state as the incremental runs, and that `Fetch`, when
 implemented, matches what sync indexed and reports deletions as `ErrGone`.
+In the last step, the failing part keeps what was indexed of it and everything
+else must still follow the source within three runs, failed ones included; set
+`Case.Break` to say how your source fails.
 
 `Case.Start` serves the shared `Model` in your system's own terms and returns
 your connectors; the fake is a precise statement of how your connector maps
