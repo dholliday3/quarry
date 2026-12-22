@@ -491,3 +491,28 @@ func TestStartedOverHidesConversations(t *testing.T) {
 		t.Errorf("after the run: %+v", d)
 	}
 }
+
+// Plain text keeps what stands in angle brackets, HTML loses its tags, and a
+// title is cut by characters even where there is no space to cut at.
+func TestTextAndTitles(t *testing.T) {
+	for in, want := range map[string]string{
+		"From: Bob Lee <bob@example.com>\nx<y and done": "From: Bob Lee <bob@example.com>\nx<y and done",
+		"<p>Fish &amp; chips</p>":                       "Fish & chips",
+		"Fish &amp; chips":                              "Fish & chips",
+	} {
+		if got := text(in); got != want {
+			t.Errorf("text(%q) = %q, want %q", in, got, want)
+		}
+	}
+	japanese := strings.Repeat("返金", 50)
+	for in, want := range map[string]string{
+		"short":                     "short",
+		strings.Repeat("word ", 30): strings.TrimSpace(strings.Repeat("word ", 15)) + " word…",
+		japanese:                    string([]rune(japanese)[:80]) + "…",
+		"https://x.io/" + strings.Repeat("a", 90): "https://x.io/" + strings.Repeat("a", 67) + "…",
+	} {
+		if got := shorten(in, 80); got != want {
+			t.Errorf("shorten(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
