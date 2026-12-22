@@ -3,6 +3,7 @@ package google
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
@@ -20,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/dholliday3/quarry/connector"
 )
@@ -184,6 +186,9 @@ type fakeGoogle struct {
 	// incomplete, when set and true, answers a files.list with
 	// incompleteSearch, leaving out shared drive items as Drive does.
 	incomplete func(who string, r *http.Request) bool
+	// refuse, when set, answers an API request as who with a 403 giving
+	// the reason it returns, if not "".
+	refuse func(who string, r *http.Request) string
 }
 
 // pruneListing says whether a files.list is a prune's: it asks for no
@@ -219,8 +224,11 @@ func (f *fakeGoogle) drive(t *testing.T, extra map[string]any) *Drive {
 	if err != nil {
 		t.Fatal(err)
 	}
+	c.(*Drive).auth.sleep = noSleep
 	return c.(*Drive)
 }
+
+func noSleep(context.Context, time.Duration) error { return nil }
 
 func (f *fakeGoogle) groups(t *testing.T, extra map[string]any) *Groups {
 	t.Helper()
@@ -228,6 +236,7 @@ func (f *fakeGoogle) groups(t *testing.T, extra map[string]any) *Groups {
 	if err != nil {
 		t.Fatal(err)
 	}
+	c.(*Groups).auth.sleep = noSleep
 	return c.(*Groups)
 }
 
@@ -342,6 +351,15 @@ func (f *fakeGoogle) serve(w http.ResponseWriter, r *http.Request) {
 	} else if !strings.HasPrefix(bearer, "tok-") {
 		apiError(w, http.StatusUnauthorized)
 		return
+	}
+	if f.refuse != nil {
+		if reason := f.refuse(who, r); reason != "" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": 403, "message": reason,
+				"errors": []map[string]any{{"domain": "usageLimits", "reason": reason, "message": reason}}}})
+			return
+		}
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()

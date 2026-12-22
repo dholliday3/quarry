@@ -307,16 +307,22 @@ func (d *Drive) listSubjects(ctx context.Context) ([]string, error) {
 }
 
 // unreadable reports API errors that mean the caller may not read the item.
+// A limit given up on is not one: the item may well be there.
 func unreadable(err error) bool {
 	var ge *googleapi.Error
-	return errors.As(err, &ge) && (ge.Code == http.StatusForbidden || ge.Code == http.StatusNotFound)
+	return errors.As(err, &ge) && (ge.Code == http.StatusForbidden || ge.Code == http.StatusNotFound) && !limitedError(err)
 }
 
 // noToken reports that a token could not be minted for a subject, such as
-// an owner outside the domain the service account covers.
+// an owner outside the domain the service account covers. A token endpoint
+// that is failing or limiting is not one.
 func noToken(err error) bool {
 	var re *oauth2.RetrieveError
-	return errors.As(err, &re)
+	if !errors.As(err, &re) {
+		return false
+	}
+	status, _ := answered(nil, err)
+	return status < 500 && status != http.StatusTooManyRequests
 }
 
 func (d *Drive) listPermissions(ctx context.Context, srv *drive.Service, id string) ([]*drive.Permission, error) {

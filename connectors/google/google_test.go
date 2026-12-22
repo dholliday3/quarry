@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"sort"
 	"strings"
 	"testing"
@@ -367,5 +368,52 @@ func TestFetchKeepsTheUserList(t *testing.T) {
 	}
 	if got := fake.count("admin/directory/v1/users"); got != 2 {
 		t.Errorf("an old user list is read again: %d lists", got)
+	}
+}
+
+// Drive answers rate limits with 403. One that passes is waited out; one
+// that does not fails the run, and a run after it goes on: no file is taken
+// for deleted, or loses its text, because Drive was busy.
+func TestRateLimitIsNotLostAccess(t *testing.T) {
+	w := driveWorld()
+	fake := newFakeGoogle(t, func() *gWorld { return w })
+	d := fake.drive(t, map[string]any{"users": []string{"ana@acme.com", "ben@acme.com"}})
+	s := conformance.NewSink()
+	_, cur, _ := s.Run(t, d, "drive", "")
+
+	// ana loses the pricing sheet, which ben still has; the roadmap changed.
+	fake.mu.Lock()
+	w.file("f-pricing").VisibleTo = []string{"ben@acme.com"}
+	w.file("f-roadmap").Content = []byte("Roadmap: ship hybrid search in Q2")
+	w.Changes = append(w.Changes, gChange{Seq: 1, FileID: "f-roadmap"}, gChange{Seq: 1, FileID: "f-pricing"})
+	w.Seq = 2
+	fake.mu.Unlock()
+	for _, busy := range []string{"/drive/v3/files/f-pricing", "/drive/v3/files/f-roadmap/export"} {
+		fake.refuse = func(_ string, r *http.Request) string {
+			if r.URL.Path == busy {
+				return "userRateLimitExceeded"
+			}
+			return ""
+		}
+		if _, err := d.NextBatch(context.Background(), cur); err == nil {
+			t.Errorf("%s: a rate limit that never passed was taken for an answer", busy)
+		}
+		if _, err := d.Fetch(context.Background(), strings.Split(busy, "/")[4]); err == nil || errors.Is(err, connector.ErrGone) {
+			t.Errorf("%s: fetched while limited: %v", busy, err)
+		}
+	}
+	limited := 0
+	fake.refuse = func(_ string, r *http.Request) string {
+		if limited++; limited%2 == 1 {
+			return "rateLimitExceeded"
+		}
+		return ""
+	}
+	s.Run(t, d, "drive", cur)
+	if s.Doc("drive", "f-pricing") == nil || !canRead(s, "ben@acme.com", "enterprise plan") {
+		t.Error("the pricing sheet was removed though ben can open it")
+	}
+	if doc := s.Doc("drive", "f-roadmap"); doc == nil || !strings.Contains(doc.Text, "Q2") {
+		t.Errorf("roadmap after the limits passed: %+v", doc)
 	}
 }

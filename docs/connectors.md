@@ -206,6 +206,15 @@ read.
 - A symlink to a file is read as its target, and followed only when the target is inside the folder, not hidden, a kind Quarry reads, and in a folder with the same ACL as the link's own. A link across ACLs is skipped (its target is indexed in its own right), so a link can neither publish a private file nor show its own name to the readers of another folder.
 - Each run reads only files whose size, modification time or ACL changed, and ends by removing files that are gone. A large folder is read over several batches from one walk; each batch reads the `.quarry-acl` files again, so one changed mid-run applies to the files sent after it.
 
+### Google Drive
+
+```json
+{"service_account": "env:QUARRY_SOURCE_DRIVE_KEY", "users": ["ana@acme.com"]}
+```
+
+- The service account acts for each user in `users`, or for everyone in the domain with `"all_users": true` and `admin`, the account the user list is read as. It needs domain-wide delegation with the `drive.readonly` scope, and `admin.directory.user.readonly` for `all_users`.
+- Rate limits are waited out, whether Google answers 429 or, as it mostly does, 403 with `rateLimitExceeded` or `userRateLimitExceeded`. One that lasts past about two minutes, or a daily limit, fails the run, and the next run resumes; no file is taken for deleted or indexed without its text because of one.
+
 ### GitHub
 
 ```json
