@@ -189,6 +189,8 @@ type fakeGoogle struct {
 	// refuse, when set, answers an API request as who with a 403 giving
 	// the reason it returns, if not "".
 	refuse func(who string, r *http.Request) string
+	// suspended, when set and true, mints no token for a user.
+	suspended func(who string) bool
 }
 
 // pruneListing says whether a files.list is a prune's: it asks for no
@@ -333,8 +335,9 @@ func (f *fakeGoogle) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		sub, _ := claims["sub"].(string)
-		if strings.HasSuffix(sub, "@other.com") {
-			// Outside the domain the service account may act for.
+		if strings.HasSuffix(sub, "@other.com") || (f.suspended != nil && f.suspended(sub)) {
+			// Outside the domain the service account may act for, or not an
+			// active user.
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
 			_, _ = w.Write([]byte(`{"error":"unauthorized_client"}`))

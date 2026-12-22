@@ -45,7 +45,7 @@ func (t *retrying) RoundTrip(req *http.Request) (*http.Response, error) {
 		status, header := answered(resp, err)
 		limited := status == http.StatusTooManyRequests
 		if err == nil && status == http.StatusForbidden {
-			limited = usageLimit(peekError(resp), "rateLimitExceeded", "userRateLimitExceeded")
+			limited = hasReason(peekError(resp), "rateLimitExceeded", "userRateLimitExceeded")
 		}
 		var wait time.Duration
 		switch {
@@ -98,8 +98,8 @@ func peekError(resp *http.Response) error {
 	return apiErr
 }
 
-// usageLimit says whether an API error gives one of these reasons.
-func usageLimit(err error, reasons ...string) bool {
+// hasReason says whether an API error gives one of these reasons.
+func hasReason(err error, reasons ...string) bool {
 	var ge *googleapi.Error
 	if !errors.As(err, &ge) {
 		return false
@@ -111,5 +111,5 @@ func usageLimit(err error, reasons ...string) bool {
 // who may read what: Google answers most of its limits that way
 // (https://developers.google.com/workspace/drive/api/guides/handle-errors).
 func limitedError(err error) bool {
-	return usageLimit(err, "rateLimitExceeded", "userRateLimitExceeded", "dailyLimitExceeded", "quotaExceeded")
+	return hasReason(err, "rateLimitExceeded", "userRateLimitExceeded", "dailyLimitExceeded", "quotaExceeded")
 }

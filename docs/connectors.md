@@ -214,6 +214,7 @@ read.
 
 - The service account acts for each user in `users`, or for everyone in the domain with `"all_users": true` and `admin`, the account the user list is read as. It needs domain-wide delegation with the `drive.readonly` scope, and `admin.directory.user.readonly` for `all_users`.
 - Rate limits are waited out, whether Google answers 429 or, as it mostly does, 403 with `rateLimitExceeded` or `userRateLimitExceeded`. One that lasts past about two minutes, or a daily limit, fails the run, and the next run resumes; no file is taken for deleted or indexed without its text because of one.
+- A user Drive can't be read as (suspended or deleted while still in `users`, or refused the API by their domain, a 403) is passed over with a warning in the log, and everyone else still syncs. Until they are taken out of `users` or can be read again, prunes refresh permissions but remove nothing, and `last_prune_error` names them. When nobody can be read, the run fails.
 
 ### GitHub
 
@@ -361,7 +362,11 @@ Per connector:
   listing has ended, `Retain` keeps the union of what they listed. A
   failure anywhere (a page, a user's `drives.list`, a shared drive's
   listing) removes nothing, since a file only that scope holds would look
-  deleted; the prune is tried again within the hour. The union is kept in
+  deleted; the prune is tried again within the hour. A user Drive refuses
+  (a 403, or no token) is passed over instead, so the others' permissions
+  are still refreshed; that prune removes nothing either, and the next is
+  due after `prune_hours`. A file someone lost that only such a user might
+  still have is kept, readable by that user alone. The union is kept in
   memory, not in the cursor, so a prune runs to its end within one run,
   holding the source's Changes until it ends, and a prune interrupted by a
   restart starts over ([settings](settings.md#connectors) says what it
