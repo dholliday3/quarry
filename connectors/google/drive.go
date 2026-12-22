@@ -27,7 +27,7 @@ import (
 const DriveKind = "google_drive"
 
 // Drive crawls each listed user's files (or every user in the domain with
-// all_users), exporting Docs, Sheets and Slides as text and parsing PDFs
+// all_users), exporting Docs, Sheets (every tab) and Slides and parsing PDFs
 // and Office files up to parse.MaxFileBytes; other files are indexed by
 // title. Each file's ACL comes from its Drive permissions: user:<email>,
 // group:google:<group email>, domain:<domain>, and public for "anyone with
@@ -556,38 +556,31 @@ func readBody(resp *http.Response) ([]byte, error) {
 // rest or what cannot be read.
 func (d *Drive) text(ctx context.Context, srv *drive.Service, f *drive.File) (string, error) {
 	var export string
+	name := f.Name // its extension says how to read it
 	switch f.MimeType {
 	case "application/vnd.google-apps.document", "application/vnd.google-apps.presentation":
-		export = "text/plain"
+		export, name = "text/plain", "export.txt"
 	case "application/vnd.google-apps.spreadsheet":
-		export = "text/csv"
+		// An export as text/csv holds the first tab only.
+		export, name = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "export.xlsx"
 	default:
 		if strings.HasPrefix(f.MimeType, "application/vnd.google-apps.") {
 			return "", nil
 		}
 	}
-	if export != "" {
-		resp, err := srv.Files.Export(f.Id, export).Context(ctx).Download()
-		if err != nil {
-			if unreadable(err) {
-				// Such as a file over the export size limit.
-				d.auth.log.Warn("could not export a Drive file; indexing its title only", "file", f.Id, "error", err)
-				return "", nil
-			}
-			return "", fmt.Errorf("drive export %s: %w", f.Id, err)
-		}
-		data, err := readBody(resp)
-		if errors.Is(err, parse.ErrTooLarge) {
-			return "", nil
-		}
-		return string(data), err
-	}
-	if f.Size > int64(parse.MaxFileBytes) || !parse.Supported(f.Name) {
+	if export == "" && (f.Size > int64(parse.MaxFileBytes) || !parse.Supported(name)) {
 		return "", nil
 	}
-	resp, err := srv.Files.Get(f.Id).SupportsAllDrives(true).Context(ctx).Download()
+	var resp *http.Response
+	var err error
+	if export != "" {
+		resp, err = srv.Files.Export(f.Id, export).Context(ctx).Download()
+	} else {
+		resp, err = srv.Files.Get(f.Id).SupportsAllDrives(true).Context(ctx).Download()
+	}
 	if err != nil {
 		if unreadable(err) {
+			// Such as a file over the export size limit.
 			d.auth.log.Warn("could not download a Drive file; indexing its title only", "file", f.Id, "error", err)
 			return "", nil
 		}
@@ -599,7 +592,7 @@ func (d *Drive) text(ctx context.Context, srv *drive.Service, f *drive.File) (st
 	}
 	if err == nil {
 		var text string
-		if text, err = parse.Extract(f.Name, data); err == nil {
+		if text, err = parse.Extract(name, data); err == nil {
 			return text, nil
 		}
 	}

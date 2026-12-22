@@ -213,6 +213,7 @@ read.
 ```
 
 - The service account acts for each user in `users`, or for everyone in the domain with `"all_users": true` and `admin`, the account the user list is read as. It needs domain-wide delegation with the `drive.readonly` scope, and `admin.directory.user.readonly` for `all_users`.
+- Docs, Sheets and Slides are exported and indexed as text, every tab of a Sheet included; PDF, Office and text files are read as [files](#the-model) are. Anything else, and an export over [Google's size limit](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/export), is found by its title.
 - Rate limits are waited out, whether Google answers 429 or, as it mostly does, 403 with `rateLimitExceeded` or `userRateLimitExceeded`. One that lasts past about two minutes, or a daily limit, fails the run, and the next run resumes; no file is taken for deleted or indexed without its text because of one.
 - A user Drive can't be read as (suspended or deleted while still in `users`, or refused the API by their domain, a 403) is passed over with a warning in the log, and everyone else still syncs. Until they are taken out of `users` or can be read again, prunes refresh permissions but remove nothing, and `last_prune_error` names them. When nobody can be read, the run fails.
 

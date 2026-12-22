@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/dholliday3/quarry/connector"
+	"github.com/dholliday3/quarry/parse"
 )
 
 // A fake Google Drive and Directory API serving a world, for tests.
@@ -487,6 +488,13 @@ func (f *fakeGoogle) serve(w http.ResponseWriter, r *http.Request) {
 				apiError(w, http.StatusBadRequest)
 				return
 			}
+			if q.Get("mimeType") == "text/csv" {
+				// Drive's CSV export holds the first tab only.
+				text, _ := parse.Extract("x.xlsx", file.Content)
+				first, _, _ := strings.Cut(text, "\n")
+				_, _ = w.Write([]byte(first))
+				return
+			}
 			_, _ = w.Write(file.Content)
 		case "permissions":
 			if wd.OwnerOnlyPerms && who != file.Owner {
@@ -548,6 +556,18 @@ func docx(paragraphs ...string) []byte {
 	z := zip.NewWriter(&buf)
 	fw, _ := z.Create("word/document.xml")
 	fmt.Fprintf(fw, `<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>%s</w:body></w:document>`, body.String())
+	_ = z.Close()
+	return buf.Bytes()
+}
+
+// xlsx builds a workbook with one tab per cell text.
+func xlsx(tabs ...string) []byte {
+	var buf bytes.Buffer
+	z := zip.NewWriter(&buf)
+	for i, text := range tabs {
+		fw, _ := z.Create(fmt.Sprintf("xl/worksheets/sheet%d.xml", i+1))
+		fmt.Fprintf(fw, `<worksheet><sheetData><row><c t="inlineStr"><is><t>%s</t></is></c></row></sheetData></worksheet>`, text)
+	}
 	_ = z.Close()
 	return buf.Bytes()
 }

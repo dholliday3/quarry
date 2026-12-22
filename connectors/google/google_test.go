@@ -38,7 +38,7 @@ func driveWorld() *gWorld {
 			{ID: "f-pricing", Name: "Pricing.pdf", Mime: "application/pdf", Owner: "carl@acme.com", VisibleTo: []string{"ana@acme.com", "ben@acme.com"},
 				Perms: []map[string]any{perm("domain", "ACME.com")}, Content: pdf("Enterprise plan costs forty dollars per seat")},
 			{ID: "f-budget", Name: "Budget", Mime: "application/vnd.google-apps.spreadsheet", Owner: "ben@acme.com",
-				Perms: []map[string]any{perm("user", "ben@acme.com")}, Content: []byte("Item,Cost\nLaptops,12000")},
+				Perms: []map[string]any{perm("user", "ben@acme.com")}, Content: xlsx("Laptops 12000", "Offsite in Lisbon")},
 			{ID: "f-board", Name: "Board minutes.docx", Mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 				Owner: "carl@acme.com", VisibleTo: []string{"ben@acme.com"}, Unlisted: true,
 				Perms:   []map[string]any{perm("group", "finance@acme.com"), perm("user", "carl@acme.com")},
@@ -98,6 +98,8 @@ func TestDriveAndGroupsWithPermissionsAndChanges(t *testing.T) {
 		"hybrid search":   "group:google:eng@acme.com,user:ana@acme.com",
 		"enterprise plan": "domain:acme.com",
 		"laptops":         "user:ben@acme.com",
+		// The same spreadsheet's second tab.
+		"lisbon": "user:ben@acme.com",
 		// Shared drive items list no permissions: read from the endpoint, page by page.
 		"acquisition budget": "group:google:finance@acme.com,user:carl@acme.com",
 	} {

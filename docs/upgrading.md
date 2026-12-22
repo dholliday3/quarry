@@ -46,6 +46,14 @@ side, and an existing install may notice them:
   each was last read is not known. Later prunes re-read only threads
   changed since. `reconcile_hours` (GitHub, Intercom) is now
   called `prune_hours`; the old name keeps working.
+- **Google Sheets are indexed with every tab**, not only the first, and
+  dates in spreadsheets read as dates (`2026-12-01`) instead of a count of
+  days. Text already indexed is not read again by itself: a file gets its
+  full text when it next changes at the source, or when its source starts
+  over, which any change to the source's config does
+  (`PATCH /v1/sources/{id}`, such as a `prune_hours` one higher). Starting
+  over downloads every file again; search keeps answering from the old
+  text meanwhile.
 
 A database written by a pre-release build needs no manual steps: the
 server upgrades it on start. It may first rebuild the BM25 index (searches
