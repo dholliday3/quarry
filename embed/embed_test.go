@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -31,7 +32,7 @@ func TestPassageBatchesRunConcurrently(t *testing.T) {
 		var req struct{ Input []string }
 		json.NewDecoder(r.Body).Decode(&req)
 		if fail.Load() && strings.HasPrefix(req.Input[0], "7") {
-			http.Error(w, "bad input", http.StatusBadRequest)
+			http.Error(w, "bad key", http.StatusUnauthorized)
 			return
 		}
 		type item struct {
@@ -67,7 +68,7 @@ func TestPassageBatchesRunConcurrently(t *testing.T) {
 	}
 	fail.Store(true)
 	_, err = o.EmbedPassages(context.Background(), texts)
-	if err == nil || !strings.Contains(err.Error(), "bad input") || errors.Is(err, context.Canceled) {
+	if err == nil || !strings.Contains(err.Error(), "bad key") || errors.Is(err, context.Canceled) {
 		t.Errorf("a failing batch should fail the call with its own error: %v", err)
 	}
 }
@@ -155,6 +156,46 @@ func TestBatchesTheEndpointRefusesAreSplit(t *testing.T) {
 	v, err := o.EmbedPassages(context.Background(), texts)
 	if err != nil || len(v) != 64 || calls != 3 {
 		t.Fatalf("got %d vectors, %d calls, %v", len(v), calls, err)
+	}
+}
+
+// A text the endpoint will not embed gets no vector, and the others get
+// theirs; an endpoint that takes nothing is an error, not a pile of
+// documents without vectors.
+func TestOnlyTheRefusedTextGoesWithoutAVector(t *testing.T) {
+	for _, status := range []int{http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			var broken atomic.Bool
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct{ Input []string }
+				json.NewDecoder(r.Body).Decode(&req)
+				var data []map[string]any
+				for i, s := range req.Input {
+					if broken.Load() || strings.Contains(s, "too long") {
+						http.Error(w, "inputs must have less than 512 tokens", status)
+						return
+					}
+					data = append(data, map[string]any{"index": i, "embedding": []float32{1, 0}})
+				}
+				json.NewEncoder(w).Encode(map[string]any{"data": data})
+			}))
+			defer srv.Close()
+			o := &OpenAI{BaseURL: srv.URL, Name: "m"}
+			texts := []string{"a", "b", "too long", "c", "d"}
+			v, err := o.EmbedPassages(context.Background(), texts)
+			if err != nil || len(v) != len(texts) {
+				t.Fatalf("%d vectors, %v", len(v), err)
+			}
+			for i, s := range texts {
+				if (v[i] == nil) != (s == "too long") {
+					t.Errorf("%q: vector %v", s, v[i])
+				}
+			}
+			broken.Store(true)
+			if v, err := o.EmbedPassages(context.Background(), texts); err == nil {
+				t.Errorf("an endpoint that refuses everything: %v", v)
+			}
+		})
 	}
 }
 

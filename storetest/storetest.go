@@ -45,6 +45,10 @@ func Run(t *testing.T, f Factory) {
 		{"NoTokensSeeNothing", noTokensSeeNothing},
 		{"UnchangedSkippedAndACLChangesApply", unchangedSkippedAndACLChangesApply},
 		{"ACLNarrowingAppliesToEveryMode", aclNarrowing},
+		{"PermissionsNarrowWhileEmbeddingsAreDown", narrowingWithoutEmbeddings},
+		{"LaterEventsApplyWhileEmbeddingsAreDown", laterEventsWithoutEmbeddings},
+		{"RefusedPassagesAreFoundByKeyword", refusedPassages},
+		{"AHungEmbedderLeavesKeywords", hungEmbedder},
 		{"SetACLEventChangesOnlyTheACL", setACLEvent},
 		{"RetainRangeAndDelete", retainRangeAndDelete},
 		{"DeletingASourceLeavesNoTrace", deletingASource},
@@ -57,6 +61,7 @@ func Run(t *testing.T, f Factory) {
 		{"FetchHidesWhatYouCannotSee", fetchHides},
 		{"StaleFenceIsRefused", staleFence},
 		{"UpdatingASourceStartsItOver", updatingASource},
+		{"ResettingACursorEndsTheRunUnderWay", resettingACursor},
 		{"NarrowingAPushSourceDropsItsGroups", narrowingGroups},
 		{"ReadableSources", readableSources},
 		{"WriteAfterEndSyncIsFenced", writeAfterEndSync},
@@ -65,6 +70,7 @@ func Run(t *testing.T, f Factory) {
 		{"SyncHistoryAndSearchLog", activity},
 		{"ContentModeIsKept", contentModeIsKept},
 		{"FailedSourcesBackOff", failedSourcesBackOff},
+		{"CrashedRunIsDue", crashedRunIsDue},
 		{"ConcurrentSearchAndWrites", concurrentSearchAndWrites},
 		{"UpgradeYieldsToConcurrentChanges", upgradeYields},
 		{"ZeroMinSimilarityDropsOppositeMatches", zeroMinSimilarity},
@@ -235,6 +241,130 @@ func aclNarrowing(t *testing.T, e *engine.Engine) {
 		if got := indexTitles(t, e, mode, "roadmap", tokensOf(t, e, "bob@example.com")); len(got) != 0 {
 			t.Errorf("%s: after unsharing the index still shows bob %v", mode, got)
 		}
+	}
+}
+
+// faultyEmbedder is down, or refuses texts holding a word.
+type faultyEmbedder struct {
+	embed.Embedder
+	down   error
+	refuse string
+}
+
+func (f faultyEmbedder) EmbedPassages(ctx context.Context, texts []string) ([][]float32, error) {
+	if f.down != nil {
+		return nil, f.down
+	}
+	out, err := f.Embedder.EmbedPassages(ctx, texts)
+	for i, t := range texts {
+		if strings.Contains(t, f.refuse) {
+			out[i] = nil
+		}
+	}
+	return out, err
+}
+
+// A run that cannot embed still takes documents away from people who lost
+// them, whether or not their text changed too, and gives no one the old
+// text of a document whose next version they may read.
+func narrowingWithoutEmbeddings(t *testing.T, e *engine.Engine) {
+	src := source(t, e, "docs")
+	apply(t, e, src.ID,
+		doc("1", "Salary bands", "salary table", acl.Public),
+		doc("2", "Salary review", "salary draft", acl.Public),
+		doc("3", "Salary notes", "salary names", "user:cfo@x.com"))
+	e.Embedder = faultyEmbedder{Embedder: e.Embedder, down: errors.New("quota exhausted")}
+	_, err := e.Apply(context.Background(), store.Fence{}, Tenant, src.ID, []connector.Event{
+		doc("1", "Salary bands", "salary table", "user:cfo@x.com"),
+		doc("2", "Salary review", "salary draft, second version", "user:cfo@x.com"),
+		doc("3", "Salary notes", "salary, names removed", acl.Public),
+	})
+	if err == nil {
+		t.Fatal("the run should fail, to be tried again")
+	}
+	q := engine.Request{Query: "salary", Mode: search.Keyword}
+	if got := titles(t, e, "bob@x.com", q); len(got) != 0 {
+		t.Errorf("bob still finds %v", got)
+	}
+	if got := titles(t, e, "cfo@x.com", q); len(got) != 3 {
+		t.Errorf("the cfo should still find all three: %v", got)
+	}
+}
+
+// Text that cannot be embedded holds back none of the deletes and
+// permission changes after it, and a new ACL for text not yet stored opens
+// the stored text to nobody new.
+func laterEventsWithoutEmbeddings(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src := source(t, e, "docs")
+	eng := connector.Group{Group: "group:docs:eng", Members: []string{"bob@x.com"}}
+	apply(t, e, src.ID, eng,
+		doc("1", "Salary one", "salary", acl.Public), doc("2", "Salary two", "salary", acl.Public),
+		doc("3", "Salary three", "salary", acl.Public), doc("4", "Salary four", "salary", eng.Group),
+		doc("5", "Salary five", "salary with names", "user:cfo@x.com"))
+	works := e.Embedder
+	e.Embedder = faultyEmbedder{Embedder: works, down: errors.New("quota exhausted")}
+	eng.Members = nil
+	events := []connector.Event{
+		doc("new", "Lunch", "salad", acl.Public),
+		connector.SetACL{ExternalID: "1", ACL: []string{"user:cfo@x.com"}},
+		connector.Delete{ExternalID: "2"},
+		doc("3", "Salary three", "salary", "user:cfo@x.com"),
+		eng,
+		doc("5", "Salary five", "salary, names removed", "user:cfo@x.com"),
+		connector.SetACL{ExternalID: "5", ACL: []string{acl.Public}},
+	}
+	if _, err := e.Apply(ctx, store.Fence{}, Tenant, src.ID, events); err == nil || !strings.Contains(err.Error(), "quota exhausted") {
+		t.Fatalf("the run should fail for the embeddings, to be tried again: %v", err)
+	}
+	q := engine.Request{Query: "salary", Mode: search.Keyword}
+	if got := titles(t, e, "bob@x.com", q); len(got) != 0 {
+		t.Errorf("bob still finds %v", got)
+	}
+	if got := titles(t, e, "cfo@x.com", q); len(got) != 3 {
+		t.Errorf("the cfo should find one, three and five: %v", got)
+	}
+	e.Embedder = works
+	apply(t, e, src.ID, events...)
+	if got := titles(t, e, "bob@x.com", q); !slices.Equal(got, []string{"Salary five"}) {
+		t.Errorf("once embeddings work bob finds %v", got)
+	}
+}
+
+// A passage the embedding model refuses is stored without a vector, and
+// holds back nothing else in the run.
+func refusedPassages(t *testing.T, e *engine.Engine) {
+	src := source(t, e, "docs")
+	apply(t, e, src.ID, doc("old", "Old", "gone soon", acl.Public))
+	e.Embedder = faultyEmbedder{Embedder: e.Embedder, refuse: "0x9f"}
+	st := apply(t, e, src.ID, doc("dump", "Hex dump", "0x9f 0x3c", acl.Public), doc("1", "Parking", "north garage", acl.Public),
+		connector.Delete{ExternalID: "old"})
+	if st.Upserted != 2 || st.Deleted != 1 || st.Failed != 0 {
+		t.Fatalf("%+v", st)
+	}
+	if got := titles(t, e, "", engine.Request{Query: "0x9f dump", Mode: search.Keyword}); !slices.Equal(got, []string{"Hex dump"}) {
+		t.Errorf("keyword search finds %v", got)
+	}
+	if got := titles(t, e, "", engine.Request{Query: "north garage", Mode: search.Vector}); !slices.Equal(got, []string{"Parking"}) {
+		t.Errorf("vector search finds %v", got)
+	}
+}
+
+// hung is an embedder that accepts a query and never answers.
+type hung struct{ embed.Embedder }
+
+func (hung) EmbedQuery(ctx context.Context, _ string) ([]float32, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func hungEmbedder(t *testing.T, e *engine.Engine) {
+	src := source(t, e, "docs")
+	apply(t, e, src.ID, doc("1", "Parking", "north garage", acl.Public))
+	e.Embedder = hung{e.Embedder}
+	e.Limits.EmbedQuery = 50 * time.Millisecond
+	if got := titles(t, e, "", engine.Request{Query: "garage"}); !slices.Equal(got, []string{"Parking"}) {
+		t.Errorf("found %v", got)
 	}
 }
 
@@ -931,36 +1061,118 @@ func contentModeIsKept(t *testing.T, e *engine.Engine) {
 }
 
 func failedSourcesBackOff(t *testing.T, e *engine.Engine) {
+	old := store.RetryAfter
+	store.RetryAfter = 200 * time.Millisecond
+	defer func() { store.RetryAfter = old }()
 	ctx := context.Background()
 	src, err := e.Store.CreateSource(ctx, model.Source{TenantID: Tenant, Kind: "files", Name: "f"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	due := func() bool {
+		t.Helper()
 		srcs, err := e.Store.DueSources(ctx, time.Hour)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return slices.ContainsFunc(srcs, func(s model.Source) bool { return s.ID == src.ID })
 	}
+	run := func(result error) {
+		t.Helper()
+		f, _, err := e.Store.BeginSync(ctx, src.ID, "a", time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Store.EndSync(ctx, f, result); err != nil {
+			t.Fatal(err)
+		}
+	}
+	request := func(now bool) {
+		t.Helper()
+		if err := e.Store.RequestSync(ctx, Tenant, src.ID, now); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if !due() {
 		t.Fatal("a new source should be due")
+	}
+	run(nil)
+	if due() {
+		t.Fatal("due right after a good run")
+	}
+	request(false)
+	if !due() {
+		t.Fatal("a requested run should be due")
+	}
+	run(errors.New("boom"))
+	request(false) // as each Slack message does
+	if due() {
+		t.Fatal("a change notice should not skip the wait after a failure")
+	}
+	request(true)
+	if !due() {
+		t.Fatal("a person asking for a run skips the wait")
+	}
+	run(errors.New("boom"))
+	if due() {
+		t.Fatal("a source that just failed should wait before its next run")
+	}
+	time.Sleep(store.RetryAfter + 50*time.Millisecond)
+	if !due() {
+		t.Fatal("a requested run that failed should be tried again after its wait, not after the interval")
+	}
+}
+
+// A run cut short by a crash leaves its lease to lapse; the source is then
+// due, though its last good run is recent.
+func crashedRunIsDue(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src, err := e.Store.CreateSource(ctx, model.Source{TenantID: Tenant, Kind: "files", Name: "f"})
+	if err != nil {
+		t.Fatal(err)
 	}
 	f, _, err := e.Store.BeginSync(ctx, src.ID, "a", time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.Store.EndSync(ctx, f, errors.New("boom")); err != nil {
+	if err := e.Store.EndSync(ctx, f, nil); err != nil {
 		t.Fatal(err)
 	}
-	if due() {
-		t.Fatal("a source that just failed should wait before its next run")
-	}
-	if err := e.Store.RequestSync(ctx, Tenant, src.ID); err != nil {
+	if _, _, err := e.Store.BeginSync(ctx, src.ID, "a", 50*time.Millisecond); err != nil {
 		t.Fatal(err)
 	}
-	if !due() {
-		t.Fatal("asking for a run overrides the wait")
+	time.Sleep(100 * time.Millisecond)
+	if srcs, err := e.Store.DueSources(ctx, time.Hour); err != nil || len(srcs) != 1 {
+		t.Fatalf("due after the crashed run's lease lapsed: %v %v", srcs, err)
+	}
+}
+
+// The upgrade clears a source's cursor while a run of the server that just
+// started may already hold it; that run must not put the old cursor back.
+func resettingACursor(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src, err := e.Store.CreateSource(ctx, model.Source{TenantID: Tenant, Kind: "files", Name: "f", ContentMode: model.IndexOnly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, _, err := e.Store.BeginSync(ctx, src.ID, "a", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Store.(store.Meta).ResetCursor(ctx, Tenant, src.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Store.SaveCursor(ctx, f, "page-900"); !errors.Is(err, store.ErrFenced) {
+		t.Errorf("the run under way saved its cursor over the cleared one: %v", err)
+	}
+	if err := e.Store.EndSync(ctx, f, nil); err != nil {
+		t.Fatal(err)
+	}
+	if due, err := e.Store.DueSources(ctx, time.Hour); err != nil || len(due) != 1 {
+		t.Errorf("a new run should be due: %v %v", due, err)
+	}
+	if _, cursor, err := e.Store.BeginSync(ctx, src.ID, "a", time.Minute); err != nil || cursor != "" {
+		t.Errorf("the next run starts at %q, %v", cursor, err)
 	}
 }
 

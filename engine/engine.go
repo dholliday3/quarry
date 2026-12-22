@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"slices"
 	"sort"
@@ -89,25 +90,43 @@ func (s *Stats) Add(o Stats) {
 	s.Failed += o.Failed
 }
 
-// Apply applies events in order for one source.
-func (e *Engine) Apply(ctx context.Context, f store.Fence, tenantID, sourceID string, events []connector.Event) (Stats, error) {
-	var st Stats
+// Apply applies events in order for one source. If text cannot be embedded,
+// it is not stored and Apply fails, but only once the other events, the
+// deletes and permission changes among them, have been applied.
+func (e *Engine) Apply(ctx context.Context, f store.Fence, tenantID, sourceID string, events []connector.Event) (st Stats, err error) {
+	var down error             // the first failure to embed
+	stale := map[string]bool{} // documents whose newer text it kept out
+	defer func() {
+		if err == nil {
+			err = down
+		}
+	}()
 	src, err := e.Store.GetSource(ctx, tenantID, sourceID)
 	if err != nil {
 		return st, fmt.Errorf("source %s: %w", sourceID, err)
 	}
-	// Upserts in a row are written together so their embeddings batch.
+	// Upserts in a row are written together so their embeddings batch and
+	// the embedder's requests run side by side.
+	enough := e.passagesPerWrite()
 	var pending []connector.Document
+	passages := 0 // about how many pending makes
 	queued := map[string]bool{}
 	flush := func() error {
 		if len(pending) == 0 {
 			return nil
 		}
-		up, same, failed, err := e.upsert(ctx, f, src, pending)
+		up, same, failed, err := e.upsert(ctx, f, src, pending, down)
 		st.Upserted += up
 		st.Unchanged += same
 		st.Failed += failed
+		if errors.As(err, new(notEmbedded)) && ctx.Err() == nil {
+			for _, d := range pending {
+				stale[d.ExternalID] = true
+			}
+			down, err = err, nil
+		}
 		pending = pending[:0]
+		passages = 0
 		clear(queued)
 		return err
 	}
@@ -117,12 +136,38 @@ func (e *Engine) Apply(ctx context.Context, f store.Fence, tenantID, sourceID st
 		if len(aclQueue) == 0 {
 			return nil
 		}
-		n, err := e.refreshACLs(ctx, f, src, aclQueue)
+		n, failed, err := e.refreshACLs(ctx, f, src, aclQueue, stale)
 		st.Upserted += n
+		st.Failed += failed
 		clear(aclQueue)
 		return err
 	}
+	// Deletes in a row share a transaction.
+	var gone []string
+	flushDeletes := func() error {
+		if len(gone) == 0 {
+			return nil
+		}
+		n, err := e.Store.DeleteDocuments(ctx, f, tenantID, sourceID, gone)
+		st.Deleted += int(n)
+		gone = gone[:0]
+		return err
+	}
 	for _, ev := range events {
+		if d, ok := ev.(connector.Delete); ok {
+			if err := errors.Join(flush(), flushACLs()); err != nil {
+				return st, err
+			}
+			if gone = append(gone, d.ExternalID); len(gone) >= deletesPerWrite {
+				if err := flushDeletes(); err != nil {
+					return st, err
+				}
+			}
+			continue
+		}
+		if err := flushDeletes(); err != nil {
+			return st, err
+		}
 		if a, ok := ev.(connector.SetACL); ok {
 			if err := flush(); err != nil {
 				return st, err
@@ -149,7 +194,8 @@ func (e *Engine) Apply(ctx context.Context, f store.Fence, tenantID, sourceID st
 			}
 			queued[u.Doc.ExternalID] = true
 			pending = append(pending, u.Doc)
-			if len(pending) >= embed.Batch {
+			passages += aboutPassages(u.Doc)
+			if len(pending) >= embed.Batch && passages >= enough {
 				if err := flush(); err != nil {
 					return st, err
 				}
@@ -162,8 +208,6 @@ func (e *Engine) Apply(ctx context.Context, f store.Fence, tenantID, sourceID st
 		var n int64
 		var err error
 		switch ev := ev.(type) {
-		case connector.Delete:
-			n, err = e.Store.DeleteDocuments(ctx, f, tenantID, sourceID, []string{ev.ExternalID})
 		case connector.Retain:
 			n, err = e.Store.Retain(ctx, f, tenantID, sourceID, storable(ev.Keep), "", "")
 		case connector.RetainRange:
@@ -188,16 +232,44 @@ func (e *Engine) Apply(ctx context.Context, f store.Fence, tenantID, sourceID st
 			return st, err
 		}
 	}
-	if err := flushACLs(); err != nil {
-		return st, err
+	// At most one of the three holds anything.
+	return st, errors.Join(flushDeletes(), flushACLs(), flush())
+}
+
+const (
+	// deletesPerWrite caps how many documents one transaction deletes.
+	deletesPerWrite = 1000
+	// maxParallel caps how many requests' worth of passages is gathered, and
+	// so the size of one write: 16 requests are 1,024 short documents.
+	maxParallel = 16
+)
+
+// passagesPerWrite is how many passages keep all the embedder's requests
+// busy at once.
+func (e *Engine) passagesPerWrite() int {
+	n := 1
+	if p, ok := e.Embedder.(embed.Parallel); ok {
+		n = min(max(p.Requests(), 1), maxParallel)
 	}
-	return st, flush()
+	return n * embed.Batch
+}
+
+// aboutPassages estimates how many passages a document makes, at least one,
+// before its text is read or split.
+func aboutPassages(d connector.Document) int {
+	n := len(d.Text)
+	if n == 0 && d.File != nil {
+		n = len(d.File.Content)
+	}
+	return 1 + n/(6*chunk.WordsPerChunk) // about 6 bytes a word
 }
 
 // refreshACLs applies SetACL events: each stored document of the source
 // named whose ACL differs is given the new one; ids not stored are
-// skipped. It returns how many changed.
-func (e *Engine) refreshACLs(ctx context.Context, f store.Fence, src model.Source, byExternal map[string][]string) (int, error) {
+// skipped. The new ACL of a stale document is for text not stored yet, so
+// the stored text is open only to people both allow. It returns how many
+// changed, and how many could not (see setACLs).
+func (e *Engine) refreshACLs(ctx context.Context, f store.Fence, src model.Source, byExternal map[string][]string, stale map[string]bool) (changed, failed int, err error) {
 	ids := make([]string, 0, len(byExternal))
 	next := make(map[string][]string, len(byExternal))
 	for ext, tokens := range byExternal {
@@ -208,24 +280,26 @@ func (e *Engine) refreshACLs(ctx context.Context, f store.Fence, src model.Sourc
 		norm := acl.Normalize(clean)
 		if len(norm) == 0 {
 			// Nobody could read it; an Upsert says that, not an ACL change.
-			return 0, fmt.Errorf("the ACL change of %q names nobody", truncateUTF8(cleanText(ext), 200))
+			return 0, 0, fmt.Errorf("the ACL change of %q names nobody", truncateUTF8(cleanText(ext), 200))
 		}
-		id := model.DocumentID(src.ID, ext)
-		ids = append(ids, id)
-		next[id] = norm
+		ids = append(ids, model.DocumentID(src.ID, ext))
+		next[ext] = norm
 	}
 	sort.Strings(ids)
 	states, err := e.Store.DocStates(ctx, ids)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	changed := map[string][]string{}
-	for _, id := range ids {
-		if old, ok := states[id]; ok && !sameStrings(old.ACL, next[id]) {
-			changed[id] = next[id]
+	for ext := range next {
+		if old, ok := states[model.DocumentID(src.ID, ext)]; ok && stale[ext] {
+			next[ext] = acl.Narrow(old.ACL, next[ext])
 		}
 	}
-	return e.setACLs(ctx, f, src.TenantID, changed)
+	maps.DeleteFunc(next, func(ext string, tokens []string) bool {
+		old, ok := states[model.DocumentID(src.ID, ext)]
+		return !ok || sameStrings(old.ACL, tokens)
+	})
+	return e.setACLs(ctx, f, src, next)
 }
 
 // passageFormat names how passages and their vectors are built. Changing
@@ -286,7 +360,9 @@ func truncateUTF8(s string, n int) string {
 type prepared struct {
 	doc    model.Document
 	chunks []string
-	state  string // "new", "acl", "same"
+	// changed says its text, or how it is indexed, differs from what is
+	// stored, so its passages are written anew.
+	changed bool
 }
 
 func (e *Engine) contentHash(d connector.Document, text string) string {
@@ -327,8 +403,16 @@ func sameStrings(a, b []string) bool {
 	return true
 }
 
-func (e *Engine) upsert(ctx context.Context, f store.Fence, src model.Source, docs []connector.Document) (upserted, unchanged, failed int, err error) {
-	return e.upsertExpecting(ctx, f, src, docs, nil)
+// notEmbedded is a failure to embed: the documents' new text was not
+// stored, but their permission changes were.
+type notEmbedded struct{ error }
+
+func (e notEmbedded) Unwrap() error { return e.error }
+
+// upsert applies a source's Upserts. With down, an earlier failure to
+// embed, it embeds nothing and returns down if there was text to embed.
+func (e *Engine) upsert(ctx context.Context, f store.Fence, src model.Source, docs []connector.Document, down error) (upserted, unchanged, failed int, err error) {
+	return e.upsertExpecting(ctx, f, src, docs, nil, down)
 }
 
 // upsertExpecting writes docs. With expect (the state each document was
@@ -336,7 +420,7 @@ func (e *Engine) upsert(ctx context.Context, f store.Fence, src model.Source, do
 // events: change detection compares with expect instead of reading the
 // store again, and each write happens only if the document is still stored
 // that way (store.DocumentWrite.Expect).
-func (e *Engine) upsertExpecting(ctx context.Context, f store.Fence, src model.Source, docs []connector.Document, expect map[string]store.DocState) (upserted, unchanged, failed int, err error) {
+func (e *Engine) upsertExpecting(ctx context.Context, f store.Fence, src model.Source, docs []connector.Document, expect map[string]store.DocState, down error) (upserted, unchanged, failed int, err error) {
 	tenantID, sourceID := src.TenantID, src.ID
 	preps := make([]prepared, 0, len(docs))
 	ids := make([]string, 0, len(docs))
@@ -412,110 +496,158 @@ func (e *Engine) upsertExpecting(ctx context.Context, f store.Fence, src model.S
 		}
 	}
 	var texts []string
+	acls := map[string][]string{} // pure ACL changes, by external id
+	hide := map[string][]string{} // stored versions, until replaced
 	for i := range preps {
 		p := &preps[i]
 		old, ok := states[p.doc.ID]
 		switch {
 		case ok && old.ContentHash == p.doc.ContentHash && (expect != nil || sameStrings(old.ACL, p.doc.ACL)):
 			// A rewrite carries the ACL it read; it never changes one.
-			p.state = "same"
+			unchanged++
 		case ok && old.ContentHash == p.doc.ContentHash:
-			p.state = "acl"
+			acls[p.doc.ExternalID] = p.doc.ACL
 		default:
-			p.state = "new"
+			if ok && expect == nil {
+				if a := acl.Narrow(old.ACL, p.doc.ACL); !sameStrings(a, old.ACL) {
+					hide[p.doc.ExternalID] = a
+				}
+			}
+			p.changed = true
 			var inputs []string
 			p.chunks, inputs = Passages(src, p.doc.Title, p.doc.Body)
 			texts = append(texts, inputs...)
 		}
 	}
+	// Permission changes come before embedding, so an endpoint that is down
+	// does not keep a document open to people who lost it. Where the text
+	// changes too, the stored text stays open only to people who may read
+	// both versions.
+	upserted, removed, err := e.setACLs(ctx, f, src, acls)
+	failed += removed
+	if err != nil {
+		return upserted, unchanged, failed, err
+	}
+	if _, _, err = e.setACLs(ctx, f, src, hide); err != nil {
+		return upserted, unchanged, failed, err
+	}
 	var vectors [][]float32
 	if len(texts) > 0 {
-		if vectors, err = e.embedPassages(ctx, texts); err != nil {
-			return 0, 0, 0, err
+		if down != nil {
+			return upserted, unchanged, failed, down
+		}
+		var dims int
+		if vectors, dims, err = e.embedPassages(ctx, texts); err != nil {
+			return upserted, unchanged, failed, notEmbedded{err}
 		}
 		if d, ok := e.Index.(dimsEnsurer); ok {
-			if err := d.EnsureDims(ctx, len(vectors[0])); err != nil {
-				return 0, 0, 0, err
+			if err := d.EnsureDims(ctx, dims); err != nil {
+				return upserted, unchanged, failed, err
 			}
 		}
 	}
 	next := 0
 	var writes []store.DocumentWrite
-	acls := map[string][]string{}
 	for _, p := range preps {
-		switch p.state {
-		case "same":
-			unchanged++
-		case "acl":
-			acls[p.doc.ID] = p.doc.ACL
-		case "new":
-			if src.ContentMode == model.IndexOnly {
-				// Passages keep the text search needs; the whole document is
-				// read live from the source when fetched.
-				p.doc.Body = ""
-			}
-			passages := make([]model.Passage, len(p.chunks))
-			for i, c := range p.chunks {
-				passages[i] = model.Passage{Text: c, Embedding: vectors[next]}
-				next++
-			}
-			w := store.DocumentWrite{Doc: p.doc, Passages: passages}
-			if expect != nil {
-				st := expect[p.doc.ID]
-				w.Expect = &st
-			}
-			writes = append(writes, w)
+		if !p.changed {
+			continue
 		}
-	}
-	changed, err := e.setACLs(ctx, f, tenantID, acls)
-	upserted += changed
-	if err != nil {
-		return upserted, unchanged, failed, err
+		if src.ContentMode == model.IndexOnly {
+			// Passages keep the text search needs; the whole document is
+			// read live from the source when fetched.
+			p.doc.Body = ""
+		}
+		passages := make([]model.Passage, len(p.chunks))
+		refused := 0
+		for i, c := range p.chunks {
+			passages[i] = model.Passage{Text: c, Embedding: vectors[next]}
+			if len(vectors[next]) == 0 {
+				refused++
+			}
+			next++
+		}
+		if refused > 0 {
+			e.Log.Warn("the embedding model refused part of a document; keyword search alone finds that part",
+				"source", sourceID, "external_id", p.doc.ExternalID, "passages", len(passages), "refused", refused)
+		}
+		w := store.DocumentWrite{Doc: p.doc, Passages: passages}
+		if expect != nil {
+			st := expect[p.doc.ID]
+			w.Expect = &st
+		}
+		writes = append(writes, w)
 	}
 	written, notWritten, err := e.write(ctx, f, src, writes)
 	return upserted + written, unchanged, failed + notWritten, err
 }
 
 // embedPassages embeds texts and checks that the embedder kept its side of
-// the bargain: one vector per text, all of one size. A misbehaving
-// endpoint would otherwise pair passages with the wrong vectors, or panic.
-func (e *Engine) embedPassages(ctx context.Context, texts []string) ([][]float32, error) {
+// the bargain: one vector per text (none for a text it refused), all of
+// one size, which is returned with them (0 if it refused every text). A
+// misbehaving endpoint would otherwise pair passages with the wrong
+// vectors, or panic.
+func (e *Engine) embedPassages(ctx context.Context, texts []string) ([][]float32, int, error) {
 	vectors, err := e.Embedder.EmbedPassages(ctx, texts)
 	if err != nil {
-		return nil, fmt.Errorf("embed: %w", err)
+		return nil, 0, fmt.Errorf("embed: %w", err)
 	}
 	if len(vectors) != len(texts) {
-		return nil, fmt.Errorf("embed: %d vectors for %d passages", len(vectors), len(texts))
+		return nil, 0, fmt.Errorf("embed: %d vectors for %d passages", len(vectors), len(texts))
 	}
+	dims := 0
 	for _, v := range vectors {
-		if len(v) == 0 || len(v) != len(vectors[0]) {
-			return nil, fmt.Errorf("embed: vectors of %d and %d dimensions in one batch", len(vectors[0]), len(v))
+		if len(v) == 0 {
+			continue
+		}
+		if dims == 0 {
+			dims = len(v)
+		}
+		if len(v) != dims {
+			return nil, 0, fmt.Errorf("embed: vectors of %d and %d dimensions in one batch", dims, len(v))
 		}
 	}
-	return vectors, nil
+	return vectors, dims, nil
 }
 
-// setACLs changes the ACLs of documents whose text is unchanged, in one
-// transaction when the backend can. A document deleted since its state was
-// read is skipped: the delete is newer than the change.
-func (e *Engine) setACLs(ctx context.Context, f store.Fence, tenantID string, acls map[string][]string) (int, error) {
+// setACLs changes the ACLs of documents, by external id, whose text is
+// unchanged, in one transaction when the backend can. A document deleted
+// since its state was read is skipped: the delete is newer than the change.
+// If the store refuses what an ACL holds (a token too long for its index),
+// each is changed alone, and a document whose ACL still cannot be stored is
+// removed and counted, as in write: keeping it would keep it open to the
+// people it had before.
+func (e *Engine) setACLs(ctx context.Context, f store.Fence, src model.Source, acls map[string][]string) (changed, failed int, err error) {
 	if len(acls) == 0 {
-		return 0, nil
+		return 0, 0, nil
+	}
+	byID := make(map[string][]string, len(acls))
+	for ext, tokens := range acls {
+		byID[model.DocumentID(src.ID, ext)] = tokens
 	}
 	if bw, ok := e.Store.(store.BatchWriter); ok {
-		return bw.SetACLs(ctx, f, tenantID, acls)
+		changed, err = bw.SetACLs(ctx, f, src.TenantID, byID)
+		if err == nil || !perDocument(ctx, err) {
+			return changed, 0, err
+		}
+		changed = 0
 	}
-	n := 0
-	for id, a := range acls {
-		err := e.Store.SetACL(ctx, f, tenantID, id, a)
+	for ext, tokens := range acls {
+		err := e.Store.SetACL(ctx, f, src.TenantID, model.DocumentID(src.ID, ext), tokens)
 		switch {
 		case err == nil:
-			n++
-		case !errors.Is(err, store.ErrNotFound):
-			return n, err
+			changed++
+		case errors.Is(err, store.ErrNotFound):
+		case !perDocument(ctx, err):
+			return changed, failed, err
+		default:
+			failed++
+			e.Log.Warn("could not store a document's new ACL; removing the document", "source", src.ID, "external_id", ext, "error", err)
+			if _, err := e.Store.DeleteDocuments(ctx, f, src.TenantID, src.ID, []string{ext}); err != nil {
+				return changed, failed, err
+			}
 		}
 	}
-	return n, nil
+	return changed, failed, nil
 }
 
 // write stores documents, in one transaction when the backend can. If that
@@ -736,6 +868,8 @@ type Limits struct {
 	DefaultLimit, MaxLimit int
 	// PassagesPerDoc is how many passages each result shows.
 	PassagesPerDoc int
+	// EmbedQuery bounds a hybrid search's wait for its query's embedding.
+	EmbedQuery time.Duration
 	// AssistCandidates is how many documents the model picks from, so the
 	// most an assisted search returns.
 	AssistCandidates int
@@ -814,7 +948,9 @@ func (e *Engine) Search(ctx context.Context, tenantID string, p acl.Principal, r
 	halves, split := e.Index.(search.Halves)
 	split = split && q.Mode == search.Hybrid
 	if q.Mode != search.Keyword && !split {
-		v, err := e.Embedder.EmbedQuery(ctx, r.Query)
+		ectx, cancel := e.embedContext(ctx, q.Mode)
+		v, err := e.Embedder.EmbedQuery(ectx, r.Query)
+		cancel()
 		if err = e.useVector(ctx, &q, v, err); err != nil {
 			return nil, err
 		}
@@ -855,6 +991,25 @@ func (e *Engine) Search(ctx context.Context, tenantID string, p acl.Principal, r
 	}
 }
 
+// embedQueryTimeout bounds the wait for a query's embedding unless
+// Limits.EmbedQuery says otherwise.
+const embedQueryTimeout = 5 * time.Second
+
+// embedContext bounds a hybrid search's wait for its query's embedding: at
+// most half the time the request has left, so an endpoint that never
+// answers leaves time for the keyword results. A vector search has nothing
+// to fall back to, and waits as long as the request may.
+func (e *Engine) embedContext(ctx context.Context, mode search.Mode) (context.Context, context.CancelFunc) {
+	if mode != search.Hybrid {
+		return context.WithCancel(ctx)
+	}
+	d := or(e.Limits.EmbedQuery, embedQueryTimeout)
+	if dl, ok := ctx.Deadline(); ok {
+		d = min(d, time.Until(dl)/2)
+	}
+	return context.WithTimeout(ctx, d)
+}
+
 // useVector sets the query's embedding, or falls back to keywords when a
 // hybrid search's embedding failed.
 func (e *Engine) useVector(ctx context.Context, q *search.Query, v []float32, err error) error {
@@ -879,7 +1034,7 @@ func (e *Engine) searchWhileEmbedding(ctx context.Context, halves search.Halves,
 		err error
 	}
 	ch := make(chan embedded, 1)
-	ectx, cancel := context.WithCancel(ctx)
+	ectx, cancel := e.embedContext(ctx, q.Mode)
 	defer cancel()
 	go func() {
 		v, err := e.Embedder.EmbedQuery(ectx, q.Text)

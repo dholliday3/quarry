@@ -135,7 +135,7 @@ func (s *server) slackWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	case "event_callback":
 		if slackChangeEvent(ev.Event.Type) {
-			if err := s.Engine.Store.RequestSync(ctx, src.TenantID, src.ID); err != nil {
+			if err := s.Engine.Store.RequestSync(ctx, src.TenantID, src.ID, false); err != nil {
 				// Slack retries a delivery that does not get a 2xx.
 				s.Log.Warn("could not record a Slack change notice", "source", src.ID, "error", err)
 				refuse(http.StatusServiceUnavailable, "unavailable", http.StatusText(http.StatusServiceUnavailable))

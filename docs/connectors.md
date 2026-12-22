@@ -49,7 +49,7 @@ whether another batch follows in this run.
 
 | Event | Effect |
 | --- | --- |
-| `Upsert(document)` | Add or replace the document. Unchanged text and ACL is a no-op; a changed ACL alone is applied without re-embedding. |
+| `Upsert(document)` | Add or replace the document. Unchanged text and ACL is a no-op; a changed ACL alone is applied without re-embedding. When both change, the stored text is open only to people both ACLs name until the new text is embedded and stored; a group and a person it may hold count as nobody in common. |
 | `Delete(external_id)` | Remove one document. Unknown ids are ignored. |
 | `Retain(ids)` | These are all the documents the source has now; remove the rest of this source. |
 | `RetainRange { from, to, keep }` | These are all the documents with `from <= external_id < to`; remove the others in that range. For a connector that reads one slice at a time, such as one channel's last week. |
@@ -62,7 +62,10 @@ How a batch is applied:
 1. Events are applied in the order the connector sent them.
 2. The cursor is saved only after the whole batch is applied. If a batch
    fails, the run stops with the error recorded on the source, and the next
-   run starts from the last saved cursor.
+   run starts from the last saved cursor. When only embedding fails (an
+   endpoint that is down, a spent quota), the batch's deletes, groups and
+   permission changes are applied first; its new text, and any batch after
+   it, wait for the next run.
 3. A batch may be applied more than once (a crash between applying and
    saving). Events must be safe to repeat, which they are when each carries
    full state: the whole ACL, the whole membership.

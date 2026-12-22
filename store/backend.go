@@ -79,7 +79,10 @@ type Backend interface {
 	// source in the tenant when among is nil), holding at least one
 	// document whose ACL has one of tokens.
 	ReadableSources(ctx context.Context, tenantID string, tokens, among []string) (map[string]bool, error)
-	RequestSync(ctx context.Context, tenantID, id string) error
+	// RequestSync asks for a run. now runs a source whose last run failed
+	// without waiting to retry it, and is for a person's request; one that
+	// comes with every change at the source leaves the wait in place.
+	RequestSync(ctx context.Context, tenantID, id string, now bool) error
 	DueSources(ctx context.Context, interval time.Duration) ([]model.Source, error)
 	BeginSync(ctx context.Context, sourceID, holder string, ttl time.Duration) (Fence, string, error)
 	RenewSync(ctx context.Context, f Fence, ttl time.Duration) error

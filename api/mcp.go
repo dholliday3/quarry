@@ -17,7 +17,10 @@ import (
 	"github.com/dholliday3/quarry/store"
 )
 
-const mcpInstructions = "Search the company's connected tools (chat, docs, files) with `search`, then read a whole document with `fetch` when a passage is not enough. Results only include what the person you act for can open at the source. Cite the link of anything you rely on."
+// The instructions and tool descriptions name no kind of source: they are
+// the same for every workspace, and a model told of Slack where none is
+// connected says it looked there and found nothing.
+const mcpInstructions = "Search the company's connected sources with `search`, then read a whole document with `fetch` when a passage is not enough. Results only include what the person you act for can open at the source. Cite the link of anything you rely on."
 
 // Version is reported to MCP clients.
 var Version = "dev"
@@ -42,7 +45,7 @@ func (s *server) mcpHandler() http.Handler {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "search",
 		Title:       "Search company knowledge",
-		Description: "Search the company's connected sources (Slack, Drive, files and others) for passages relevant to a question. Returns titles, links, dates and passages, best first, limited to what the current person may see.",
+		Description: "Search the company's connected sources for passages relevant to a question. Returns titles, links, dates and passages, best first, limited to what the current person may see.",
 		InputSchema: &jsonschema.Schema{
 			Type: "object",
 			Properties: map[string]*jsonschema.Schema{
@@ -52,7 +55,7 @@ func (s *server) mcpHandler() http.Handler {
 				"mode":   {Type: "string", Description: "hybrid (default), keyword or vector.", Enum: []any{"hybrid", "keyword", "vector"}},
 				"assist": {Type: "boolean", Description: "Ask a language model to rephrase the question and pick the results that answer it. Slower (seconds) and costs model tokens; use for hard or vague questions. Works only if the server has a model set up."},
 				"sources": {Type: "array", Items: &jsonschema.Schema{Type: "string"},
-					Description: "Only search these sources: source names, kinds (slack, google_drive, files) or ids."},
+					Description: "Only search these sources, each by name, kind or id (such as the source of an earlier result). Leave out to search all of them."},
 				"updated_after":  {Type: "string", Description: "Only documents updated at or after this RFC 3339 time or date (2026-12-01). Documents with no known date are left out."},
 				"updated_before": {Type: "string", Description: "Only documents updated before this RFC 3339 time or date."},
 				"authors": {Type: "array", Items: &jsonschema.Schema{Type: "string"},

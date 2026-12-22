@@ -247,9 +247,11 @@ func (s *Store) ReadableSources(ctx context.Context, tenantID string, tokens, am
 	return out, err
 }
 
-// RequestSync asks for a run as soon as any server is free.
-func (s *Store) RequestSync(ctx context.Context, tenantID, id string) error {
-	tag, err := s.Pool.Exec(ctx, `UPDATE sources SET sync_requested_at = COALESCE(sync_requested_at, now()) WHERE tenant_id = $1 AND id = $2`, tenantID, id)
+// RequestSync asks for a run as soon as any server is free; see Backend.
+func (s *Store) RequestSync(ctx context.Context, tenantID, id string, now bool) error {
+	tag, err := s.Pool.Exec(ctx, `UPDATE sources SET sync_requested_at = COALESCE(sync_requested_at, now()),
+			failures = CASE WHEN $3 THEN 0 ELSE failures END
+		WHERE tenant_id = $1 AND id = $2`, tenantID, id, now)
 	if err == nil && tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}
@@ -257,20 +259,22 @@ func (s *Store) RequestSync(ctx context.Context, tenantID, id string) error {
 }
 
 // RetryAfter is how long a failed source first waits before its next
-// scheduled run. The wait doubles with each failure, up to the interval.
-const RetryAfter = 5 * time.Second
+// run. The wait doubles with each failure, up to the interval. A variable
+// for tests.
+var RetryAfter = 5 * time.Second
 
 // DueSources lists sources to sync now: requested, or not synced within
-// interval and not waiting after a failure. Push sources are never due; they
-// receive events instead.
+// interval. A source whose last run failed is due once its wait is over,
+// however recent its last good run: the failed one may have been asked for.
+// So is one whose lease lapsed: only a run cut short leaves its lease
+// behind. Push sources are never due; they receive events instead.
 func (s *Store) DueSources(ctx context.Context, interval time.Duration) ([]model.Source, error) {
 	rows, err := s.Pool.Query(ctx, `
 		SELECT `+sourceCols+` FROM sources
 		WHERE kind <> 'push'
-		  AND (lease_until IS NULL OR lease_until < now())
-		  AND (sync_requested_at IS NOT NULL
-		    OR ((last_sync_at IS NULL OR last_sync_at < now() - $1::interval)
-		      AND (failures = 0 OR failed_at < now() - LEAST($1::interval, $2::interval * power(2, LEAST(failures, 30) - 1)))))
+		  AND (lease_until < now() OR (lease_until IS NULL AND CASE WHEN failures = 0
+		    THEN sync_requested_at IS NOT NULL OR last_sync_at IS NULL OR last_sync_at < now() - $1::interval
+		    ELSE failed_at < now() - LEAST($1::interval, $2::interval * power(2, LEAST(failures, 30) - 1)) END))
 		ORDER BY sync_requested_at NULLS LAST, last_sync_at NULLS FIRST`, interval.String(), RetryAfter.String())
 	if err != nil {
 		return nil, err

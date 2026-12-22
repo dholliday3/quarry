@@ -63,6 +63,7 @@ type Embeddings struct {
 	QueryPrefix       string `yaml:"query_prefix" env:"QUARRY_EMBEDDINGS_QUERY_PREFIX" default:""`
 	PassagePrefix     string `yaml:"passage_prefix" env:"QUARRY_EMBEDDINGS_PASSAGE_PREFIX" default:""`
 	Concurrency       int    `yaml:"concurrency" env:"QUARRY_EMBEDDINGS_CONCURRENCY" default:"4"`
+	QueryTimeoutSecs  int    `yaml:"query_timeout_secs" env:"QUARRY_EMBEDDINGS_QUERY_TIMEOUT_SECS" default:"5"`
 	QueryCacheSize    int    `yaml:"query_cache_size" env:"QUARRY_QUERY_CACHE_SIZE" default:"2000"`
 	QueryCacheTTLSecs int    `yaml:"query_cache_ttl_secs" env:"QUARRY_QUERY_CACHE_TTL_SECS" default:"3600"`
 	HashDims          int    `yaml:"hash_dims" env:"QUARRY_HASH_DIMS" default:"256"`

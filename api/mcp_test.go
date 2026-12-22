@@ -63,6 +63,12 @@ func TestMCP(t *testing.T) {
 	if strings.Join(names, ",") != "fetch,search" && strings.Join(names, ",") != "search,fetch" {
 		t.Errorf("tools: %v", names)
 	}
+	// Only a wiki is connected, so nothing may tell the model of Slack.
+	for _, kind := range []string{"slack", "drive"} {
+		if strings.Contains(strings.ToLower(string(r.body)+init["instructions"].(string)), kind) {
+			t.Errorf("the tools name %s, which is not connected", kind)
+		}
+	}
 
 	// Search as the CFO finds the plan, with text and structured content.
 	res := en.call(en.service, "cfo@acme.com", "search", map[string]any{"query": "restructuring"})

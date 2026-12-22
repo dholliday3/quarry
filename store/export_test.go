@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -19,4 +20,12 @@ func SetDeleteChunk(n int) func() {
 // ClusterFingerprint is clusterFingerprint, for a test.
 func ClusterFingerprint(ctx context.Context, tx pgx.Tx) (string, error) {
 	return clusterFingerprint(ctx, tx)
+}
+
+// SetLockWait changes how long a migration waits for a lock, and between
+// tries, for one test.
+func SetLockWait(wait, pause time.Duration) func() {
+	oldWait, oldPause := lockWait, lockPause
+	lockWait, lockPause = wait, pause
+	return func() { lockWait, lockPause = oldWait, oldPause }
 }

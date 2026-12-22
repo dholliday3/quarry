@@ -9,6 +9,7 @@
 package acl
 
 import (
+	"slices"
 	"strings"
 )
 
@@ -43,6 +44,42 @@ func Normalize(tokens []string) []string {
 		}
 	}
 	return out
+}
+
+// Narrow returns an ACL that only lets in people both lists do, as far as
+// the tokens tell: a group's members are not known here, so a token in one
+// list and a group in the other share nobody. It is who may read a stored
+// document whose next version, with another ACL, is not yet written.
+func Narrow(a, b []string) []string {
+	if slices.Contains(a, Public) {
+		return b
+	}
+	if slices.Contains(b, Public) {
+		return a
+	}
+	out := []string{}
+	for _, t := range a {
+		if covers(b, t) {
+			out = append(out, t)
+		}
+	}
+	for _, t := range b {
+		if covers(a, t) && !slices.Contains(out, t) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// covers reports whether tokens hold t, or t is a person at a domain they
+// hold.
+func covers(tokens []string, t string) bool {
+	if slices.Contains(tokens, t) {
+		return true
+	}
+	email, ok := strings.CutPrefix(t, "user:")
+	at := strings.LastIndexByte(email, '@')
+	return ok && at > 0 && slices.Contains(tokens, Domain(email[at+1:]))
 }
 
 // Principal is who a request acts for, expanded to the tokens they hold.

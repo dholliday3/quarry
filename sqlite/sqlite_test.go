@@ -242,19 +242,43 @@ func TestDeleteSourceDropsEveryVector(t *testing.T) {
 }
 
 // Words in most passages are dropped from the query, but a query made only
-// of them still finds something.
+// of them, or of them and a word found nowhere, still finds something.
 func TestCommonWordsArePrunedNotLost(t *testing.T) {
 	db := open(t)
 	src := source(t, db, "s")
-	for i := range 40 {
-		put(t, db, store.Fence{}, src.ID, fmt.Sprint(i), fmt.Sprint("Note ", i), "the team and the plan", acl.Public)
+	var docs []store.DocumentWrite
+	for i := range 1100 {
+		id := fmt.Sprint(i)
+		docs = append(docs, store.DocumentWrite{Doc: model.Document{ID: id, TenantID: tenant, SourceID: src.ID, ExternalID: id,
+			Title: "Note " + id, ACL: []string{acl.Public}, ContentHash: "h"}, Passages: []model.Passage{{Text: "the team and the plan"}}})
+	}
+	if err := db.PutDocuments(context.Background(), store.Fence{}, docs, emb.Model()); err != nil {
+		t.Fatal(err)
 	}
 	put(t, db, store.Fence{}, src.ID, "x", "Pelican", "the team saw a pelican", acl.Public)
-	if got := find(t, db, search.Keyword, "the pelican", principal("")); len(got) == 0 || got[0] != "Pelican" && !slices.Contains(got, "Pelican") {
-		t.Fatalf("rare word lost: %v", got)
+	if got := find(t, db, search.Keyword, "the pelican", principal("")); !slices.Equal(got, []string{"Pelican"}) {
+		t.Fatalf("the common word should be dropped for the rare one: %v", got)
 	}
-	if got := find(t, db, search.Keyword, "the team", principal("")); len(got) == 0 {
-		t.Fatal("a query of only common words found nothing")
+	for _, q := range []string{"the team", "zebra team"} {
+		if got := find(t, db, search.Keyword, q, principal("")); len(got) == 0 {
+			t.Errorf("%q found nothing", q)
+		}
+	}
+}
+
+// In a small file every word may be in an eighth of the passages; none is
+// dropped.
+func TestSmallFilesMatchEveryWord(t *testing.T) {
+	db := open(t)
+	src := source(t, db, "s")
+	for _, title := range []string{"parental leave policy", "expenses policy", "laptop setup", "office map", "security handbook"} {
+		put(t, db, store.Fence{}, src.ID, title, title, title, acl.Public)
+	}
+	if got := find(t, db, search.Keyword, "maternity leave", principal("")); !slices.Equal(got, []string{"parental leave policy"}) {
+		t.Errorf("maternity leave: %v", got)
+	}
+	if got := find(t, db, search.Keyword, "leave policy", principal("")); len(got) != 2 {
+		t.Errorf("leave policy: %v", got)
 	}
 }
 
@@ -371,13 +395,26 @@ func TestReopenFreesSyncLeases(t *testing.T) {
 		t.Fatal(err)
 	}
 	db.EnsureTenant(ctx, tenant, "T")
-	src := source(t, db, "s")
+	src, err := db.CreateSource(ctx, model.Source{TenantID: tenant, Kind: "files", Name: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	good, _, err := db.BeginSync(ctx, src.ID, "gone", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EndSync(ctx, good, nil); err != nil {
+		t.Fatal(err)
+	}
 	old, _, err := db.BeginSync(ctx, src.ID, "gone", time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
 	db.Close() // as if the process stopped mid-run
 	db = openAt(t, path)
+	if due, err := db.DueSources(ctx, time.Hour); err != nil || len(due) != 1 {
+		t.Fatalf("the run cut short should be due again: %v %v", due, err)
+	}
 	f, _, err := db.BeginSync(ctx, src.ID, "new", time.Hour)
 	if err != nil {
 		t.Fatalf("a lease from a stopped process should be free on open: %v", err)

@@ -26,7 +26,8 @@ func (db *DB) SetMeta(ctx context.Context, key, value string) error {
 }
 
 func (db *DB) ResetCursor(ctx context.Context, tenantID, sourceID string) error {
-	return affected(db.plain(ctx, `UPDATE sources SET cursor = '', sync_requested_at = COALESCE(sync_requested_at, ?)
+	return affected(db.plain(ctx, `UPDATE sources SET cursor = '', sync_requested_at = COALESCE(sync_requested_at, ?),
+			lease_run = lease_run + 1, lease_until = NULL, lease_holder = '', failures = 0
 		WHERE tenant_id = ? AND id = ?`, nowMS(), tenantID, sourceID))
 }
 

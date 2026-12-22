@@ -5,7 +5,6 @@ import (
 	"fmt"
 
 	"github.com/dholliday3/quarry/connector"
-	"github.com/dholliday3/quarry/embed"
 	"github.com/dholliday3/quarry/model"
 	"github.com/dholliday3/quarry/store"
 )
@@ -118,16 +117,11 @@ func (e *Engine) reembed(ctx context.Context, src model.Source) (int, error) {
 			rewrite = append(rewrite, connector.Document{ExternalID: d.ExternalID, Title: d.Title, Text: d.Body,
 				URL: d.URL, Author: d.Author, UpdatedAt: d.UpdatedAt, ACL: d.ACL})
 		}
-		// In chunks the size of a sync's, so embedding requests batch alike.
-		for len(rewrite) > 0 {
-			n := min(len(rewrite), embed.Batch)
-			up, _, _, err := e.upsertExpecting(ctx, store.Fence{}, src, rewrite[:n], expect)
-			if err != nil {
-				return done, err
-			}
-			done += up
-			rewrite = rewrite[n:]
+		up, _, _, err := e.upsertExpecting(ctx, store.Fence{}, src, rewrite, expect, nil)
+		if err != nil {
+			return done, err
 		}
+		done += up
 	}
 	return done, nil
 }

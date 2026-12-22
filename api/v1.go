@@ -64,6 +64,10 @@ type searchBody struct {
 	Assist bool `json:"assist"`
 }
 
+// withoutNUL drops NUL bytes from a query: Postgres refuses them in text,
+// in the search log as in a search.
+func withoutNUL(s string) string { return strings.ReplaceAll(s, "\x00", "") }
+
 func (s *server) request(b searchBody) (engine.Request, error) {
 	mode := search.Mode(strings.TrimSpace(b.Mode))
 	switch mode {
@@ -89,7 +93,7 @@ func (s *server) request(b searchBody) (engine.Request, error) {
 	if b.RecencyBoost < 0 || b.RecencyBoost > 1 {
 		return engine.Request{}, badRequest("recency_boost must be between 0 and 1")
 	}
-	return engine.Request{Query: b.Query, Limit: b.Limit, Mode: mode, SourceIDs: b.Sources,
+	return engine.Request{Query: withoutNUL(b.Query), Limit: b.Limit, Mode: mode, SourceIDs: b.Sources,
 		UpdatedAfter: b.UpdatedAfter, UpdatedBefore: b.UpdatedBefore, Authors: b.Authors, RecencyBoost: b.RecencyBoost}, nil
 }
 
@@ -109,13 +113,12 @@ func (s *server) resolveSources(ctx context.Context, c *caller, values []string)
 	}
 	// Only the sources the values name are checked for a readable
 	// document: the check costs a lookup per source, and a search names
-	// few of the sources in scope.
+	// few of the sources in scope. A value that names none of them is
+	// reported below, with those that name only sources the caller may not
+	// see: reporting it here would tell the two apart.
 	var named []model.Source
 	for _, v := range values {
-		ids, unmatched := model.MatchSources(scoped, []string{v})
-		if unmatched != "" {
-			return nil, badRequest("no source with the id, name or kind %q", unmatched)
-		}
+		ids, _ := model.MatchSources(scoped, []string{v})
 		for _, src := range scoped {
 			if slices.Contains(ids, src.ID) && !slices.ContainsFunc(named, func(n model.Source) bool { return n.ID == src.ID }) {
 				named = append(named, src)
@@ -654,7 +657,7 @@ func (s *server) syncSource(w http.ResponseWriter, r *http.Request, c *caller) e
 	if !s.work.start() {
 		return newError(http.StatusServiceUnavailable, "shutting_down", "the server is shutting down")
 	}
-	if err := s.Engine.Store.RequestSync(r.Context(), c.tenant, src.ID); err != nil {
+	if err := s.Engine.Store.RequestSync(r.Context(), c.tenant, src.ID, true); err != nil {
 		s.work.done()
 		if errors.Is(err, store.ErrNotFound) {
 			return notFound("source")
@@ -686,7 +689,7 @@ func (s *server) runChangedSync(src model.Source) {
 	if !errors.Is(err, store.ErrFenced) {
 		return // SyncOnce records and logs a run's outcome itself
 	}
-	if err := s.Engine.Store.RequestSync(s.ctx, src.TenantID, src.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
+	if err := s.Engine.Store.RequestSync(s.ctx, src.TenantID, src.ID, true); err != nil && !errors.Is(err, store.ErrNotFound) {
 		s.Log.Warn("could not request a sync after a config change", "source", src.ID, "error", err)
 		return
 	}
