@@ -15,7 +15,8 @@ type Meta interface {
 	Meta(ctx context.Context, key string) (string, error)
 	SetMeta(ctx context.Context, key, value string) error
 	// ResetCursor makes the source's next sync start from scratch, and asks
-	// for that sync now.
+	// for that sync now. It takes the lease from any run under way, which
+	// could otherwise save its old cursor over the cleared one.
 	ResetCursor(ctx context.Context, tenantID, sourceID string) error
 	// OtherModels reports whether any of the tenant's passages were
 	// embedded by a model other than embedModel.
@@ -40,7 +41,8 @@ func (s *Store) SetMeta(ctx context.Context, key, value string) error {
 }
 
 func (s *Store) ResetCursor(ctx context.Context, tenantID, sourceID string) error {
-	tag, err := s.Pool.Exec(ctx, `UPDATE sources SET cursor = '', sync_requested_at = COALESCE(sync_requested_at, now())
+	tag, err := s.Pool.Exec(ctx, `UPDATE sources SET cursor = '', sync_requested_at = COALESCE(sync_requested_at, now()),
+			lease_run = lease_run + 1, lease_until = NULL, lease_holder = '', failures = 0
 		WHERE tenant_id = $1 AND id = $2`, tenantID, sourceID)
 	if err == nil && tag.RowsAffected() == 0 {
 		return ErrNotFound

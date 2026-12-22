@@ -57,6 +57,7 @@ func Run(t *testing.T, f Factory) {
 		{"FetchHidesWhatYouCannotSee", fetchHides},
 		{"StaleFenceIsRefused", staleFence},
 		{"UpdatingASourceStartsItOver", updatingASource},
+		{"ResettingACursorEndsTheRunUnderWay", resettingACursor},
 		{"NarrowingAPushSourceDropsItsGroups", narrowingGroups},
 		{"ReadableSources", readableSources},
 		{"WriteAfterEndSyncIsFenced", writeAfterEndSync},
@@ -1015,6 +1016,35 @@ func crashedRunIsDue(t *testing.T, e *engine.Engine) {
 	time.Sleep(100 * time.Millisecond)
 	if srcs, err := e.Store.DueSources(ctx, time.Hour); err != nil || len(srcs) != 1 {
 		t.Fatalf("due after the crashed run's lease lapsed: %v %v", srcs, err)
+	}
+}
+
+// The upgrade clears a source's cursor while a run of the server that just
+// started may already hold it; that run must not put the old cursor back.
+func resettingACursor(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src, err := e.Store.CreateSource(ctx, model.Source{TenantID: Tenant, Kind: "files", Name: "f", ContentMode: model.IndexOnly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, _, err := e.Store.BeginSync(ctx, src.ID, "a", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Store.(store.Meta).ResetCursor(ctx, Tenant, src.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Store.SaveCursor(ctx, f, "page-900"); !errors.Is(err, store.ErrFenced) {
+		t.Errorf("the run under way saved its cursor over the cleared one: %v", err)
+	}
+	if err := e.Store.EndSync(ctx, f, nil); err != nil {
+		t.Fatal(err)
+	}
+	if due, err := e.Store.DueSources(ctx, time.Hour); err != nil || len(due) != 1 {
+		t.Errorf("a new run should be due: %v %v", due, err)
+	}
+	if _, cursor, err := e.Store.BeginSync(ctx, src.ID, "a", time.Minute); err != nil || cursor != "" {
+		t.Errorf("the next run starts at %q, %v", cursor, err)
 	}
 }
 
