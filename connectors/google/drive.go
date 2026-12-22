@@ -27,7 +27,7 @@ import (
 const DriveKind = "google_drive"
 
 // Drive crawls each listed user's files (or every user in the domain with
-// all_users), exporting Docs, Sheets and Slides as text and parsing PDFs
+// all_users), exporting Docs, Sheets (every tab) and Slides and parsing PDFs
 // and Office files up to parse.MaxFileBytes; other files are indexed by
 // title. Each file's ACL comes from its Drive permissions: user:<email>,
 // group:google:<group email>, domain:<domain>, and public for "anyone with
@@ -64,6 +64,12 @@ const DriveKind = "google_drive"
 // has ended, files none listed are removed (Retain). A listing that fails
 // anywhere removes nothing; the prune is tried again within the hour.
 //
+// A user Drive can't be read as (suspended, deleted, or refused the API) is
+// passed over, by a run and by a prune, so the others' changes and
+// permissions stay current. Such a prune removes nothing, names the user as
+// its error, and is due again after prune_hours. A run with nobody left to
+// read as fails.
+//
 // A prune runs to its end within one run: the union of what it listed is
 // held in memory, as a connector lives for one run and only the cursor
 // outlives it, and the cursor is saved after every batch (a 100,000-file
@@ -80,6 +86,9 @@ type Drive struct {
 	// pruning is the prune in progress: what it has listed, kept in memory
 	// between the batches of one run, never in the cursor.
 	pruning *pruneRun
+	// failed ends the run after the batch that saved the cursor: every user
+	// was blocked, and the next run starts from the user list.
+	failed error
 
 	mu       sync.Mutex
 	services map[string]*drive.Service
@@ -128,6 +137,8 @@ type pruneRun struct {
 	// those whose ACL was sent, from permissions or not.
 	fromPerms map[string]bool
 	acled     map[string]bool
+	// blocked names the users whose files could not be listed.
+	blocked []string
 	// drives are the shared drives the users are members of, each with the
 	// user to list it as; drivePerms each drive's permissions by id (nil
 	// when they cannot be read).
@@ -182,7 +193,7 @@ func (d *Drive) memberDrives(ctx context.Context, subject string, srv *drive.Ser
 			return nil
 		})
 	if err != nil {
-		return nil, fmt.Errorf("drive drives.list as %s: %w", subject, err)
+		return nil, callAs(subject, "drives.list", err)
 	}
 	return out, nil
 }
@@ -307,17 +318,43 @@ func (d *Drive) listSubjects(ctx context.Context) ([]string, error) {
 }
 
 // unreadable reports API errors that mean the caller may not read the item.
+// A limit given up on is not one: the item may well be there.
 func unreadable(err error) bool {
 	var ge *googleapi.Error
-	return errors.As(err, &ge) && (ge.Code == http.StatusForbidden || ge.Code == http.StatusNotFound)
+	return errors.As(err, &ge) && (ge.Code == http.StatusForbidden || ge.Code == http.StatusNotFound) && !limitedError(err)
 }
 
 // noToken reports that a token could not be minted for a subject, such as
-// an owner outside the domain the service account covers.
+// an owner outside the domain the service account covers. A token endpoint
+// that is failing or limiting is not one.
 func noToken(err error) bool {
 	var re *oauth2.RetrieveError
-	return errors.As(err, &re)
+	if !errors.As(err, &re) {
+		return false
+	}
+	status, _ := answered(nil, err)
+	return status < 500 && status != http.StatusTooManyRequests
 }
+
+// blockedUser is an error that no retry clears for one crawled user: no
+// token can be minted for them (suspended, deleted), or Google refuses them
+// Drive's API. The run goes on without them.
+type blockedUser struct{ error }
+
+func (b blockedUser) Unwrap() error { return b.error }
+
+// callAs is the error of a call that reads as the crawled user subject what
+// is theirs to read (their files, changes or shared drives).
+func callAs(subject, call string, err error) error {
+	wrapped := fmt.Errorf("drive %s as %s: %w", call, subject, err)
+	var ge *googleapi.Error
+	if noToken(err) || (errors.As(err, &ge) && ge.Code == http.StatusForbidden && !limitedError(err)) {
+		return blockedUser{wrapped}
+	}
+	return wrapped
+}
+
+func blocked(err error) bool { return errors.As(err, new(blockedUser)) }
 
 func (d *Drive) listPermissions(ctx context.Context, srv *drive.Service, id string) ([]*drive.Permission, error) {
 	var out []*drive.Permission
@@ -458,7 +495,7 @@ func (d *Drive) knownPermIDs() map[string]string {
 	defer d.pidMu.Unlock()
 	out := map[string]string{}
 	for _, u := range d.crawled {
-		if id, ok := d.permIDs[u]; ok {
+		if id := d.permIDs[u]; id != "" { // one not read is asked for again next run
 			out[u] = id
 		}
 	}
@@ -510,56 +547,54 @@ func readBody(resp *http.Response) ([]byte, error) {
 // the parsed file for others Quarry reads, and nothing (title only) for the
 // rest or what cannot be read.
 func (d *Drive) text(ctx context.Context, srv *drive.Service, f *drive.File) (string, error) {
-	var export string
 	switch f.MimeType {
 	case "application/vnd.google-apps.document", "application/vnd.google-apps.presentation":
-		export = "text/plain"
+		text, _, err := d.read(ctx, srv, f, "text/plain", "export.txt")
+		return text, err
 	case "application/vnd.google-apps.spreadsheet":
-		export = "text/csv"
-	default:
-		if strings.HasPrefix(f.MimeType, "application/vnd.google-apps.") {
-			return "", nil
+		text, ok, err := d.read(ctx, srv, f, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "export.xlsx")
+		if err == nil && !ok {
+			// Too large as a workbook, perhaps: a CSV holds the first tab only.
+			text, _, err = d.read(ctx, srv, f, "text/csv", "export.csv")
 		}
+		return text, err
 	}
-	if export != "" {
-		resp, err := srv.Files.Export(f.Id, export).Context(ctx).Download()
-		if err != nil {
-			if unreadable(err) {
-				// Such as a file over the export size limit.
-				d.auth.log.Warn("could not export a Drive file; indexing its title only", "file", f.Id, "error", err)
-				return "", nil
-			}
-			return "", fmt.Errorf("drive export %s: %w", f.Id, err)
-		}
-		data, err := readBody(resp)
-		if errors.Is(err, parse.ErrTooLarge) {
-			return "", nil
-		}
-		return string(data), err
-	}
-	if f.Size > int64(parse.MaxFileBytes) || !parse.Supported(f.Name) {
+	if strings.HasPrefix(f.MimeType, "application/vnd.google-apps.") || f.Size > int64(parse.MaxFileBytes) || !parse.Supported(f.Name) {
 		return "", nil
 	}
-	resp, err := srv.Files.Get(f.Id).SupportsAllDrives(true).Context(ctx).Download()
+	text, _, err := d.read(ctx, srv, f, "", f.Name)
+	return text, err
+}
+
+// read downloads a file, exported as a type unless export is empty, and
+// reads its text by name's extension. ok is false when Drive won't give the
+// file, or it can't be read.
+func (d *Drive) read(ctx context.Context, srv *drive.Service, f *drive.File, export, name string) (text string, ok bool, err error) {
+	var resp *http.Response
+	if export != "" {
+		resp, err = srv.Files.Export(f.Id, export).Context(ctx).Download()
+	} else {
+		resp, err = srv.Files.Get(f.Id).SupportsAllDrives(true).Context(ctx).Download()
+	}
 	if err != nil {
 		if unreadable(err) {
-			d.auth.log.Warn("could not download a Drive file; indexing its title only", "file", f.Id, "error", err)
-			return "", nil
+			// Such as a file over the export size limit.
+			d.auth.log.Warn("could not download a Drive file; indexing it without this text", "file", f.Id, "as", export, "error", err)
+			return "", false, nil
 		}
-		return "", fmt.Errorf("drive download %s: %w", f.Id, err)
+		return "", false, fmt.Errorf("drive download %s: %w", f.Id, err)
 	}
 	data, err := readBody(resp)
 	if err != nil && !errors.Is(err, parse.ErrTooLarge) {
-		return "", fmt.Errorf("drive download %s: %w", f.Id, err)
+		return "", false, fmt.Errorf("drive download %s: %w", f.Id, err)
 	}
 	if err == nil {
-		var text string
-		if text, err = parse.Extract(f.Name, data); err == nil {
-			return text, nil
+		if text, err = parse.Extract(name, data); err == nil {
+			return text, true, nil
 		}
 	}
-	d.auth.log.Warn("could not read a Drive file; indexing its title only", "file", f.Name, "error", err)
-	return "", nil
+	d.auth.log.Warn("could not read a Drive file; indexing it without this text", "file", f.Id, "as", export, "error", err)
+	return "", false, nil
 }
 
 // document builds a file's document, or nil for a folder or trashed file.
@@ -598,25 +633,31 @@ func (d *Drive) document(ctx context.Context, subject string, srv *drive.Service
 	return doc, nil
 }
 
-// visibleToAnyone finds a crawled user who can still open a file.
-func (d *Drive) visibleToAnyone(ctx context.Context, id string, subjects []string) (string, *drive.Service, *drive.File, error) {
+// visibleToAnyone finds a crawled user who can still open a file. unasked
+// are the users who could not be asked: no token could be minted for them, or
+// their domain refuses them Drive's API.
+func (d *Drive) visibleToAnyone(ctx context.Context, id string, subjects []string) (who string, srv *drive.Service, file *drive.File, unasked []string, err error) {
 	for _, s := range subjects {
 		srv, err := d.service(ctx, s)
 		if err != nil {
-			return "", nil, nil, err
+			return "", nil, nil, nil, err
 		}
 		f, err := srv.Files.Get(id).Fields(fileFields).SupportsAllDrives(true).Context(ctx).Do()
 		if err != nil {
+			if noToken(err) || hasReason(err, "domainPolicy") {
+				unasked = append(unasked, s)
+				continue
+			}
 			if unreadable(err) {
 				continue
 			}
-			return "", nil, nil, fmt.Errorf("drive files.get %s as %s: %w", id, s, err)
+			return "", nil, nil, nil, fmt.Errorf("drive files.get %s as %s: %w", id, s, err)
 		}
 		if !f.Trashed {
-			return s, srv, f, nil
+			return s, srv, f, nil, nil
 		}
 	}
-	return "", nil, nil, nil
+	return "", nil, nil, unasked, nil
 }
 
 type driveCursor struct {
@@ -626,6 +667,8 @@ type driveCursor struct {
 	// first being read now.
 	Subjects []string `json:"subjects,omitempty"`
 	Pending  []string `json:"pending,omitempty"`
+	// Blocked counts the users this run passed over (blockedUser).
+	Blocked int `json:"blocked,omitempty"`
 	// Scopes are what is left of the current user's crawl, the first being
 	// read: "" for their own files, else a shared drive's id.
 	Scopes []string `json:"scopes,omitempty"`
@@ -650,6 +693,10 @@ type driveCursor struct {
 
 // NextBatch reads one page of one user's crawl or changes.
 func (d *Drive) NextBatch(ctx context.Context, cursor string) (connector.Batch, error) {
+	if err := d.failed; err != nil {
+		d.failed = nil
+		return connector.Batch{}, err
+	}
 	var st driveCursor
 	if cursor != "" {
 		if err := json.Unmarshal([]byte(cursor), &st); err != nil {
@@ -682,6 +729,7 @@ func (d *Drive) NextBatch(ctx context.Context, cursor string) (connector.Batch, 
 			return connector.Batch{}, err
 		}
 		st.Subjects, st.Pending, st.Page, st.Start, st.Scopes = subjects, append([]string(nil), subjects...), "", "", nil
+		st.Blocked = 0
 		d.setCrawled(subjects, nil)
 		keep := map[string]bool{}
 		for _, s := range subjects {
@@ -710,11 +758,22 @@ func (d *Drive) NextBatch(ctx context.Context, cursor string) (connector.Batch, 
 	} else {
 		events, done, err = d.crawl(ctx, &st, subject, srv)
 	}
+	if blocked(err) {
+		// Their Changes token is kept: they go on from there once they can.
+		d.auth.log.Warn("google_drive: passing over a user Drive can't be read as; what others can open still syncs", "user", subject, "error", err)
+		if st.Blocked++; st.Blocked == len(st.Subjects) {
+			d.failed = err // nothing was read as anyone
+		}
+		events, done, err = nil, true, nil
+	}
 	if err != nil {
 		return connector.Batch{}, err
 	}
 	if done {
 		st.Pending, st.Page, st.Start, st.Scopes = st.Pending[1:], "", "", nil
+		if d.failed != nil {
+			return batch(nil, true)
+		}
 		if len(st.Pending) == 0 && st.Prune.Due(d.now(), d.prune) {
 			// Every user is crawled and their changes read: the prune
 			// follows, in the batches after this one.
@@ -761,6 +820,14 @@ func (d *Drive) pruneStep(ctx context.Context, st *driveCursor) ([]connector.Eve
 	}
 	scope := st.PruneScopes[0]
 	events, next, err := d.prunePage(ctx, run, scope, st.PrunePage)
+	if blocked(err) && scope.Drive == "" {
+		// The others' permissions are still refreshed. Without this user's
+		// files the listing is not whole, so it removes nothing.
+		d.auth.log.Warn("google_drive: a prune is passing over a user Drive can't be read as; it will remove nothing", "user", scope.User, "error", err)
+		run.listing.Fail(err)
+		run.blocked = append(run.blocked, fmt.Sprintf("listing %s: %v", scope, err))
+		events, next, err = nil, "", nil
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -793,6 +860,11 @@ func (d *Drive) pruneStep(ctx context.Context, st *driveCursor) ([]connector.Eve
 		return events, nil
 	}
 	// Every scope's listing ended.
+	if len(run.blocked) > 0 {
+		st.Prune.Finish(d.now(), run.blocked)
+		endPrune(st)
+		return events, nil
+	}
 	if run.listing.Len() == 0 && st.PruneKept > 0 {
 		err := fmt.Errorf("no user listed any file, though the last prune kept %d; removing none (check the users' access)", st.PruneKept)
 		d.auth.log.Warn("google_drive: " + err.Error())
@@ -856,7 +928,7 @@ func (d *Drive) prunePage(ctx context.Context, run *pruneRun, scope pruneScope, 
 	}
 	list, err := call.Do()
 	if err != nil {
-		return nil, "", fmt.Errorf("drive files.list: %w", err)
+		return nil, "", callAs(scope.User, "files.list", err)
 	}
 	if list.IncompleteSearch {
 		return nil, "", errIncomplete
@@ -956,7 +1028,7 @@ func (d *Drive) crawl(ctx context.Context, st *driveCursor, subject string, srv 
 		// (A crawl from an older cursor, with no scopes, starts over.)
 		start, err := srv.Changes.GetStartPageToken().SupportsAllDrives(true).Context(ctx).Do()
 		if err != nil {
-			return nil, false, fmt.Errorf("drive changes.getStartPageToken as %s: %w", subject, err)
+			return nil, false, callAs(subject, "changes.getStartPageToken", err)
 		}
 		drives, err := d.memberDrives(ctx, subject, srv)
 		if err != nil {
@@ -975,8 +1047,14 @@ func (d *Drive) crawl(ctx context.Context, st *driveCursor, subject string, srv 
 		call = call.PageToken(st.Page)
 	}
 	list, err := call.Do()
+	if err != nil && st.Scopes[0] != "" && unreadable(err) && !hasReason(err, "domainPolicy") {
+		// Not a member any more, or the drive is gone. (A user refused Drive
+		// altogether is not done with: they are crawled again later.)
+		d.auth.log.Warn("google_drive: passing over a shared drive its member can no longer list", "drive", st.Scopes[0], "user", subject, "error", err)
+		list, err = &drive.FileList{}, nil
+	}
 	if err != nil {
-		return nil, false, fmt.Errorf("drive files.list as %s: %w", subject, err)
+		return nil, false, callAs(subject, "files.list", err)
 	}
 	if list.IncompleteSearch {
 		return nil, false, fmt.Errorf("drive files.list as %s: %w", subject, errIncomplete)
@@ -1013,7 +1091,7 @@ func (d *Drive) changes(ctx context.Context, st *driveCursor, subject string, sr
 		Fields(googleapi.Field("nextPageToken,newStartPageToken,changes(changeType,fileId,removed,file(" + fileFields + "))")).
 		SupportsAllDrives(true).IncludeItemsFromAllDrives(true).Context(ctx).Do()
 	if err != nil {
-		return nil, false, fmt.Errorf("drive changes.list as %s: %w", subject, err)
+		return nil, false, callAs(subject, "changes.list", err)
 	}
 	var events []connector.Event
 	for _, c := range list.Changes {
@@ -1037,11 +1115,17 @@ func (d *Drive) changes(ctx context.Context, st *driveCursor, subject string, sr
 			events = append(events, connector.Delete{ExternalID: c.FileId})
 		default:
 			// This user lost access; someone else may still have it.
-			s, ssrv, f, err := d.visibleToAnyone(ctx, c.FileId, st.Subjects)
+			s, ssrv, f, unasked, err := d.visibleToAnyone(ctx, c.FileId, st.Subjects)
 			if err != nil {
 				return nil, false, err
 			}
 			if f == nil {
+				// Someone who could not be asked may still have it, or may
+				// never have had it, so it goes. They are crawled again from
+				// the start once they can be read, which brings it back.
+				for _, u := range unasked {
+					delete(st.Tokens, u)
+				}
 				events = append(events, connector.Delete{ExternalID: c.FileId})
 				continue
 			}
@@ -1075,9 +1159,12 @@ func (d *Drive) Fetch(ctx context.Context, externalID string) (connector.Documen
 		return connector.Document{}, err
 	}
 	d.setCrawled(subjects, nil)
-	s, srv, f, err := d.visibleToAnyone(ctx, externalID, subjects)
+	s, srv, f, unasked, err := d.visibleToAnyone(ctx, externalID, subjects)
 	if err != nil {
 		return connector.Document{}, err
+	}
+	if f == nil && len(unasked) > 0 {
+		return connector.Document{}, fmt.Errorf("drive file %s: nobody asked can open it, and Drive can't be read as %s", externalID, strings.Join(unasked, ", "))
 	}
 	if f == nil {
 		return connector.Document{}, connector.ErrGone

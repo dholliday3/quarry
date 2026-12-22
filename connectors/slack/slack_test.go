@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -310,6 +312,76 @@ func TestDeletesAndLeftChannels(t *testing.T) {
 	}
 }
 
+// firstBatch runs a connector's first batch, the directory, and stops there,
+// as a run that is interrupted does.
+func firstBatch(t *testing.T, c *Connector, s *conformance.Sink, cur string) string {
+	t.Helper()
+	b, err := c.NextBatch(context.Background(), cur)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Apply("slack", b.Events); err != nil {
+		t.Fatal(err)
+	}
+	return b.Cursor
+}
+
+// The bot is removed from a channel between the directory and that channel's
+// batch: the run passes over it, and the next directory removes it and still
+// brings the other channels' memberships and messages up to date.
+func TestChannelLostMidRunDoesNotStopTheOthers(t *testing.T) {
+	base := time.Now().Unix()
+	sh := &shared{baseWorld(base)}
+	fake := newFake(t, sh.get)
+	c := fake.connector(t, nil)
+	s := conformance.NewSink()
+	_, cur, _ := s.Run(t, c, "slack", "")
+	cur = firstBatch(t, c, s, cur)
+	fake.mu.Lock()
+	sh.w.Channels[0].Member = false
+	sh.w.Channels[2].Members = []string{"U1"}
+	sh.w.Messages["G_EXEC"] = append(sh.w.Messages["G_EXEC"], fakeMsg{TS: ts(base, 5), User: "U1", Text: "signed the term sheet"})
+	fake.mu.Unlock()
+
+	_, cur, _ = s.Run(t, c, "slack", cur)
+	if find(s, "expense policy") == nil || find(s, "term sheet") == nil {
+		t.Error("a failed read removed #general, or kept #exec from being read")
+	}
+	s.Run(t, c, "slack", cur)
+	if find(s, "expense policy") != nil {
+		t.Error("the channel the bot was removed from is still indexed")
+	}
+	if canRead(s, "ben@acme.com", "globex") || !canRead(s, "ana@acme.com", "globex") {
+		t.Error("#exec's membership was not updated")
+	}
+}
+
+// A run taken up long after its directory reads the directory again first,
+// so a channel made private meanwhile is never indexed as public, and reads
+// only the channels it had left.
+func TestResumedRunReadsAnOldDirectoryAgain(t *testing.T) {
+	base := time.Now().Unix()
+	sh := &shared{baseWorld(base)}
+	sh.w.Channels[1].Member = true
+	fake := newFake(t, sh.get)
+	c := fake.connector(t, nil)
+	s := conformance.NewSink()
+	cur := firstBatch(t, c, s, "")
+	cur = firstBatch(t, c, s, cur) // #general
+	fake.mu.Lock()
+	sh.w.Channels[1].Private, sh.w.Channels[1].Members = true, []string{"U1"}
+	fake.mu.Unlock()
+	c.now = func() time.Time { return time.Unix(base, 0).Add(time.Hour) }
+	read := fake.count("conversations.history")
+	s.Run(t, c, "slack", cur)
+	if canRead(s, "ben@acme.com", "random chatter") || !canRead(s, "ana@acme.com", "random chatter") {
+		t.Errorf("a channel made private mid-run: %+v", find(s, "random chatter"))
+	}
+	if got := fake.count("conversations.history") - read; got != 2 {
+		t.Errorf("%d history calls after the new directory, want 2: #general was read already", got)
+	}
+}
+
 func TestFetch(t *testing.T) {
 	base := time.Now().Unix()
 	sh := &shared{baseWorld(base)}
@@ -361,12 +433,43 @@ func TestFetch(t *testing.T) {
 	}
 }
 
+// Apps post with an empty text and the content elsewhere; a message with
+// nothing to read makes no document, and a preview of another channel's
+// message is not this one's to show.
+func TestAppMessages(t *testing.T) {
+	base := time.Now().Unix()
+	sh := &shared{baseWorld(base)}
+	obj := func(k string, v any) map[string]any { return map[string]any{k: []any{v}} }
+	sh.w.Messages["C_GEN"] = []fakeMsg{
+		{TS: ts(base, -9), Extra: map[string]any{"username": "Pager", "attachments": []any{map[string]any{"title": "Checkout is down", "fallback": "x"}}}},
+		{TS: ts(base, -8), User: "B1", Extra: obj("blocks", map[string]any{"type": "section", "text": map[string]any{"type": "mrkdwn", "text": "Deploy of *api* finished"}})},
+		{TS: ts(base, -7), User: "U1", Extra: obj("files", map[string]any{"id": "F1", "name": "q3-forecast.xlsx"})},
+		{TS: ts(base, -6), User: "U1", Extra: obj("attachments", map[string]any{"is_msg_unfurl": true, "text": "from a private channel"})},
+		{TS: ts(base, -5), User: "U1"},
+	}
+	c := newFake(t, sh.get).connector(t, nil)
+	s := conformance.NewSink()
+	s.Run(t, c, "slack", "")
+	var got []string
+	for id, d := range s.Docs["slack"] {
+		if strings.HasPrefix(id, "C_GEN/") {
+			got = append(got, d.Text)
+		}
+	}
+	sort.Strings(got)
+	want := []string{"Ana Ruiz: q3-forecast.xlsx", "Pager: Checkout is down", "bot: Deploy of *api* finished"}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
 func TestRender(t *testing.T) {
 	names := map[string]string{"U1": "Ana"}
 	for in, want := range map[string]string{
 		"hi <@U1>, see <https://x.io|the doc>": "hi @Ana, see the doc (https://x.io)",
 		"a < b":                                "a < b",
 		"<@U9|someone> and <https://y.io>":     "@U9 and https://y.io",
+		"R&amp;D &lt; 5k, <https://x.io/?a=1&amp;b=2>, typed &amp;lt;": "R&D < 5k, https://x.io/?a=1&b=2, typed &lt;",
 	} {
 		if got := render(in, names); got != want {
 			t.Errorf("render(%q) = %q, want %q", in, got, want)

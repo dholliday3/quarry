@@ -3,6 +3,7 @@ package google
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
@@ -20,8 +21,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/dholliday3/quarry/connector"
+	"github.com/dholliday3/quarry/parse"
 )
 
 // A fake Google Drive and Directory API serving a world, for tests.
@@ -184,6 +187,11 @@ type fakeGoogle struct {
 	// incomplete, when set and true, answers a files.list with
 	// incompleteSearch, leaving out shared drive items as Drive does.
 	incomplete func(who string, r *http.Request) bool
+	// refuse, when set, answers an API request as who with a 403 giving
+	// the reason it returns, if not "".
+	refuse func(who string, r *http.Request) string
+	// suspended, when set and true, mints no token for a user.
+	suspended func(who string) bool
 }
 
 // pruneListing says whether a files.list is a prune's: it asks for no
@@ -219,8 +227,11 @@ func (f *fakeGoogle) drive(t *testing.T, extra map[string]any) *Drive {
 	if err != nil {
 		t.Fatal(err)
 	}
+	c.(*Drive).auth.sleep = noSleep
 	return c.(*Drive)
 }
+
+func noSleep(context.Context, time.Duration) error { return nil }
 
 func (f *fakeGoogle) groups(t *testing.T, extra map[string]any) *Groups {
 	t.Helper()
@@ -228,6 +239,7 @@ func (f *fakeGoogle) groups(t *testing.T, extra map[string]any) *Groups {
 	if err != nil {
 		t.Fatal(err)
 	}
+	c.(*Groups).auth.sleep = noSleep
 	return c.(*Groups)
 }
 
@@ -324,8 +336,9 @@ func (f *fakeGoogle) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		sub, _ := claims["sub"].(string)
-		if strings.HasSuffix(sub, "@other.com") {
-			// Outside the domain the service account may act for.
+		if strings.HasSuffix(sub, "@other.com") || (f.suspended != nil && f.suspended(sub)) {
+			// Outside the domain the service account may act for, or not an
+			// active user.
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
 			_, _ = w.Write([]byte(`{"error":"unauthorized_client"}`))
@@ -342,6 +355,15 @@ func (f *fakeGoogle) serve(w http.ResponseWriter, r *http.Request) {
 	} else if !strings.HasPrefix(bearer, "tok-") {
 		apiError(w, http.StatusUnauthorized)
 		return
+	}
+	if f.refuse != nil {
+		if reason := f.refuse(who, r); reason != "" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": 403, "message": reason,
+				"errors": []map[string]any{{"domain": "usageLimits", "reason": reason, "message": reason}}}})
+			return
+		}
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -466,6 +488,13 @@ func (f *fakeGoogle) serve(w http.ResponseWriter, r *http.Request) {
 				apiError(w, http.StatusBadRequest)
 				return
 			}
+			if q.Get("mimeType") == "text/csv" {
+				// Drive's CSV export holds the first tab only.
+				text, _ := parse.Extract("x.xlsx", file.Content)
+				first, _, _ := strings.Cut(text, "\n")
+				_, _ = w.Write([]byte(first))
+				return
+			}
 			_, _ = w.Write(file.Content)
 		case "permissions":
 			if wd.OwnerOnlyPerms && who != file.Owner {
@@ -527,6 +556,18 @@ func docx(paragraphs ...string) []byte {
 	z := zip.NewWriter(&buf)
 	fw, _ := z.Create("word/document.xml")
 	fmt.Fprintf(fw, `<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>%s</w:body></w:document>`, body.String())
+	_ = z.Close()
+	return buf.Bytes()
+}
+
+// xlsx builds a workbook with one tab per cell text.
+func xlsx(tabs ...string) []byte {
+	var buf bytes.Buffer
+	z := zip.NewWriter(&buf)
+	for i, text := range tabs {
+		fw, _ := z.Create(fmt.Sprintf("xl/worksheets/sheet%d.xml", i+1))
+		fmt.Fprintf(fw, `<worksheet><sheetData><row><c t="inlineStr"><is><t>%s</t></is></c></row></sheetData></worksheet>`, text)
+	}
 	_ = z.Close()
 	return buf.Bytes()
 }

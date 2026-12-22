@@ -46,6 +46,20 @@ side, and an existing install may notice them:
   each was last read is not known. Later prunes re-read only threads
   changed since. `reconcile_hours` (GitHub, Intercom) is now
   called `prune_hours`; the old name keeps working.
+- **PDFs, Google Sheets and spreadsheets give better text.** Words in a PDF
+  used to come out split ("En ter prise") and its lines joined, so keyword
+  search missed them; now words and lines are as on the page. Google Sheets
+  are indexed with every tab, not only the first, and dates in spreadsheets
+  read as dates (`2026-12-01`) instead of a count of days. Text already
+  indexed is not read again by itself: a file gets its new text when it
+  next changes at the source, or when its source starts over, which any
+  change to the source's config does (`PATCH /v1/sources/{id}`). Starting
+  over reads every file again; search keeps answering from the old text
+  meanwhile. A push source's files get it when they are pushed again.
+- **Slack text is as people see it**: `R&D`, not `R&amp;D`, and alerts apps
+  post as attachments or blocks have their content. Threads outside the
+  lookback window get this when they are next read in full, or when the
+  source starts over, as above.
 
 A database written by a pre-release build needs no manual steps: the
 server upgrades it on start. It may first rebuild the BM25 index (searches

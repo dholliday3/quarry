@@ -241,23 +241,8 @@ func pdfText(b []byte) (text string, err error) {
 		if p.V.IsNull() {
 			continue
 		}
-		rows, err := p.GetTextByRow()
-		if err != nil {
-			return "", err
-		}
-		for _, row := range rows {
-			if out.Len() > MaxTextBytes {
-				break
-			}
-			for j, w := range row.Content {
-				if j > 0 {
-					out.WriteByte(' ')
-				}
-				out.WriteString(w.S)
-			}
-			out.WriteByte('\n')
-		}
-		out.WriteString("\n")
+		pageText(p, &out)
+		out.WriteString("\n\n")
 		if out.Len() > MaxTextBytes {
 			break
 		}
@@ -406,7 +391,8 @@ func xmlRuns(out *strings.Builder, p *part, text, para string) {
 	}
 }
 
-// xlsx reads shared strings and inline values sheet by sheet, a row per line.
+// xlsx reads shared strings and inline values sheet by sheet, a row per line,
+// with dates as dates (dateStyles).
 func xlsx(b []byte) (string, error) {
 	z, err := openZip(b)
 	if err != nil {
@@ -431,8 +417,9 @@ func xlsx(b []byte) (string, error) {
 	}
 	sort.Slice(sheets, func(i, j int) bool { return naturalLess(sheets[i].Name, sheets[j].Name) })
 	var out strings.Builder
+	dates := readDateStyles(z)
 	for _, f := range sheets {
-		full, err := sheet(f, shared, &out)
+		full, err := sheet(f, shared, dates, &out)
 		if err != nil {
 			return "", err
 		}
@@ -445,7 +432,7 @@ func xlsx(b []byte) (string, error) {
 
 // sheet writes one worksheet's rows to out, a row per line; full says the
 // text reached MaxTextBytes.
-func sheet(f *zip.File, shared []string, out *strings.Builder) (full bool, err error) {
+func sheet(f *zip.File, shared []string, dates dateStyles, out *strings.Builder) (full bool, err error) {
 	d, err := openPart(f)
 	if err != nil {
 		return false, err
@@ -455,7 +442,7 @@ func sheet(f *zip.File, shared []string, out *strings.Builder) (full bool, err e
 			err = cerr
 		}
 	}()
-	var cellType string
+	var cellType, style string
 	var inV bool
 	var row []string
 	rowBytes := 0
@@ -468,12 +455,7 @@ func sheet(f *zip.File, shared []string, out *strings.Builder) (full bool, err e
 		case xml.StartElement:
 			switch t.Name.Local {
 			case "c":
-				cellType = ""
-				for _, a := range t.Attr {
-					if a.Name.Local == "t" {
-						cellType = a.Value
-					}
-				}
+				cellType, style = attr(t, "t"), attr(t, "s")
 			case "v", "t":
 				inV = true
 			}
@@ -493,11 +475,14 @@ func sheet(f *zip.File, shared []string, out *strings.Builder) (full bool, err e
 				continue
 			}
 			v := string(t)
-			if cellType == "s" {
+			switch cellType {
+			case "s":
 				var i int
 				if _, err := fmt.Sscan(v, &i); err == nil && i >= 0 && i < len(shared) {
 					v = shared[i]
 				}
+			case "", "n":
+				v = dates.text(style, v)
 			}
 			// A shared string may be referenced many times; stop once the
 			// sheet's text passes the cap instead of expanding them all.

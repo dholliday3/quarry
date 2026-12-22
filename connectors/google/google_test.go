@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"sort"
 	"strings"
 	"testing"
@@ -37,7 +38,7 @@ func driveWorld() *gWorld {
 			{ID: "f-pricing", Name: "Pricing.pdf", Mime: "application/pdf", Owner: "carl@acme.com", VisibleTo: []string{"ana@acme.com", "ben@acme.com"},
 				Perms: []map[string]any{perm("domain", "ACME.com")}, Content: pdf("Enterprise plan costs forty dollars per seat")},
 			{ID: "f-budget", Name: "Budget", Mime: "application/vnd.google-apps.spreadsheet", Owner: "ben@acme.com",
-				Perms: []map[string]any{perm("user", "ben@acme.com")}, Content: []byte("Item,Cost\nLaptops,12000")},
+				Perms: []map[string]any{perm("user", "ben@acme.com")}, Content: xlsx("Laptops 12000", "Offsite in Lisbon")},
 			{ID: "f-board", Name: "Board minutes.docx", Mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 				Owner: "carl@acme.com", VisibleTo: []string{"ben@acme.com"}, Unlisted: true,
 				Perms:   []map[string]any{perm("group", "finance@acme.com"), perm("user", "carl@acme.com")},
@@ -97,6 +98,8 @@ func TestDriveAndGroupsWithPermissionsAndChanges(t *testing.T) {
 		"hybrid search":   "group:google:eng@acme.com,user:ana@acme.com",
 		"enterprise plan": "domain:acme.com",
 		"laptops":         "user:ben@acme.com",
+		// The same spreadsheet's second tab.
+		"lisbon": "user:ben@acme.com",
 		// Shared drive items list no permissions: read from the endpoint, page by page.
 		"acquisition budget": "group:google:finance@acme.com,user:carl@acme.com",
 	} {
@@ -367,5 +370,70 @@ func TestFetchKeepsTheUserList(t *testing.T) {
 	}
 	if got := fake.count("admin/directory/v1/users"); got != 2 {
 		t.Errorf("an old user list is read again: %d lists", got)
+	}
+}
+
+// Drive answers rate limits with 403. One that passes is waited out; one
+// that does not fails the run, and a run after it goes on: no file is taken
+// for deleted, or loses its text, because Drive was busy.
+func TestRateLimitIsNotLostAccess(t *testing.T) {
+	w := driveWorld()
+	fake := newFakeGoogle(t, func() *gWorld { return w })
+	d := fake.drive(t, map[string]any{"users": []string{"ana@acme.com", "ben@acme.com"}})
+	s := conformance.NewSink()
+	_, cur, _ := s.Run(t, d, "drive", "")
+
+	// ana loses the pricing sheet, which ben still has; the roadmap changed.
+	fake.mu.Lock()
+	w.file("f-pricing").VisibleTo = []string{"ben@acme.com"}
+	w.file("f-roadmap").Content = []byte("Roadmap: ship hybrid search in Q2")
+	w.Changes = append(w.Changes, gChange{Seq: 1, FileID: "f-roadmap"}, gChange{Seq: 1, FileID: "f-pricing"})
+	w.Seq = 2
+	fake.mu.Unlock()
+	for _, busy := range []string{"/drive/v3/files/f-pricing", "/drive/v3/files/f-roadmap/export"} {
+		fake.refuse = func(_ string, r *http.Request) string {
+			if r.URL.Path == busy {
+				return "userRateLimitExceeded"
+			}
+			return ""
+		}
+		if _, err := d.NextBatch(context.Background(), cur); err == nil {
+			t.Errorf("%s: a rate limit that never passed was taken for an answer", busy)
+		}
+		if _, err := d.Fetch(context.Background(), strings.Split(busy, "/")[4]); err == nil || errors.Is(err, connector.ErrGone) {
+			t.Errorf("%s: fetched while limited: %v", busy, err)
+		}
+	}
+	limited := 0
+	fake.refuse = func(_ string, r *http.Request) string {
+		if limited++; limited%2 == 1 {
+			return "rateLimitExceeded"
+		}
+		return ""
+	}
+	s.Run(t, d, "drive", cur)
+	if s.Doc("drive", "f-pricing") == nil || !canRead(s, "ben@acme.com", "enterprise plan") {
+		t.Error("the pricing sheet was removed though ben can open it")
+	}
+	if doc := s.Doc("drive", "f-roadmap"); doc == nil || !strings.Contains(doc.Text, "Q2") {
+		t.Errorf("roadmap after the limits passed: %+v", doc)
+	}
+}
+
+// A spreadsheet Drive won't export whole, being too large, keeps its first
+// tab, which a CSV export gives.
+func TestSheetTooLargeAsAWorkbookKeepsItsFirstTab(t *testing.T) {
+	w := driveWorld()
+	fake := newFakeGoogle(t, func() *gWorld { return w })
+	fake.refuse = func(_ string, r *http.Request) string {
+		if strings.HasSuffix(r.URL.Query().Get("mimeType"), "spreadsheetml.sheet") {
+			return "exportSizeLimitExceeded"
+		}
+		return ""
+	}
+	s := conformance.NewSink()
+	s.Run(t, fake.drive(t, map[string]any{"users": []string{"ben@acme.com"}}), "drive", "")
+	if doc := s.Doc("drive", "f-budget"); doc == nil || doc.Text != "Laptops 12000" {
+		t.Errorf("the budget sheet: %+v", doc)
 	}
 }

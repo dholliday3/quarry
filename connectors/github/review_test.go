@@ -72,6 +72,33 @@ func TestUnreadableRepositoryIsSkipped(t *testing.T) {
 	}
 }
 
+// GitHub refuses the later pages of a long issue list by number alone; they
+// are read by the cursor it gives. A listing it refuses whatever is asked
+// leaves that repository as it was and goes on to the others.
+func TestLongIssueListIsReadByCursor(t *testing.T) {
+	base := time.Now().Unix() - 3600
+	m := newWorld(base)
+	f := newFake(t, m.get)
+	f.maxPage = 1
+	c := f.connector(t, map[string]any{"prune_hours": 0})
+	sink := conformance.NewSink()
+	_, cur := runAll(t, c, sink, "")
+	if got := docIDs(sink); len(got) != 7 {
+		t.Fatalf("indexed %v, want all 7", got)
+	}
+	f.failList = func(r *http.Request) int {
+		if strings.Contains(r.URL.Path, "/Api/") {
+			return http.StatusUnprocessableEntity
+		}
+		return 0
+	}
+	m.edit(func(w *world) { w.Repos[1].Issues = nil })
+	_, cur = runAll(t, c, sink, cur)
+	if got := docIDs(sink); len(got) != 6 || !strings.Contains(pruneOf(t, cur).Error, "acme/api") {
+		t.Errorf("after one repository's listing was refused: %v, prune error %q", got, pruneOf(t, cur).Error)
+	}
+}
+
 // Fetch must not follow a transferred issue into another repository.
 func TestFetchRefusesATransferredIssue(t *testing.T) {
 	base := time.Now().Unix() - 3600

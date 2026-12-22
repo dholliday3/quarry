@@ -38,6 +38,7 @@ import (
 	"google.golang.org/api/option"
 
 	"github.com/dholliday3/quarry/connector"
+	"github.com/dholliday3/quarry/internal/connutil"
 )
 
 // OAuth scopes.
@@ -72,13 +73,15 @@ type auth struct {
 	log     *slog.Logger
 	// tokenCtx carries the HTTP client the token endpoint is called with.
 	tokenCtx context.Context
+	// sleep is replaceable in tests.
+	sleep func(context.Context, time.Duration) error
 
 	mu      sync.Mutex
 	clients map[string]*http.Client // subject + scopes -> client
 }
 
 func newAuth(cfg authConfig, env connector.Env, scopes ...string) (*auth, error) {
-	a := &auth{env: env, log: env.Log, clients: map[string]*http.Client{}}
+	a := &auth{env: env, log: env.Log, clients: map[string]*http.Client{}, sleep: connutil.Sleep}
 	if a.log == nil {
 		a.log = slog.New(slog.DiscardHandler)
 	}
@@ -129,7 +132,7 @@ func newAuth(cfg authConfig, env connector.Env, scopes ...string) (*auth, error)
 func (a *auth) impersonates() bool { return a.jwt != nil }
 
 // client returns an HTTP client acting as subject with these scopes;
-// tokens are cached and refreshed.
+// tokens are cached and refreshed, and rate limits waited out (retrying).
 func (a *auth) client(subject string, scopes ...string) *http.Client {
 	key := subject + "\x00" + strings.Join(scopes, " ")
 	a.mu.Lock()
@@ -150,10 +153,15 @@ func (a *auth) client(subject string, scopes ...string) *http.Client {
 	if base == nil {
 		base = http.DefaultTransport
 	}
-	c := &http.Client{
-		Transport: &oauth2.Transport{Source: oauth2.ReuseTokenSource(nil, src), Base: base},
-		Timeout:   a.env.HTTP.Timeout,
-	}
+	c := &http.Client{Transport: &retrying{
+		client: &http.Client{
+			Transport: &oauth2.Transport{Source: oauth2.ReuseTokenSource(nil, src), Base: base},
+			Timeout:   a.env.HTTP.Timeout,
+			// The outer client follows redirects.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+		log: a.log, sleep: func(ctx context.Context, d time.Duration) error { return a.sleep(ctx, d) },
+	}}
 	a.clients[key] = c
 	return c
 }

@@ -16,7 +16,10 @@
 //     saved cursor resumes to the same place;
 //   - a deleted document is removed;
 //   - Fetch, when the connector implements connector.Fetcher, returns the
-//     same title, text and ACL as sync, and ErrGone for a deleted document.
+//     same title, text and ACL as sync, and ErrGone for a deleted document;
+//   - one part of the source that fails for good (Case.Break) keeps what was
+//     indexed of it, and holds up nothing else: the other documents, their
+//     permissions and the memberships still follow the source.
 //
 // A connector's own _test.go file calls Run with a Case.
 package conformance
@@ -47,6 +50,10 @@ type Case struct {
 	// check sets that group's members from the model before every sync, as
 	// a directory source or the principals API would.
 	TeamGroup func(team string) string
+	// Break makes the source refuse, from now on, one part of it: the
+	// channel, repository or user that holds d, which it still lists. Leave
+	// it nil for a source that is read as one whole.
+	Break func(d *Doc)
 }
 
 // directory is the pseudo-source that holds memberships set from outside.
@@ -322,5 +329,53 @@ func Run(t *testing.T, c Case) {
 	}
 	if d := diff(before, r.sink.snapshot()); d != "" {
 		t.Errorf("a last sync with nothing changed changed the state:\n%s", d)
+	}
+
+	// 9. One part of the source fails for good; the rest goes on.
+	if c.Break == nil {
+		return
+	}
+	change(func() { c.Break(m.Docs["salary"]) })
+	r.syncDespiteErrors()
+	change(func() {
+		m.Edit("roadmap", "The quarterly roadmap settles on the merlin launch.")
+		m.Add("notes", "Meeting notes", "We agreed on the plover budget.", ToEveryone())
+		m.Share("handbook", ToPeople(Bob))
+		m.SetTeam("eng", Bob)
+	})
+	r.syncDespiteErrors()
+	step = "one part of the source failing"
+	r.expect(step, "merlin", Alice, Bob, Carol, Dave)
+	r.expect(step, "plover", Alice, Bob, Carol, Dave)
+	r.expect(step, "egret", Bob)
+	r.expect(step, "osprey", Bob)
+	r.expect(step, "heron", Carol)
+}
+
+// syncDespiteErrors runs every connector three times, as a schedule would: a
+// run that fails ends there, and the next goes on from its last cursor.
+func (r *runner) syncDespiteErrors() {
+	r.t.Helper()
+	for range 3 {
+		for i, c := range r.conns {
+			for n := 1; ; n++ {
+				if n > MaxBatches {
+					r.t.Fatalf("%s: the run did not end after %d batches", sourceName(i), MaxBatches)
+				}
+				b, err := c.NextBatch(context.Background(), r.cursors[i])
+				if err != nil {
+					r.t.Logf("%s: a run failed: %v", sourceName(i), err)
+					break
+				}
+				CheckEvents(r.t, sourceName(i), b.Events)
+				if _, err := r.sink.Apply(sourceName(i), b.Events); err != nil {
+					r.t.Fatalf("%s: applying batch %d: %v", sourceName(i), n, err)
+				}
+				r.cursors[i] = b.Cursor
+				if !b.More {
+					break
+				}
+			}
+		}
 	}
 }

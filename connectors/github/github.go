@@ -272,6 +272,9 @@ type cursorState struct {
 	// for its issues, "comments" for issues with edited comments.
 	Step string `json:"step,omitempty"`
 	Page int    `json:"page,omitempty"`
+	// After is GitHub's cursor for Page, when its listing gives one: past
+	// some thousands of issues a page number alone is refused.
+	After string `json:"after,omitempty"`
 	// Window is the lower bound of update time being read, RFC 3339.
 	Window string `json:"window,omitempty"`
 	Full   bool   `json:"full,omitempty"`
@@ -484,7 +487,7 @@ func visibility(r *gh.Repository) string {
 }
 
 func (c *Connector) resetRepo(st *cursorState) {
-	st.Step, st.Page, st.Window, st.Newest, st.From, st.Listed, st.Seen = "", 1, "", "", "", nil, nil
+	st.Step, st.Page, st.After, st.Window, st.Newest, st.From, st.Listed, st.Seen = "", 1, "", "", "", "", nil, nil
 }
 
 // next moves to the next repository, or ends the run.
@@ -576,7 +579,8 @@ func (c *Connector) skip(st *cursorState, key string, err error) {
 // requests through the issues API.
 func (c *Connector) listIssues(ctx context.Context, st *cursorState, repo runRepo, key string) ([]connector.Event, error) {
 	since := st.Since[key]
-	opts := &gh.IssueListByRepoOptions{State: "all", Direction: "asc", ListOptions: gh.ListOptions{Page: st.Page, PerPage: c.perPage}}
+	opts := &gh.IssueListByRepoOptions{State: "all", Direction: "asc", ListCursorOptions: gh.ListCursorOptions{After: st.After},
+		ListOptions: gh.ListOptions{Page: st.Page, PerPage: c.perPage}}
 	if st.Full {
 		opts.Sort = "created"
 	} else {
@@ -592,7 +596,7 @@ func (c *Connector) listIssues(ctx context.Context, st *cursorState, repo runRep
 		issues, resp, err = c.api.Issues.ListByRepo(ctx, c.owner, repo.Name, opts)
 		return err
 	})
-	if gone(err) || forbidden(err) {
+	if refused(err) {
 		c.skip(st, key, err)
 		return nil, nil
 	}
@@ -625,9 +629,9 @@ func (c *Connector) listIssues(ctx context.Context, st *cursorState, repo runRep
 		st.known(key, is.GetNumber())
 		events = append(events, connector.Upsert{Doc: doc})
 	}
-	if resp.NextPage != 0 {
+	if resp.NextPage != 0 || resp.After != "" {
 		if st.Full {
-			st.Page = resp.NextPage
+			st.Page, st.After = resp.NextPage, resp.After
 			return events, nil
 		}
 		// Read on from the last update time rather than by page number:
@@ -635,9 +639,9 @@ func (c *Connector) listIssues(ctx context.Context, st *cursorState, repo runRep
 		// instead of pushing an unread one back onto a page already read.
 		last := formatTime(issues[len(issues)-1].GetUpdatedAt().Time)
 		if last > st.Window {
-			st.Window, st.Page = last, 1
+			st.Window, st.Page, st.After = last, 1, ""
 		} else {
-			st.Page = resp.NextPage // a page of one second; page on
+			st.Page, st.After = resp.NextPage, resp.After // a page of one second; page on
 		}
 		return events, nil
 	}
@@ -794,7 +798,7 @@ func (c *Connector) listPulls(ctx context.Context, st *cursorState, repo runRepo
 		pulls, resp, err = c.api.PullRequests.List(ctx, c.owner, repo.Name, opts)
 		return err
 	})
-	if gone(err) || forbidden(err) {
+	if refused(err) {
 		c.skip(st, key, err)
 		return nil, nil
 	}
@@ -863,7 +867,7 @@ func (c *Connector) editedComments(ctx context.Context, st *cursorState, repo ru
 		comments, resp, err = c.api.Issues.ListComments(ctx, c.owner, repo.Name, 0, opts)
 		return err
 	})
-	if gone(err) || forbidden(err) {
+	if refused(err) {
 		c.next(st)
 		return nil, nil
 	}
@@ -1288,6 +1292,13 @@ func statusOf(err error) int {
 func gone(err error) bool {
 	s := statusOf(err)
 	return s == http.StatusNotFound || s == http.StatusGone || (s >= 300 && s < 400)
+}
+
+// refused: GitHub will not answer this request, now or tried again, though the
+// token itself is good. One repository's refusal is no reason to stop the run.
+func refused(err error) bool {
+	s := statusOf(err)
+	return s >= 300 && s < 500 && s != http.StatusUnauthorized && s != http.StatusTooManyRequests
 }
 
 func forbidden(err error) bool {

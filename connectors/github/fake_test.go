@@ -75,8 +75,12 @@ type fakeGitHub struct {
 	// failList, when set, answers an issue listing with the status it
 	// returns, if not 0; 429 is a rate limit that resets in an hour.
 	failList func(r *http.Request) int
-	mu       sync.Mutex
-	calls    map[string]int
+	// maxPage, when set, refuses an issue listing's later pages asked for
+	// by number without the cursor its Link headers give, as GitHub does
+	// for a repository with thousands of issues.
+	maxPage int
+	mu      sync.Mutex
+	calls   map[string]int
 }
 
 func newFake(t *testing.T, w func() *world) *fakeGitHub {
@@ -322,6 +326,10 @@ func (f *fakeGitHub) issues(w http.ResponseWriter, r *http.Request, wd *world, r
 	for i, is := range list {
 		out[i] = issueJSON(wd, rp, is)
 	}
+	if n, _ := strconv.Atoi(q.Get("page")); f.maxPage > 0 && n > f.maxPage && q.Get("after") != "page"+q.Get("page") {
+		sendStatus(w, http.StatusUnprocessableEntity, "Pagination with the page parameter is not supported for large datasets, please use cursor based pagination (after/before)")
+		return
+	}
 	f.page(w, r, out)
 }
 
@@ -453,6 +461,9 @@ func (f *fakeGitHub) page(w http.ResponseWriter, r *http.Request, out []any) {
 		u := *r.URL
 		q := u.Query()
 		q.Set("page", strconv.Itoa(page+1))
+		if f.maxPage > 0 && strings.HasSuffix(u.Path, "/issues") {
+			q.Set("after", "page"+strconv.Itoa(page+1))
+		}
 		u.RawQuery = q.Encode()
 		w.Header().Set("Link", fmt.Sprintf(`<http://%s%s>; rel="next"`, r.Host, u.RequestURI()))
 	}

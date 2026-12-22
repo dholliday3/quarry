@@ -58,6 +58,35 @@ func TestXlsxSharedStrings(t *testing.T) {
 	}
 }
 
+// Dates and times come out as such, whichever way their style says so; other
+// numbers, elapsed times among them, stay as they are.
+func TestXlsxDates(t *testing.T) {
+	doc := zipOf(t, map[string]string{
+		"xl/styles.xml": `<styleSheet><numFmts><numFmt numFmtId="164" formatCode="[$-409]mmm\ d&quot; of &quot;yyyy h:mm"/>` +
+			`<numFmt numFmtId="165" formatCode="[h]:mm"/><numFmt numFmtId="166" formatCode="0.0&quot; days&quot;"/></numFmts>` +
+			`<cellStyleXfs><xf numFmtId="14"/></cellStyleXfs><cellXfs><xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="164"/>` +
+			`<xf numFmtId="165"/><xf numFmtId="166"/><xf numFmtId="20"/></cellXfs></styleSheet>`,
+		"xl/worksheets/sheet1.xml": `<worksheet><sheetData><row><c s="0"><v>46357</v></c><c s="1"><v>46357</v></c><c s="2"><v>46357.5625</v></c>` +
+			`<c s="3"><v>1.5</v></c><c s="4"><v>2.5</v></c><c s="5"><v>0.75</v></c></row></sheetData></worksheet>`,
+	})
+	got, err := Extract("book.xlsx", doc)
+	if want := "46357\t2026-12-01\t2026-12-01 13:30\t1.5\t2.5\t18:00"; err != nil || got != want {
+		t.Fatalf("got %q %v, want %q", got, err, want)
+	}
+}
+
+// Numbers read as a sheet shows them, however the program that wrote the file
+// stored them.
+func TestXlsxNumbers(t *testing.T) {
+	for stored, want := range map[string]string{"12000": "12000", "12000.0": "12000", "1.2E7": "12000000", "0.30000000000000004": "0.3",
+		"-2.50": "-2.5", "1e-05": "0.00001", "1E+300": "1E+300", "0012": "0012", "n/a.": "n/a.", "12345678901234567890": "12345678901234567890"} {
+		doc := zipOf(t, map[string]string{"xl/worksheets/sheet1.xml": `<worksheet><sheetData><row><c><v>` + stored + `</v></c></row></sheetData></worksheet>`})
+		if got, err := Extract("book.xlsx", doc); err != nil || got != want {
+			t.Errorf("%s: got %q %v, want %q", stored, got, err, want)
+		}
+	}
+}
+
 func TestUnsupportedAndTooLarge(t *testing.T) {
 	if _, err := Extract("a.exe", nil); err == nil {
 		t.Fatal("exe should be unsupported")

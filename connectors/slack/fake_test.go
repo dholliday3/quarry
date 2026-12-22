@@ -2,6 +2,7 @@ package slack
 
 import (
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"sort"
@@ -32,6 +33,8 @@ type fakeMsg struct {
 	// Edited is when the message was last edited, if it was.
 	Edited  string
 	Replies []fakeMsg
+	// Extra fields of the message, such as blocks and attachments.
+	Extra map[string]any
 }
 
 type world struct {
@@ -124,6 +127,7 @@ func msgJSON(m fakeMsg) map[string]any {
 	if m.Subtype != "" {
 		v["subtype"] = m.Subtype
 	}
+	maps.Copy(v, m.Extra)
 	return v
 }
 

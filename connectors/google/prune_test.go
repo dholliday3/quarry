@@ -3,7 +3,9 @@ package google
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -108,8 +110,10 @@ func TestDrivePruneRemovesFilesOnlyADroppedUserSaw(t *testing.T) {
 // A prune whose listing fails for one user, on a later page or with a 403,
 // removes nothing, not even what the other users' listings show is gone;
 // it is tried again within the hour, not on every run, and then removes it.
+// For a user Drive refuses, trying again so soon would list everything for
+// nothing: that prune is next due after prune_hours.
 func TestDrivePruneFailingForOneUserRemovesNothing(t *testing.T) {
-	for _, code := range []int{http.StatusInternalServerError, http.StatusForbidden} {
+	for code, retry := range map[int]time.Duration{http.StatusInternalServerError: time.Hour, http.StatusForbidden: 24 * time.Hour} {
 		t.Run(http.StatusText(code), func(t *testing.T) {
 			w := driveWorld()
 			fake := newFakeGoogle(t, func() *gWorld { return w })
@@ -131,21 +135,21 @@ func TestDrivePruneFailingForOneUserRemovesNothing(t *testing.T) {
 				t.Fatal("a prune that failed for one user removed a file")
 			}
 			p := readCursor(t, cur)
-			if !p.Prune.Aborted || !strings.Contains(p.Prune.Error, "ben@acme.com") || p.PruneID != "" || p.Prune.Last == d.now().Unix() {
+			if p.Prune.Aborted != (retry == time.Hour) || !strings.Contains(p.Prune.Error, "ben@acme.com") || p.PruneID != "" || p.Prune.Last == d.now().Unix() {
 				t.Errorf("prune state %+v", p)
 			}
 			if status, ok := connector.PruneStatus(cur); !ok || status.Error == "" {
 				t.Errorf("status %+v", status)
 			}
-			// Not again on the next run, half an hour on.
+			// Not again before its time.
 			fake.failFiles = nil
 			before := fake.count("prune ana@acme.com")
-			later(d, 25*time.Hour+30*time.Minute)
+			later(d, 25*time.Hour+retry-time.Minute)
 			_, cur, _ = s.Run(t, d, "drive", cur)
 			if fake.count("prune ana@acme.com") != before || s.Doc("drive", "f-roadmap") == nil {
-				t.Error("a failed prune was tried again before PruneRetry")
+				t.Error("a failed prune was tried again too soon")
 			}
-			later(d, 26*time.Hour+time.Minute)
+			later(d, 25*time.Hour+retry+time.Minute)
 			_, cur, _ = s.Run(t, d, "drive", cur)
 			if s.Doc("drive", "f-roadmap") != nil {
 				t.Error("the prune tried again did not remove the deleted file")
@@ -533,5 +537,126 @@ func TestDrivePruneFailingOnASharedDriveRemovesNothing(t *testing.T) {
 				t.Errorf("prune state %+v", p.Prune)
 			}
 		})
+	}
+}
+
+// Someone Drive can't be read as any more, suspended or refused the API,
+// holds up nobody else: the others' changes are read, and a prune refreshes
+// their files' permissions but removes nothing. A file someone else lost is
+// never opened to that person on the chance that they have it: it goes, and
+// comes back if they do, once they can be read.
+func TestDriveGoesOnWithoutABlockedUser(t *testing.T) {
+	for _, how := range []string{"suspended", "domainPolicy"} {
+		t.Run(how, func(t *testing.T) {
+			w := driveWorld()
+			fake := newFakeGoogle(t, func() *gWorld { return w })
+			users := map[string]any{"users": []string{"ana@acme.com", "ben@acme.com", "eve@acme.com"}}
+			d := fake.drive(t, users)
+			s := conformance.NewSink()
+			_, cur, _ := s.Run(t, d, "drive", "")
+			if how == "suspended" {
+				fake.suspended = func(who string) bool { return who == "ana@acme.com" }
+			} else {
+				fake.refuse = func(who string, _ *http.Request) string {
+					if who == "ana@acme.com" {
+						return "domainPolicy"
+					}
+					return ""
+				}
+			}
+			fake.mu.Lock()
+			// ben deletes a file of his for good, and loses another ana has.
+			w.Files = slices.DeleteFunc(w.Files, func(f *gFile) bool { return f.ID == "f-budget" })
+			w.file("f-pricing").VisibleTo = []string{"ana@acme.com"}
+			w.file("f-board").Perms = []map[string]any{perm("user", "carl@acme.com")}
+			w.Files = append(w.Files, &gFile{ID: "f-plan", Name: "Plan", Mime: "application/vnd.google-apps.document",
+				Owner: "eve@acme.com", Perms: []map[string]any{perm("user", "eve@acme.com")}, Content: []byte("Hire two people")})
+			w.Changes = append(w.Changes, gChange{Seq: 1, FileID: "f-budget"}, gChange{Seq: 1, FileID: "f-pricing"}, gChange{Seq: 1, FileID: "f-plan"})
+			w.Seq = 2
+			fake.mu.Unlock()
+			d = fake.drive(t, users)
+			later(d, 25*time.Hour)
+			_, cur, _ = s.Run(t, d, "drive", cur)
+			if s.Doc("drive", "f-budget") != nil {
+				t.Errorf("ben's deleted file is still indexed: %+v", s.Doc("drive", "f-budget"))
+			}
+			if !canRead(s, "eve@acme.com", "hire two") {
+				t.Error("eve's new file was not indexed")
+			}
+			if got := joined(s.Doc("drive", "f-board").ACL); got != "user:carl@acme.com" {
+				t.Errorf("a permission changed with no change listed: %s", got)
+			}
+			if doc := s.Doc("drive", "f-pricing"); doc != nil {
+				t.Errorf("a file nobody asked can open: %+v", doc)
+			}
+			if s.Doc("drive", "f-roadmap") == nil {
+				t.Error("a prune without ana's listing removed her file")
+			}
+			if p := readCursor(t, cur); !strings.Contains(p.Prune.Error, "ana@acme.com") {
+				t.Errorf("prune error %q does not name her", p.Prune.Error)
+			}
+			if _, err := d.Fetch(context.Background(), "f-pricing"); err == nil || errors.Is(err, connector.ErrGone) {
+				t.Errorf("fetching a file only she may have: %v", err)
+			}
+			fake.suspended, fake.refuse = nil, nil
+			s.Run(t, d, "drive", cur)
+			if s.Doc("drive", "f-pricing") == nil || s.Doc("drive", "f-budget") != nil {
+				t.Error("once ana could be read again, her file did not come back")
+			}
+		})
+	}
+}
+
+// With nobody left to read as, a run fails rather than look healthy, and the
+// next one reads the user list again.
+func TestDriveRunFailsWhenEveryUserIsBlocked(t *testing.T) {
+	w := driveWorld()
+	w.Users = []map[string]any{{"primaryEmail": "ana@acme.com"}, {"primaryEmail": "ben@acme.com"}}
+	fake := newFakeGoogle(t, func() *gWorld { return w })
+	fake.suspended = func(who string) bool { return who != "admin@acme.com" && who != "eve@acme.com" }
+	d := fake.drive(t, map[string]any{"all_users": true, "admin": "admin@acme.com"})
+	s := conformance.NewSink()
+	cur, err := "", error(nil)
+	for range 10 {
+		var b connector.Batch
+		if b, err = d.NextBatch(context.Background(), cur); err != nil || !b.More {
+			break
+		}
+		cur = b.Cursor
+	}
+	if err == nil || !strings.Contains(err.Error(), "ben@acme.com") {
+		t.Fatalf("the run ended with %v", err)
+	}
+	fake.mu.Lock()
+	w.Users = []map[string]any{{"primaryEmail": "eve@acme.com"}}
+	w.file("f-roadmap").Owner = "eve@acme.com"
+	fake.mu.Unlock()
+	s.Run(t, d, "drive", cur)
+	if s.Doc("drive", "f-roadmap") == nil {
+		t.Error("the next run did not read the new user list")
+	}
+}
+
+// A user refused Drive's API midway, in a shared drive's listing, is not
+// taken for crawled: the drive's files are read once they can be again.
+func TestDriveUserBlockedMidCrawlIsCrawledAgain(t *testing.T) {
+	w := sharedDriveWorld()
+	fake := newFakeGoogle(t, func() *gWorld { return w })
+	fake.refuse = func(who string, r *http.Request) string {
+		if who == "ben@acme.com" && r.URL.Query().Get("corpora") == "drive" {
+			return "domainPolicy"
+		}
+		return ""
+	}
+	d := fake.drive(t, map[string]any{"users": []string{"ben@acme.com", "eve@acme.com"}})
+	s := conformance.NewSink()
+	_, cur, _ := s.Run(t, d, "drive", "")
+	if _, ok := readCursor(t, cur).Tokens["ben@acme.com"]; ok || s.Doc("drive", "f-budget") == nil {
+		t.Error("ben counts as crawled, or his own files were not kept")
+	}
+	fake.refuse = nil
+	s.Run(t, d, "drive", cur)
+	if s.Doc("drive", "f-secret") == nil {
+		t.Error("the shared drive's files were never read")
 	}
 }

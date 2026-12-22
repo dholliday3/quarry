@@ -28,7 +28,10 @@
 // threads are removed; channels the bot left are removed whole. A channel
 // whose privacy changed is read again in full, so every thread carries the
 // new ACL; one made private has its threads removed in the directory batch,
-// so none stays readable by the workspace until its own batch.
+// so none stays readable by the workspace until its own batch. A channel
+// the bot can no longer read when its batch comes is passed over, and a run
+// whose directory is more than half an hour old reads it again before going
+// on, so memberships and privacy stay current however long the run takes.
 //
 // Every prune_hours (168 by default; 0 means every run) a channel is also
 // pruned: its history older than the lookback window, back to
@@ -55,6 +58,7 @@
 package slack
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -142,6 +146,10 @@ type workspace struct {
 // workspaceTTL is how long Fetch trusts the workspace it read last.
 const workspaceTTL = 10 * time.Minute
 
+// directoryTTL is how long a run's channel batches trust its directory: two
+// of the server's default sync intervals.
+const directoryTTL = 30 * time.Minute
+
 // New is the slack Factory.
 func New(config json.RawMessage, env connector.Env) (connector.Connector, error) {
 	var cfg Config
@@ -209,6 +217,8 @@ type cursorState struct {
 	Private map[string]bool `json:"private,omitempty"`
 	// Pending channels are still to read in this run.
 	Pending []channel `json:"pending,omitempty"`
+	// Directory is when the directory Pending came from was read (Unix).
+	Directory int64 `json:"directory,omitempty"`
 	// Checked is, per channel, when its last complete listing began (Unix):
 	// a full read or a prune. Its next prune re-reads the threads changed
 	// since.
@@ -279,7 +289,8 @@ var skipSubtypes = map[string]bool{
 	"channel_name": true, "bot_add": true, "bot_remove": true,
 }
 
-// NextBatch reads the directory when a run starts, then one channel per batch.
+// NextBatch reads the directory when a run starts, and again when it is out
+// of date, then one channel per batch.
 func (c *Connector) NextBatch(ctx context.Context, cursor string) (connector.Batch, error) {
 	var st cursorState
 	if cursor != "" {
@@ -306,6 +317,8 @@ func (c *Connector) NextBatch(ctx context.Context, cursor string) (connector.Bat
 	var events []connector.Event
 	var err error
 	switch {
+	case len(st.Pending) > 0 && c.now().Unix()-st.Directory >= int64(directoryTTL/time.Second):
+		events, err = c.directory(ctx, &st)
 	case len(st.Pending) > 0:
 		ch := st.Pending[0]
 		st.Pending = st.Pending[1:]
@@ -436,6 +449,9 @@ func displayName(u slack.User) string {
 	return u.Name
 }
 
+// directory reads people, channels and memberships, and lists the channels
+// to read: every one when a run starts, else those the run has not read yet
+// and those whose privacy changed since it did.
 func (c *Connector) directory(ctx context.Context, st *cursorState) ([]connector.Event, error) {
 	auth, err := c.api.AuthTestContext(ctx)
 	if err != nil {
@@ -483,6 +499,10 @@ func (c *Connector) directory(ctx context.Context, st *cursorState) ([]connector
 	}
 	sort.Slice(channels, func(i, j int) bool { return channels[i].ID < channels[j].ID })
 
+	resumed, owed := len(st.Pending) > 0, map[string]bool{}
+	for _, ch := range st.Pending {
+		owed[ch.ID] = true
+	}
 	st.Pending, st.Pruned, st.PruneFailed = nil, false, nil
 	st.Budget = c.pruneCalls
 	kept := map[string]bool{}
@@ -524,6 +544,9 @@ func (c *Connector) directory(ctx context.Context, st *cursorState) ([]connector
 			// guards anything.
 			events = append(events, connector.Group{Group: ChannelGroup(ch.ID)})
 		}
+		if was, read := st.Private[ch.ID]; resumed && read && was == ch.IsPrivate && !owed[ch.ID] {
+			continue // read earlier in this run
+		}
 		st.Pending = append(st.Pending, channel{ID: ch.ID, Name: ch.Name, Private: ch.IsPrivate})
 	}
 	// Channels no longer read (left, archived, deleted, now private while
@@ -562,10 +585,23 @@ func (c *Connector) directory(ctx context.Context, st *cursorState) ([]connector
 		}
 	}
 	st.Prunes = prunes
+	st.Directory = now
 	return events, nil
 }
 
+// channel reads one channel's window. One the bot can no longer read (it was
+// removed, or the channel archived or deleted, since the directory) is left
+// as it is: the next directory removes it whole.
 func (c *Connector) channel(ctx context.Context, st *cursorState, ch channel) ([]connector.Event, error) {
+	events, err := c.readChannel(ctx, st, ch)
+	if err != nil && gone(err) {
+		c.log.Warn("slack: passing over a channel the bot can no longer read", "channel", ch.ID, "error", err)
+		return nil, nil
+	}
+	return events, err
+}
+
+func (c *Connector) readChannel(ctx context.Context, st *cursorState, ch channel) ([]connector.Event, error) {
 	now := c.now().Unix()
 	floor := now - c.maxHistory*86400
 	oldest := floor
@@ -605,6 +641,9 @@ func (c *Connector) channel(ctx context.Context, st *cursorState, ch channel) ([
 		thread := []slack.Message{m}
 		if m.ReplyCount > 0 {
 			replies, err := c.replies(ctx, ch.ID, m.Timestamp)
+			if threadGone(err) {
+				continue // deleted since the history page: not kept below
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -741,8 +780,8 @@ func (c *Connector) pruneStep(ctx context.Context, st *cursorState) ([]connector
 		}
 		listing := connector.NewListing(from, ch.ID+"/"+task.Upper)
 		for _, m := range messages {
-			if !isRoot(m) {
-				continue
+			if !isRoot(m) || (m.ReplyCount == 0 && messageText(m, st.Names) == "") {
+				continue // nothing to index, as in a channel's read
 			}
 			listing.Add(ch.ID + "/" + m.Timestamp)
 			if !changedSince(m, task.Since) {
@@ -897,29 +936,34 @@ func (c *Connector) replies(ctx context.Context, channelID, ts string) ([]slack.
 // document builds a thread's document; ok is false when nothing in it is
 // worth indexing. last is the newest message time in the thread.
 func (c *Connector) document(ch channel, st *cursorState, thread []slack.Message) (doc connector.Document, last string, ok bool) {
-	var msgs []slack.Message
-	for _, r := range thread {
-		if !skipSubtypes[r.SubType] {
-			msgs = append(msgs, r)
-		}
-	}
-	if len(msgs) == 0 {
-		return connector.Document{}, "", false
-	}
-	root, first := thread[0], msgs[0]
-	lines := make([]string, len(msgs))
+	root := thread[0]
 	last = root.Timestamp
-	for i, r := range msgs {
-		who, ok := st.Names[r.User]
-		if !ok || r.User == "" {
+	var lines []string
+	var author, first string // who wrote the first message with text, and it
+	for _, m := range thread {
+		if skipSubtypes[m.SubType] {
+			continue
+		}
+		if tsLess(last, m.Timestamp) {
+			last = m.Timestamp
+		}
+		text := messageText(m, st.Names)
+		if text == "" {
+			continue
+		}
+		who := sender(m, st.Names)
+		if len(lines) == 0 {
+			author, first = who, text
+		}
+		if who == "" {
 			who = "someone"
 		}
-		lines[i] = who + ": " + render(r.Text, st.Names)
-		if tsLess(last, r.Timestamp) {
-			last = r.Timestamp
-		}
+		lines = append(lines, who+": "+text)
 	}
-	summary := []rune(render(first.Text, st.Names))
+	if len(lines) == 0 {
+		return connector.Document{}, "", false
+	}
+	summary := []rune(first)
 	if len(summary) > 80 {
 		summary = summary[:80]
 	}
@@ -933,7 +977,7 @@ func (c *Connector) document(ch channel, st *cursorState, thread []slack.Message
 		Title:      strings.TrimSpace("#" + ch.Name + ": " + strings.TrimSpace(string(summary))),
 		Text:       strings.Join(lines, "\n"),
 		URL:        permalink(st.TeamURL, ch.ID, root.Timestamp),
-		Author:     st.Names[first.User],
+		Author:     author,
 		UpdatedAt:  updated,
 		ACL:        tokens,
 	}, last, true
@@ -1013,17 +1057,100 @@ func gone(err error) bool {
 		return false
 	}
 	switch e.Err {
-	case "channel_not_found", "thread_not_found", "message_not_found", "not_in_channel", "is_archived":
+	case "channel_not_found", "not_in_channel", "is_archived":
 		return true
 	}
-	return false
+	return threadGone(err)
+}
+
+// threadGone reports Slack errors that mean one thread is not there, though
+// its channel is.
+func threadGone(err error) bool {
+	var e slack.SlackErrorResponse
+	return errors.As(err, &e) && (e.Err == "thread_not_found" || e.Err == "message_not_found")
 }
 
 func isRoot(m slack.Message) bool {
 	return !skipSubtypes[m.SubType] && (m.ThreadTimestamp == "" || m.ThreadTimestamp == m.Timestamp)
 }
 
-// render turns <@U123> into @Name and <url|label> into "label (url)".
+// sender names who sent a message: a person, or the app or bot as it signs
+// itself; "" when nothing says.
+func sender(m slack.Message, names map[string]string) string {
+	switch {
+	case names[m.User] != "":
+		return names[m.User]
+	case m.Username != "":
+		return m.Username
+	case m.BotProfile != nil:
+		return m.BotProfile.Name
+	}
+	return ""
+}
+
+// messageText is a message as text. Many apps leave the text itself empty
+// and send blocks or attachments, and a shared file may come with none:
+// those are read instead.
+func messageText(m slack.Message, names map[string]string) string {
+	if text := strings.TrimSpace(render(m.Text, names)); text != "" {
+		return text
+	}
+	var parts []string
+	add := func(texts ...string) {
+		for _, t := range texts {
+			if t = strings.TrimSpace(render(t, names)); t != "" {
+				parts = append(parts, t)
+			}
+		}
+	}
+	add(blockTexts(m.Blocks)...)
+	for _, a := range m.Attachments {
+		if a.IsShare || a.IsMsgUnfurl {
+			continue // another message, maybe of a channel its readers can't open
+		}
+		n := len(parts)
+		add(a.Pretext, a.Title, a.Text)
+		for _, f := range a.Fields {
+			add(strings.TrimSpace(f.Title + " " + f.Value))
+		}
+		add(blockTexts(a.Blocks)...)
+		if len(parts) == n {
+			add(a.Fallback)
+		}
+	}
+	for _, f := range m.Files {
+		add(cmp.Or(f.Title, f.Name))
+	}
+	return strings.Join(parts, "\n")
+}
+
+// blockTexts are the texts of a layout's headers and sections.
+func blockTexts(blocks slack.Blocks) []string {
+	var out []string
+	text := func(objects ...*slack.TextBlockObject) {
+		for _, o := range objects {
+			if o != nil {
+				out = append(out, o.Text)
+			}
+		}
+	}
+	for _, b := range blocks.BlockSet {
+		switch b := b.(type) {
+		case *slack.HeaderBlock:
+			text(b.Text)
+		case *slack.SectionBlock:
+			text(b.Text)
+			text(b.Fields...)
+		}
+	}
+	return out
+}
+
+// unescape undoes the three characters Slack escapes in message text.
+var unescape = strings.NewReplacer("&amp;", "&", "&lt;", "<", "&gt;", ">").Replace
+
+// render turns <@U123> into @Name and <url|label> into "label (url)", and
+// undoes Slack's escapes.
 func render(text string, names map[string]string) string {
 	var b strings.Builder
 	rest := text
@@ -1032,10 +1159,10 @@ func render(text string, names map[string]string) string {
 		if start < 0 {
 			break
 		}
-		b.WriteString(rest[:start])
+		b.WriteString(unescape(rest[:start]))
 		end := strings.IndexByte(rest[start:], '>')
 		if end < 0 {
-			b.WriteString(rest[start:])
+			b.WriteString(unescape(rest[start:]))
 			return b.String()
 		}
 		inner := rest[start+1 : start+end]
@@ -1050,13 +1177,13 @@ func render(text string, names map[string]string) string {
 			}
 		case strings.Contains(inner, "|"):
 			url, label, _ := strings.Cut(inner, "|")
-			b.WriteString(label + " (" + url + ")")
+			b.WriteString(unescape(label + " (" + url + ")"))
 		default:
-			b.WriteString(inner)
+			b.WriteString(unescape(inner))
 		}
 		rest = rest[start+end+1:]
 	}
-	b.WriteString(rest)
+	b.WriteString(unescape(rest))
 	return b.String()
 }
 

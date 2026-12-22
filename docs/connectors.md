@@ -163,6 +163,8 @@ disk), applying events in memory exactly as the engine does:
 4. A document is shared with someone else instead.
 5. The team's membership changes.
 6. A document is deleted.
+7. One part of the source (a channel, a repository, a user) starts failing
+   for good, while other documents, permissions and the team keep changing.
 
 After each step it checks that the people who can see each document are
 exactly the people the source system lets open it. It also checks that every
@@ -170,6 +172,9 @@ event is well formed and every ACL token normalized, that replaying a batch
 from the previous cursor (as after a crash) changes nothing, that a fresh full
 run ends in the same state as the incremental runs, and that `Fetch`, when
 implemented, matches what sync indexed and reports deletions as `ErrGone`.
+In the last step, the failing part keeps what was indexed of it and everything
+else must still follow the source within three runs, failed ones included; set
+`Case.Break` to say how your source fails.
 
 `Case.Start` serves the shared `Model` in your system's own terms and returns
 your connectors; the fake is a precise statement of how your connector maps
@@ -209,6 +214,26 @@ read.
 - A symlink to a file is read as its target, and followed only when the target is inside the folder, not hidden, a kind Quarry reads, and in a folder with the same ACL as the link's own. A link across ACLs is skipped (its target is indexed in its own right), so a link can neither publish a private file nor show its own name to the readers of another folder.
 - Each run reads only files whose size, modification time or ACL changed, and ends by removing files that are gone. A large folder is read over several batches from one walk; each batch reads the `.quarry-acl` files again, so one changed mid-run applies to the files sent after it.
 
+### Slack
+
+```json
+{"token": "env:QUARRY_SOURCE_SLACK_TOKEN", "include_private": false, "channels": ["general"]}
+```
+
+- `token` is a bot token with `channels:read`, `channels:history`, `users:read` and `users:read.email`, and for `include_private` also `groups:read` and `groups:history`. Quarry reads the channels the bot is in; `channels` limits it to those names or ids.
+- Each thread is a document. When a message has no text of its own, as many apps' alerts don't, its headers, sections, attachments and file names are indexed instead. A message with nothing to read makes no document, and a preview of a message from elsewhere is left out: its channel may not be open to the same people.
+
+### Google Drive
+
+```json
+{"service_account": "env:QUARRY_SOURCE_DRIVE_KEY", "users": ["ana@acme.com"]}
+```
+
+- The service account acts for each user in `users`, or for everyone in the domain with `"all_users": true` and `admin`, the account the user list is read as. It needs domain-wide delegation with the `drive.readonly` scope, and `admin.directory.user.readonly` for `all_users`.
+- Docs, Sheets and Slides are exported and indexed as text, every tab of a Sheet included (only the first when the whole is too large to export); PDF, Office and text files are read as [files](#the-model) are. Anything else, and an export over [Google's size limit](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/export), is found by its title.
+- Rate limits are waited out, whether Google answers 429 or, as it mostly does, 403 with `rateLimitExceeded` or `userRateLimitExceeded`. One that lasts past about two minutes, or a daily limit, fails the run, and the next run resumes; no file is taken for deleted or indexed without its text because of one.
+- A user Drive can't be read as (suspended or deleted while still in `users`, or refused the API by their domain, a 403) is passed over with a warning in the log, and everyone else still syncs. Until they are taken out of `users` or can be read again, prunes refresh permissions but remove nothing, and `last_prune_error` names them. When nobody can be read, the run fails.
+
 ### GitHub
 
 ```json
@@ -222,7 +247,8 @@ read.
 - The token needs read access to issues, pull requests and metadata (classic: `repo`). GitHub lists a repository's collaborators only to someone with push access, so the token's account needs that on private repositories; without it a private repository is indexed but nobody can see it, and the run logs a warning. For internal repositories it also needs to read the organization's members.
 - Each run reads what changed since the last one, by update time, then re-reads issues whose comments were edited. Every `prune_hours` (6 by default, 0 for every run; `reconcile_hours` is its older name and still works) a run lists every issue so that deleted ones are removed; an issue it indexed before but no longer lists is read directly first, so a listing that shifted while it was paged can't remove a live issue. A repository whose visibility changes is read again in full, and if its audience narrowed its documents are hidden until then.
 - A repository with issues turned off has its pull requests read through the pull requests API.
-- A repository whose issues the token can't list is skipped with a warning and keeps what was indexed; the rest of the run goes on.
+- A repository whose issues GitHub won't list (the token can't read them, or any other refusal but a bad token or a rate limit) is skipped with a warning and keeps what was indexed; the rest of the run goes on.
+- Issue lists are read by the cursor GitHub gives with each page, as it refuses the later pages of a long list (thousands of issues) by page number.
 - Profile lookups are cached for a day and capped at 1,000 per run, so a large organization's people are matched over its first few runs.
 - Known gaps: a deleted comment stays in its issue's document until the issue next changes, and with Enterprise Managed Users, guest collaborators listed as organization members can see internal repositories here though GitHub hides them.
 - Rate limits are waited out, up to 15 minutes; a longer wait fails the run and the next run resumes.
@@ -329,8 +355,12 @@ Per connector:
 
   A channel the bot was removed from is acted on by the run's directory
   listing, which removes its threads whole: the bot can no longer read it,
-  which Onyx also treats as gone. A failed read (including `not_in_channel`
-  mid-run) never removes anything. The first prune of each channel after
+  which Onyx also treats as gone. A failed read never removes anything: a
+  channel the bot loses mid-run is passed over, and the next directory
+  removes it. A run whose directory is over 30 minutes old (a long first
+  sync, or one taken up after a failure) reads it again, then goes on with
+  the channels it had left, so memberships and privacy never wait for the
+  run to end. The first prune of each channel after
   upgrading reads again every old thread that has replies, since when each
   was last read is not known.
 - **Google Drive.** After a run's crawls and Changes, a due prune lists
@@ -351,11 +381,17 @@ Per connector:
   listing has ended, `Retain` keeps the union of what they listed. A
   failure anywhere (a page, a user's `drives.list`, a shared drive's
   listing) removes nothing, since a file only that scope holds would look
-  deleted; the prune is tried again within the hour. The union is kept in
-  memory, not in the cursor, so a prune runs to its end within one run,
-  holding the source's Changes until it ends, and a prune interrupted by a
-  restart starts over ([settings](settings.md#connectors) says what it
-  costs). A new source, or one whose config changed, prunes right after
+  deleted; the prune is tried again within the hour. A user Drive refuses
+  (a 403, or no token) is passed over instead, so the others' permissions
+  are still refreshed; that prune removes nothing either, and the next is
+  due after `prune_hours`. A file someone lost, that nobody else
+  read can open, is removed though such a user might still have it: Quarry
+  can't tell, and won't show it to them on a guess. Once they can be read
+  again they are crawled from the start, which brings back what they have.
+  The union is kept in memory, not in the cursor, so a prune runs to its
+  end within one run, holding the source's Changes until it ends, and a
+  prune interrupted by a restart starts over
+  ([settings](settings.md#connectors) says what it costs). A new source, or one whose config changed, prunes right after
   its first crawl, so files only a user no longer listed could see go at
   once. A shared drive is listed as one member, so a folder with limited
   access that this member cannot open, but another crawled member can,
