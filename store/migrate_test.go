@@ -107,3 +107,40 @@ func TestAMigrationThatWaitsGivesWay(t *testing.T) {
 		t.Fatalf("the index is missing: %v", err)
 	}
 }
+
+// A transaction that has one table and asks for another the migration took
+// first is a deadlock, which Postgres breaks by ending the migration. The
+// start tries again rather than failing.
+func TestAMigrationSurvivesADeadlock(t *testing.T) {
+	defer store.SetLockWait(5*time.Second, 100*time.Millisecond)()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	url, st, _, busy := serving(t, `ALTER TABLE documents DROP COLUMN version_hash; ALTER TABLE passages DROP COLUMN author`)
+	if err := busy.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := st.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `LOCK TABLE passages IN ACCESS SHARE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	opened := make(chan error, 1)
+	go func() { opened <- openAt(ctx, url) }()
+	for waiting := false; !waiting; time.Sleep(10 * time.Millisecond) {
+		if err := st.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_locks WHERE relation = 'passages'::regclass AND NOT granted)`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := tx.Exec(ctx, `LOCK TABLE documents IN ACCESS SHARE MODE`); err != nil {
+		t.Fatalf("the running server's transaction: %v", err)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-opened; err != nil {
+		t.Fatalf("the start: %v", err)
+	}
+}

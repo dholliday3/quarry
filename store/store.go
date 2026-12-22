@@ -87,8 +87,10 @@ func Open(ctx context.Context, url string, maxConns int32) (*Store, error) {
 
 func (s *Store) Close() { s.Pool.Close() }
 
-// A migration that cannot lock a table within lockWait is undone, and
-// tried again after lockPause, in which the queries queued behind it run.
+// A migration that cannot lock a table within lockWait, or that Postgres
+// ends to break a deadlock with a running server's transaction, is undone,
+// and tried again after lockPause, in which the queries queued behind it
+// run.
 // Variables for tests.
 var (
 	lockWait  = 2 * time.Second
@@ -99,7 +101,7 @@ func migrate(ctx context.Context, conn *pgx.Conn) error {
 	for {
 		err := pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error { return migrateIn(ctx, tx) })
 		var pe *pgconn.PgError
-		if !errors.As(err, &pe) || pe.Code != "55P03" {
+		if !errors.As(err, &pe) || (pe.Code != "55P03" && !IsConflict(err)) {
 			return err
 		}
 		select {
