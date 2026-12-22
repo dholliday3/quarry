@@ -63,7 +63,7 @@ func Open(ctx context.Context, pool *pgxpool.Pool, requireBM25 bool) (*Index, er
 			} else if err != nil && err != pgx.ErrNoRows {
 				return err
 			}
-			if _, err := tx.Exec(ctx, `CREATE INDEX IF NOT EXISTS passages_bm25 ON passages USING bm25 (
+			if err := createIndex(ctx, tx, "passages_bm25", `CREATE INDEX passages_bm25 ON passages USING bm25 (
 				id,
 				(text::pdb.simple('stemmer=english')),
 				(tenant_id::pdb.literal),
@@ -82,7 +82,7 @@ func Open(ctx context.Context, pool *pgxpool.Pool, requireBM25 bool) (*Index, er
 		} else if requireBM25 {
 			return fmt.Errorf("pg_search is not installed on this Postgres; use the paradedb/paradedb image or set QUARRY_SEARCH_REQUIRE_BM25=false")
 		} else {
-			if _, err := tx.Exec(ctx, `CREATE INDEX IF NOT EXISTS passages_fts ON passages
+			if err := createIndex(ctx, tx, "passages_fts", `CREATE INDEX passages_fts ON passages
 				USING gin (to_tsvector('english', title || ' ' || text))`); err != nil {
 				return err
 			}
@@ -99,7 +99,7 @@ func Open(ctx context.Context, pool *pgxpool.Pool, requireBM25 bool) (*Index, er
 		// Lets the planner see how few passages a narrow permission set
 		// covers and search those exactly: a filtered HNSW walk loses
 		// results when few passages pass the filter.
-		if _, err := tx.Exec(ctx, `CREATE INDEX IF NOT EXISTS passages_acl ON passages USING gin (acl)`); err != nil {
+		if err := createIndex(ctx, tx, "passages_acl", `CREATE INDEX passages_acl ON passages USING gin (acl)`); err != nil {
 			return err
 		}
 		var version string
@@ -154,6 +154,20 @@ func Open(ctx context.Context, pool *pgxpool.Pool, requireBM25 bool) (*Index, er
 	return ix, err
 }
 
+// createIndex runs create unless passages has the index. CREATE INDEX IF NOT
+// EXISTS would lock the table against writes before it looked, so a start
+// would wait for every write under way, and hold up those behind it.
+func createIndex(ctx context.Context, tx pgx.Tx, name, create string) error {
+	var there bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_indexes
+		WHERE schemaname = current_schema() AND tablename = 'passages' AND indexname = $1)`, name).Scan(&there)
+	if err != nil || there {
+		return err
+	}
+	_, err = tx.Exec(ctx, create)
+	return err
+}
+
 func versionAtLeast(v string, major, minor int) bool {
 	var a, b int
 	fmt.Sscanf(v, "%d.%d", &a, &b)
@@ -181,9 +195,8 @@ func createVectorIndex(ctx context.Context, tx pgx.Tx, dims int, halfvec bool) e
 	if dims > maxHalfvecDims || (dims > maxVectorDims && !halfvec) {
 		return nil // searched exactly
 	}
-	_, err := tx.Exec(ctx, fmt.Sprintf(`CREATE INDEX IF NOT EXISTS passages_hnsw_%[1]d ON passages
+	return createIndex(ctx, tx, fmt.Sprintf("passages_hnsw_%d", dims), fmt.Sprintf(`CREATE INDEX passages_hnsw_%[1]d ON passages
 		USING hnsw ((embedding::%[2]s(%[1]d)) %[2]s_cosine_ops) WHERE dims = %[1]d`, dims, vectorType(dims, halfvec)))
-	return err
 }
 
 // EnsureDims creates the vector index for a new embedding size.

@@ -87,17 +87,47 @@ func Open(ctx context.Context, url string, maxConns int32) (*Store, error) {
 
 func (s *Store) Close() { s.Pool.Close() }
 
+// A migration that cannot lock a table within lockWait is undone, and
+// tried again after lockPause, in which the queries queued behind it run.
+// Variables for tests.
+var (
+	lockWait  = 2 * time.Second
+	lockPause = 5 * time.Second
+)
+
 func migrate(ctx context.Context, conn *pgx.Conn) error {
-	return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error { return migrateIn(ctx, tx) })
+	for {
+		err := pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error { return migrateIn(ctx, tx) })
+		var pe *pgconn.PgError
+		if !errors.As(err, &pe) || pe.Code != "55P03" {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(lockPause):
+		}
+	}
 }
 
 // migrateIn brings the schema up to date in tx. Other servers may be
-// writing meanwhile: it holds the migration lock, not the tables.
+// serving meanwhile: with nothing to change it holds the migration lock,
+// not the tables. A change waits lockWait at most for each table's lock,
+// since every query that comes after it for that table waits too.
 func migrateIn(ctx context.Context, tx pgx.Tx) error {
 	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", migrationLock); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(ctx, fmt.Sprintf(`SET LOCAL lock_timeout = %d`, lockWait.Milliseconds())); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(ctx, schema); err != nil {
+		return fmt.Errorf("migrate: %w", err)
+	}
+	if err := addMissing(ctx, tx); err != nil {
+		return fmt.Errorf("migrate: %w", err)
+	}
+	if _, err := tx.Exec(ctx, afterSchema); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
 	return checkLog(ctx, tx)
@@ -140,6 +170,95 @@ func notFound(err error) error {
 
 func now() time.Time { return time.Now().UTC() }
 
+// columns are those added to a table after it was first released.
+var columns = []struct{ table, name, def string }{
+	// Source ids a service or user token is limited to; empty means all.
+	{"tokens", "sources", "text[] NOT NULL DEFAULT '{}'"},
+	{"sources", "content_mode", "text NOT NULL DEFAULT 'full'"},
+	// Failed runs since the last good one, and when the last of them ended.
+	{"sources", "failures", "int NOT NULL DEFAULT 0"},
+	{"sources", "failed_at", "timestamptz"},
+	// What readers see of a document, digested (model.Document.VersionHash);
+	// empty until a document is next written after this column was added.
+	{"documents", "version_hash", "text NOT NULL DEFAULT ''"},
+	// Each passage carries its document's update time and author, so search
+	// can filter on them in the index. BackfillPassageMeta fills older rows
+	// in small batches after start, outside this migration's lock.
+	{"passages", "updated_at", "bigint NOT NULL DEFAULT 0"},
+	{"passages", "author", "text NOT NULL DEFAULT ''"},
+}
+
+var indexes = []struct{ name, table, def string }{
+	{"documents_source", "documents", "(source_id, external_id)"},
+	// Finds the documents a person may read by their ACL tokens, so the
+	// check of which sources a person can read in need not walk a source
+	// whose documents they cannot read, document by document.
+	{"documents_acl", "documents", "USING gin (acl)"},
+	// Finds documents by url for lookups; most documents have one. A hash
+	// index, because a url has no length limit and a btree entry does (about
+	// 2.7 KB): one long url would fail its document's write, and this
+	// index's creation on a database already holding one. The lookup checks
+	// the tenant and the url itself on the rows it finds.
+	{"documents_url_hash", "documents", "USING hash (url) WHERE url <> ''"},
+	{"passages_document", "passages", "(document_id)"},
+	{"sync_runs_source", "sync_runs", "(source_id, finished_at DESC)"},
+	{"search_log_at", "search_log", "(tenant_id, at DESC)"},
+	{"group_members_group", "group_members", "(source_id, grp)"},
+	{"document_changes_tenant", "document_changes", "(tenant_id, xid, seq)"},
+	{"document_changes_at", "document_changes", "(changed_at)"},
+	// When a document last changed under a uri, for a read's answer: the max
+	// changed_at under one (document_id, uri) is the last entry of its
+	// range. The uri is indexed by its hash, which a read checks along with
+	// the uri itself, since a uri has no length limit and a btree entry does
+	// (about 2.7 KB). It replaces an index on (document_id, changed_at),
+	// which left the read to visit every entry of the document under any uri.
+	{"document_changes_document_uri", "document_changes", "(document_id, hashtextextended(uri, 0), changed_at)"},
+}
+
+// addMissing adds the columns and indexes the database lacks, asking the
+// catalog first.
+func addMissing(ctx context.Context, tx pgx.Tx) error {
+	for _, c := range columns {
+		var there bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_attribute
+			WHERE attrelid = to_regclass($1) AND attname = $2 AND NOT attisdropped)`, c.table, c.name).Scan(&there); err != nil {
+			return err
+		}
+		if there {
+			continue
+		}
+		if _, err := tx.Exec(ctx, fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, c.table, c.name, c.def)); err != nil {
+			return err
+		}
+	}
+	// Every table is locked before the first index is built, so a long build
+	// is not thrown away for want of the next lock.
+	var build, tables []string
+	for _, ix := range indexes {
+		var there bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_index JOIN pg_class c ON c.oid = indexrelid
+			WHERE indrelid = to_regclass($1) AND c.relname = $2)`, ix.table, ix.name).Scan(&there); err != nil {
+			return err
+		}
+		if !there {
+			build = append(build, fmt.Sprintf(`CREATE INDEX %s ON %s %s`, ix.name, ix.table, ix.def))
+			tables = append(tables, ix.table)
+		}
+	}
+	if len(build) == 0 {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `LOCK TABLE `+strings.Join(tables, ", ")+` IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, strings.Join(build, "; "))
+	return err
+}
+
+// schema makes the tables and functions. Nothing in it locks a table that
+// is already as it should be. ALTER TABLE ... ADD COLUMN IF NOT EXISTS and
+// CREATE INDEX IF NOT EXISTS do lock it, even with nothing to add, so
+// columns and indexes added to a released table go in the lists below.
 const schema = `
 CREATE EXTENSION IF NOT EXISTS vector;
 
@@ -160,9 +279,6 @@ CREATE TABLE IF NOT EXISTS tokens (
 	revoked_at timestamptz
 );
 
--- Source ids a service or user token is limited to; empty means all.
-ALTER TABLE tokens ADD COLUMN IF NOT EXISTS sources text[] NOT NULL DEFAULT '{}';
-
 CREATE TABLE IF NOT EXISTS sources (
 	id                text PRIMARY KEY,
 	tenant_id         text NOT NULL REFERENCES tenants ON DELETE CASCADE,
@@ -179,11 +295,6 @@ CREATE TABLE IF NOT EXISTS sources (
 	UNIQUE (tenant_id, name)
 );
 
-ALTER TABLE sources ADD COLUMN IF NOT EXISTS content_mode text NOT NULL DEFAULT 'full';
--- Failed runs since the last good one, and when the last of them ended.
-ALTER TABLE sources ADD COLUMN IF NOT EXISTS failures int NOT NULL DEFAULT 0;
-ALTER TABLE sources ADD COLUMN IF NOT EXISTS failed_at timestamptz;
-
 CREATE TABLE IF NOT EXISTS documents (
 	id           text PRIMARY KEY,
 	tenant_id    text NOT NULL REFERENCES tenants ON DELETE CASCADE,
@@ -198,14 +309,6 @@ CREATE TABLE IF NOT EXISTS documents (
 	body         text NOT NULL DEFAULT '',
 	indexed_at   timestamptz NOT NULL DEFAULT now()
 );
-CREATE INDEX IF NOT EXISTS documents_source ON documents (source_id, external_id);
--- Finds the documents a person may read by their ACL tokens, so the check
--- of which sources a person can read in need not walk a source whose
--- documents they cannot read, document by document.
-CREATE INDEX IF NOT EXISTS documents_acl ON documents USING gin (acl);
--- What readers see of a document, digested (model.Document.VersionHash);
--- empty until a document is next written after this column was added.
-ALTER TABLE documents ADD COLUMN IF NOT EXISTS version_hash text NOT NULL DEFAULT '';
 
 -- Passages carry the document's tenant, source, title and ACL so a search
 -- index can filter without joins.
@@ -222,12 +325,6 @@ CREATE TABLE IF NOT EXISTS passages (
 	dims        int NOT NULL DEFAULT 0,
 	embedding   vector
 );
-CREATE INDEX IF NOT EXISTS passages_document ON passages (document_id);
--- Each passage carries its document's update time and author, so search can
--- filter on them in the index. Added later: BackfillPassageMeta fills older
--- rows in small batches after start, outside this migration's lock.
-ALTER TABLE passages ADD COLUMN IF NOT EXISTS updated_at bigint NOT NULL DEFAULT 0;
-ALTER TABLE passages ADD COLUMN IF NOT EXISTS author text NOT NULL DEFAULT '';
 
 -- Settings Quarry keeps for itself, such as which upgrades have run.
 CREATE TABLE IF NOT EXISTS quarry_meta (
@@ -249,7 +346,6 @@ CREATE TABLE IF NOT EXISTS sync_runs (
 	deleted     int NOT NULL DEFAULT 0,
 	failed      int NOT NULL DEFAULT 0
 );
-CREATE INDEX IF NOT EXISTS sync_runs_source ON sync_runs (source_id, finished_at DESC);
 
 -- Searches, kept for QUARRY_SEARCH_LOG_DAYS when the log is on.
 CREATE TABLE IF NOT EXISTS search_log (
@@ -265,7 +361,6 @@ CREATE TABLE IF NOT EXISTS search_log (
 	results   int NOT NULL DEFAULT 0,
 	took_ms   bigint NOT NULL DEFAULT 0
 );
-CREATE INDEX IF NOT EXISTS search_log_at ON search_log (tenant_id, at DESC);
 
 CREATE TABLE IF NOT EXISTS group_members (
 	tenant_id text NOT NULL REFERENCES tenants ON DELETE CASCADE,
@@ -274,7 +369,6 @@ CREATE TABLE IF NOT EXISTS group_members (
 	email     text NOT NULL,
 	PRIMARY KEY (tenant_id, email, grp, source_id)
 );
-CREATE INDEX IF NOT EXISTS group_members_group ON group_members (source_id, grp);
 
 CREATE TABLE IF NOT EXISTS people (
 	tenant_id text NOT NULL REFERENCES tenants ON DELETE CASCADE,
@@ -298,13 +392,8 @@ CREATE TABLE IF NOT EXISTS partitions (
 	PRIMARY KEY (tenant_id, partition)
 );
 
--- Finds documents by url for lookups; most documents have one. A hash
--- index, because a url has no length limit and a btree entry does (about
--- 2.7 KB): one long url would fail its document's write, and this index's
--- creation on a database already holding one. The lookup checks the
--- tenant and the url itself on the rows it finds.
+-- Replaced by documents_url_hash.
 DROP INDEX IF EXISTS documents_url;
-CREATE INDEX IF NOT EXISTS documents_url_hash ON documents USING hash (url) WHERE url <> '';
 
 -- The change log: an entry for every document written, whose ACL changed,
 -- or removed, kept for QUARRY_CHANGES_KEEP_DAYS. An entry says only that
@@ -336,16 +425,8 @@ CREATE TABLE IF NOT EXISTS document_changes (
 	uri         text NOT NULL,
 	changed_at  bigint NOT NULL
 );
-CREATE INDEX IF NOT EXISTS document_changes_tenant ON document_changes (tenant_id, xid, seq);
-CREATE INDEX IF NOT EXISTS document_changes_at ON document_changes (changed_at);
--- When a document last changed under a uri, for a read's answer: the max
--- changed_at under one (document_id, uri) is the last entry of its range.
--- The uri is indexed by its hash, which a read checks along with the uri
--- itself, since a uri has no length limit and a btree entry does (about
--- 2.7 KB). It replaces an index on (document_id, changed_at), which left
--- the read to visit every entry of the document under any uri.
+-- Replaced by document_changes_document_uri.
 DROP INDEX IF EXISTS document_changes_document;
-CREATE INDEX IF NOT EXISTS document_changes_document_uri ON document_changes (document_id, hashtextextended(uri, 0), changed_at);
 
 -- Each tenant's highest entry pruned (see Store.PruneChanges).
 CREATE TABLE IF NOT EXISTS document_changes_pruned (
@@ -408,6 +489,10 @@ BEGIN
 END
 $fn$;
 
+`
+
+// afterSchema runs once every table, column and index is there.
+const afterSchema = `
 -- Created once; the function above is replaced in place on later starts,
 -- which takes no lock on documents.
 DO $do$
