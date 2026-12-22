@@ -71,6 +71,7 @@ func Run(t *testing.T, f Factory) {
 		{"ContentModeIsKept", contentModeIsKept},
 		{"FailedSourcesBackOff", failedSourcesBackOff},
 		{"CrashedRunIsDue", crashedRunIsDue},
+		{"StoppedRunIsDueWithoutAFailure", stoppedRunIsDue},
 		{"ConcurrentSearchAndWrites", concurrentSearchAndWrites},
 		{"UpgradeYieldsToConcurrentChanges", upgradeYields},
 		{"ZeroMinSimilarityDropsOppositeMatches", zeroMinSimilarity},
@@ -1144,6 +1145,38 @@ func crashedRunIsDue(t *testing.T, e *engine.Engine) {
 	time.Sleep(100 * time.Millisecond)
 	if srcs, err := e.Store.DueSources(ctx, time.Hour); err != nil || len(srcs) != 1 {
 		t.Fatalf("due after the crashed run's lease lapsed: %v %v", srcs, err)
+	}
+}
+
+// A run its server stopped keeps the source's last result, is due again,
+// and is over: it can write nothing more.
+func stoppedRunIsDue(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src, err := e.Store.CreateSource(ctx, model.Source{TenantID: Tenant, Kind: "files", Name: "f"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stop := range []bool{false, true} {
+		f, _, err := e.Store.BeginSync(ctx, src.ID, "a", time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !stop {
+			err = e.Store.EndSync(ctx, f, nil)
+		} else if err = e.Store.StopSync(ctx, f); err == nil {
+			if err := e.Store.SaveCursor(ctx, f, "x"); !errors.Is(err, store.ErrFenced) {
+				t.Errorf("the stopped run saved its cursor: %v", err)
+			}
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := e.Store.GetSource(ctx, Tenant, src.ID); err != nil || got.LastError != "" || got.LastSyncAt == nil || got.Syncing {
+		t.Errorf("after the stop: %+v %v", got, err)
+	}
+	if due, err := e.Store.DueSources(ctx, time.Hour); err != nil || len(due) != 1 {
+		t.Errorf("due: %v %v", due, err)
 	}
 }
 

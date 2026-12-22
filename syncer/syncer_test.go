@@ -240,11 +240,13 @@ func (b blocked) NextBatch(ctx context.Context, _ string) (connector.Batch, erro
 // slowEnd releases leases slowly, as a busy database would.
 type slowEnd struct{ *store.Store }
 
-func (s slowEnd) EndSync(ctx context.Context, f store.Fence, runErr error) error {
+func (s slowEnd) StopSync(ctx context.Context, f store.Fence) error {
 	time.Sleep(200 * time.Millisecond)
-	return s.Store.EndSync(ctx, f, runErr)
+	return s.Store.StopSync(ctx, f)
 }
 
+// A shutdown is not the source's failure: its run is asked for again, and
+// only the history says it was cut short.
 func TestRunReleasesLeasesBeforeReturning(t *testing.T) {
 	e := testenv.Engine(t)
 	e.Store = slowEnd{e.Store.(*store.Store)}
@@ -273,12 +275,12 @@ func TestRunReleasesLeasesBeforeReturning(t *testing.T) {
 	// Run has returned, so the store could close now: the lease must be free.
 	bg := context.Background()
 	s, err := e.Store.GetSource(bg, testenv.Tenant, src.ID)
-	if err != nil || s.Syncing {
-		t.Fatalf("after Run returned: syncing %v, %v", s.Syncing, err)
+	if err != nil || s.Syncing || s.LastError != "" || !s.SyncRequested {
+		t.Fatalf("after Run returned: %+v, %v", s, err)
 	}
 	runs, err := e.Store.(store.Activity).SyncRuns(bg, testenv.Tenant, src.ID, 10)
-	if err != nil || len(runs) != 1 || runs[0].Error == "" {
-		t.Fatalf("the cancelled run should be recorded with its error: %+v %v", runs, err)
+	if err != nil || len(runs) != 1 || !strings.Contains(runs[0].Error, "shut down") {
+		t.Fatalf("the history should say the run was cut short: %+v %v", runs, err)
 	}
 }
 
@@ -517,6 +519,26 @@ func TestARunReadsTheConfigStoredWhenItTakesTheLease(t *testing.T) {
 			t.Errorf("cursor %q: the run used the config it was handed, not the stored one", got.Cursor)
 		}
 	})
+}
+
+// The API and the scheduler start runs on one Runner at once, as cmd/quarry
+// builds it; run with -race.
+func TestRunsStartTogetherOnAFreshRunner(t *testing.T) {
+	e := testenv.Engine(t)
+	reg := connector.NewRegistry()
+	reg.Register("echo", func(json.RawMessage, connector.Env) (connector.Connector, error) { return echo{"x"}, nil })
+	sec, _ := secrets.New(e.Store, "")
+	r := &syncer.Runner{Engine: e, Registry: reg, Secrets: sec}
+	srcs := []model.Source{testenv.Source(t, e, "echo", "a"), testenv.Source(t, e, "echo", "b")}
+	var wg sync.WaitGroup
+	for _, src := range srcs {
+		wg.Go(func() {
+			if _, err := r.SyncOnce(context.Background(), src); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
 }
 
 // sync.workers 0 means the default, two, as QUARRY_SYNC_WORKERS=0 always

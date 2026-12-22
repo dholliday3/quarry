@@ -88,6 +88,9 @@ type Backend interface {
 	RenewSync(ctx context.Context, f Fence, ttl time.Duration) error
 	SaveCursor(ctx context.Context, f Fence, cursor string) error
 	EndSync(ctx context.Context, f Fence, runErr error) error
+	// StopSync releases the lease of a run its server stopped, and asks for
+	// the run again. The source has not failed, so its last result stands.
+	StopSync(ctx context.Context, f Fence) error
 	RecordPush(ctx context.Context, sourceID string) error
 }
 

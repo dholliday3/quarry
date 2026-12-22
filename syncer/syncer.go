@@ -42,6 +42,8 @@ type Runner struct {
 	// fetchTTL.
 	FetchTTL time.Duration
 
+	defaulted sync.Once
+
 	mu      sync.Mutex
 	running map[string]bool
 
@@ -65,20 +67,23 @@ type cachedFetcher struct {
 	expires time.Time
 }
 
+// defaults fills in what is unset, once: runs start in many goroutines.
 func (r *Runner) defaults() {
-	if r.Holder == "" {
-		h, _ := os.Hostname()
-		r.Holder = fmt.Sprintf("%s:%d", h, os.Getpid())
-	}
-	if r.Interval == 0 {
-		r.Interval = 15 * time.Minute
-	}
-	if r.Lease == 0 {
-		r.Lease = 5 * time.Minute
-	}
-	if r.Workers == 0 {
-		r.Workers = 2
-	}
+	r.defaulted.Do(func() {
+		if r.Holder == "" {
+			h, _ := os.Hostname()
+			r.Holder = fmt.Sprintf("%s:%d", h, os.Getpid())
+		}
+		if r.Interval == 0 {
+			r.Interval = 15 * time.Minute
+		}
+		if r.Lease == 0 {
+			r.Lease = 5 * time.Minute
+		}
+		if r.Workers == 0 {
+			r.Workers = 2
+		}
+	})
 }
 
 // Build makes the connector for a stored source, with secrets resolved.
@@ -194,6 +199,8 @@ type Report struct {
 }
 
 // SyncOnce runs the source now. store.ErrFenced means another run holds it.
+// A run stopped by ctx, as when the server shuts down, is no failure of the
+// source: it is asked for again.
 func (r *Runner) SyncOnce(ctx context.Context, src model.Source) (Report, error) {
 	r.defaults()
 	start := time.Now()
@@ -201,6 +208,7 @@ func (r *Runner) SyncOnce(ctx context.Context, src model.Source) (Report, error)
 	if err != nil {
 		return Report{}, err
 	}
+	caller := ctx
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	go r.heartbeat(ctx, cancel, fence)
@@ -226,11 +234,19 @@ func (r *Runner) SyncOnce(ctx context.Context, src model.Source) (Report, error)
 	// and the run recorded anyway, under a short deadline of their own.
 	fin, finCancel := context.WithTimeout(context.WithoutCancel(ctx), finishTimeout)
 	defer finCancel()
+	log := r.Engine.Log.With("source", src.Name, "kind", src.Kind, "batches", rep.Batches, "took", rep.Took)
+	if runErr != nil && caller.Err() != nil && !errors.Is(runErr, store.ErrFenced) {
+		if err := r.Engine.Store.StopSync(fin, fence); err != nil {
+			log.Warn("could not release a stopped sync's lease; it lapses by itself", "error", err)
+		}
+		r.recordRun(fin, src, start, rep, errStopped)
+		log.Info("sync stopped with the server; it is asked for again")
+		return rep, runErr
+	}
 	if err := r.Engine.Store.EndSync(fin, fence, runErr); err != nil && runErr == nil {
 		runErr = err
 	}
 	r.recordRun(fin, src, start, rep, runErr)
-	log := r.Engine.Log.With("source", src.Name, "kind", src.Kind, "batches", rep.Batches, "took", rep.Took)
 	if runErr != nil {
 		log.Warn("sync failed", "error", runErr)
 	} else {
@@ -313,6 +329,9 @@ func (r *Runner) heartbeat(ctx context.Context, cancel context.CancelCauseFunc, 
 		}
 	}
 }
+
+// errStopped is what the history shows for a run its server stopped.
+var errStopped = errors.New("stopped part way because the server shut down; the source is synced again")
 
 // finishTimeout bounds releasing a lease and recording the run once a run
 // stops, even when it stopped because its context was cancelled.
