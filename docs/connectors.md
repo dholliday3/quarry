@@ -206,6 +206,15 @@ read.
 - A symlink to a file is read as its target, and followed only when the target is inside the folder, not hidden, a kind Quarry reads, and in a folder with the same ACL as the link's own. A link across ACLs is skipped (its target is indexed in its own right), so a link can neither publish a private file nor show its own name to the readers of another folder.
 - Each run reads only files whose size, modification time or ACL changed, and ends by removing files that are gone. A large folder is read over several batches from one walk; each batch reads the `.quarry-acl` files again, so one changed mid-run applies to the files sent after it.
 
+### Slack
+
+```json
+{"token": "env:QUARRY_SOURCE_SLACK_TOKEN", "include_private": false, "channels": ["general"]}
+```
+
+- `token` is a bot token with `channels:read`, `channels:history`, `users:read` and `users:read.email`, and for `include_private` also `groups:read` and `groups:history`. Quarry reads the channels the bot is in; `channels` limits it to those names or ids.
+- Each thread is a document. When a message has no text of its own, as many apps' alerts don't, its headers, sections, attachments and file names are indexed instead. A message with nothing to read makes no document, and a preview of a message from elsewhere is left out: its channel may not be open to the same people.
+
 ### Google Drive
 
 ```json

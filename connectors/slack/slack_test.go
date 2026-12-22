@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -431,12 +433,43 @@ func TestFetch(t *testing.T) {
 	}
 }
 
+// Apps post with an empty text and the content elsewhere; a message with
+// nothing to read makes no document, and a preview of another channel's
+// message is not this one's to show.
+func TestAppMessages(t *testing.T) {
+	base := time.Now().Unix()
+	sh := &shared{baseWorld(base)}
+	obj := func(k string, v any) map[string]any { return map[string]any{k: []any{v}} }
+	sh.w.Messages["C_GEN"] = []fakeMsg{
+		{TS: ts(base, -9), Extra: map[string]any{"username": "Pager", "attachments": []any{map[string]any{"title": "Checkout is down", "fallback": "x"}}}},
+		{TS: ts(base, -8), User: "B1", Extra: obj("blocks", map[string]any{"type": "section", "text": map[string]any{"type": "mrkdwn", "text": "Deploy of *api* finished"}})},
+		{TS: ts(base, -7), User: "U1", Extra: obj("files", map[string]any{"id": "F1", "name": "q3-forecast.xlsx"})},
+		{TS: ts(base, -6), User: "U1", Extra: obj("attachments", map[string]any{"is_msg_unfurl": true, "text": "from a private channel"})},
+		{TS: ts(base, -5), User: "U1"},
+	}
+	c := newFake(t, sh.get).connector(t, nil)
+	s := conformance.NewSink()
+	s.Run(t, c, "slack", "")
+	var got []string
+	for id, d := range s.Docs["slack"] {
+		if strings.HasPrefix(id, "C_GEN/") {
+			got = append(got, d.Text)
+		}
+	}
+	sort.Strings(got)
+	want := []string{"Ana Ruiz: q3-forecast.xlsx", "Pager: Checkout is down", "bot: Deploy of *api* finished"}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
 func TestRender(t *testing.T) {
 	names := map[string]string{"U1": "Ana"}
 	for in, want := range map[string]string{
 		"hi <@U1>, see <https://x.io|the doc>": "hi @Ana, see the doc (https://x.io)",
 		"a < b":                                "a < b",
 		"<@U9|someone> and <https://y.io>":     "@U9 and https://y.io",
+		"R&amp;D &lt; 5k, <https://x.io/?a=1&amp;b=2>, typed &amp;lt;": "R&D < 5k, https://x.io/?a=1&b=2, typed &lt;",
 	} {
 		if got := render(in, names); got != want {
 			t.Errorf("render(%q) = %q, want %q", in, got, want)

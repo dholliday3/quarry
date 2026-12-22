@@ -56,6 +56,10 @@ side, and an existing install may notice them:
   change to the source's config does (`PATCH /v1/sources/{id}`). Starting
   over reads every file again; search keeps answering from the old text
   meanwhile. A push source's files get it when they are pushed again.
+- **Slack text is as people see it**: `R&D`, not `R&amp;D`, and alerts apps
+  post as attachments or blocks have their content. Threads outside the
+  lookback window get this when they are next read in full, or when the
+  source starts over, as above.
 
 A database written by a pre-release build needs no manual steps: the
 server upgrades it on start. It may first rebuild the BM25 index (searches

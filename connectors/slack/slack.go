@@ -58,6 +58,7 @@
 package slack
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -779,8 +780,8 @@ func (c *Connector) pruneStep(ctx context.Context, st *cursorState) ([]connector
 		}
 		listing := connector.NewListing(from, ch.ID+"/"+task.Upper)
 		for _, m := range messages {
-			if !isRoot(m) {
-				continue
+			if !isRoot(m) || (m.ReplyCount == 0 && messageText(m, st.Names) == "") {
+				continue // nothing to index, as in a channel's read
 			}
 			listing.Add(ch.ID + "/" + m.Timestamp)
 			if !changedSince(m, task.Since) {
@@ -935,29 +936,34 @@ func (c *Connector) replies(ctx context.Context, channelID, ts string) ([]slack.
 // document builds a thread's document; ok is false when nothing in it is
 // worth indexing. last is the newest message time in the thread.
 func (c *Connector) document(ch channel, st *cursorState, thread []slack.Message) (doc connector.Document, last string, ok bool) {
-	var msgs []slack.Message
-	for _, r := range thread {
-		if !skipSubtypes[r.SubType] {
-			msgs = append(msgs, r)
-		}
-	}
-	if len(msgs) == 0 {
-		return connector.Document{}, "", false
-	}
-	root, first := thread[0], msgs[0]
-	lines := make([]string, len(msgs))
+	root := thread[0]
 	last = root.Timestamp
-	for i, r := range msgs {
-		who, ok := st.Names[r.User]
-		if !ok || r.User == "" {
+	var lines []string
+	var author, first string // who wrote the first message with text, and it
+	for _, m := range thread {
+		if skipSubtypes[m.SubType] {
+			continue
+		}
+		if tsLess(last, m.Timestamp) {
+			last = m.Timestamp
+		}
+		text := messageText(m, st.Names)
+		if text == "" {
+			continue
+		}
+		who := sender(m, st.Names)
+		if len(lines) == 0 {
+			author, first = who, text
+		}
+		if who == "" {
 			who = "someone"
 		}
-		lines[i] = who + ": " + render(r.Text, st.Names)
-		if tsLess(last, r.Timestamp) {
-			last = r.Timestamp
-		}
+		lines = append(lines, who+": "+text)
 	}
-	summary := []rune(render(first.Text, st.Names))
+	if len(lines) == 0 {
+		return connector.Document{}, "", false
+	}
+	summary := []rune(first)
 	if len(summary) > 80 {
 		summary = summary[:80]
 	}
@@ -971,7 +977,7 @@ func (c *Connector) document(ch channel, st *cursorState, thread []slack.Message
 		Title:      strings.TrimSpace("#" + ch.Name + ": " + strings.TrimSpace(string(summary))),
 		Text:       strings.Join(lines, "\n"),
 		URL:        permalink(st.TeamURL, ch.ID, root.Timestamp),
-		Author:     st.Names[first.User],
+		Author:     author,
 		UpdatedAt:  updated,
 		ACL:        tokens,
 	}, last, true
@@ -1068,7 +1074,83 @@ func isRoot(m slack.Message) bool {
 	return !skipSubtypes[m.SubType] && (m.ThreadTimestamp == "" || m.ThreadTimestamp == m.Timestamp)
 }
 
-// render turns <@U123> into @Name and <url|label> into "label (url)".
+// sender names who sent a message: a person, or the app or bot as it signs
+// itself; "" when nothing says.
+func sender(m slack.Message, names map[string]string) string {
+	switch {
+	case names[m.User] != "":
+		return names[m.User]
+	case m.Username != "":
+		return m.Username
+	case m.BotProfile != nil:
+		return m.BotProfile.Name
+	}
+	return ""
+}
+
+// messageText is a message as text. Many apps leave the text itself empty
+// and send blocks or attachments, and a shared file may come with none:
+// those are read instead.
+func messageText(m slack.Message, names map[string]string) string {
+	if text := strings.TrimSpace(render(m.Text, names)); text != "" {
+		return text
+	}
+	var parts []string
+	add := func(texts ...string) {
+		for _, t := range texts {
+			if t = strings.TrimSpace(render(t, names)); t != "" {
+				parts = append(parts, t)
+			}
+		}
+	}
+	add(blockTexts(m.Blocks)...)
+	for _, a := range m.Attachments {
+		if a.IsShare || a.IsMsgUnfurl {
+			continue // another message, maybe of a channel its readers can't open
+		}
+		n := len(parts)
+		add(a.Pretext, a.Title, a.Text)
+		for _, f := range a.Fields {
+			add(strings.TrimSpace(f.Title + " " + f.Value))
+		}
+		add(blockTexts(a.Blocks)...)
+		if len(parts) == n {
+			add(a.Fallback)
+		}
+	}
+	for _, f := range m.Files {
+		add(cmp.Or(f.Title, f.Name))
+	}
+	return strings.Join(parts, "\n")
+}
+
+// blockTexts are the texts of a layout's headers and sections.
+func blockTexts(blocks slack.Blocks) []string {
+	var out []string
+	text := func(objects ...*slack.TextBlockObject) {
+		for _, o := range objects {
+			if o != nil {
+				out = append(out, o.Text)
+			}
+		}
+	}
+	for _, b := range blocks.BlockSet {
+		switch b := b.(type) {
+		case *slack.HeaderBlock:
+			text(b.Text)
+		case *slack.SectionBlock:
+			text(b.Text)
+			text(b.Fields...)
+		}
+	}
+	return out
+}
+
+// unescape undoes the three characters Slack escapes in message text.
+var unescape = strings.NewReplacer("&amp;", "&", "&lt;", "<", "&gt;", ">").Replace
+
+// render turns <@U123> into @Name and <url|label> into "label (url)", and
+// undoes Slack's escapes.
 func render(text string, names map[string]string) string {
 	var b strings.Builder
 	rest := text
@@ -1077,10 +1159,10 @@ func render(text string, names map[string]string) string {
 		if start < 0 {
 			break
 		}
-		b.WriteString(rest[:start])
+		b.WriteString(unescape(rest[:start]))
 		end := strings.IndexByte(rest[start:], '>')
 		if end < 0 {
-			b.WriteString(rest[start:])
+			b.WriteString(unescape(rest[start:]))
 			return b.String()
 		}
 		inner := rest[start+1 : start+end]
@@ -1095,13 +1177,13 @@ func render(text string, names map[string]string) string {
 			}
 		case strings.Contains(inner, "|"):
 			url, label, _ := strings.Cut(inner, "|")
-			b.WriteString(label + " (" + url + ")")
+			b.WriteString(unescape(label + " (" + url + ")"))
 		default:
-			b.WriteString(inner)
+			b.WriteString(unescape(inner))
 		}
 		rest = rest[start+end+1:]
 	}
-	b.WriteString(rest)
+	b.WriteString(unescape(rest))
 	return b.String()
 }
 
