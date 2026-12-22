@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -226,5 +227,36 @@ func TestUpgradeRetriesARewriteThatLostToASync(t *testing.T) {
 	}
 	if rs := vectorFind(t, e, "north garage"); titles(rs) != "Parking" {
 		t.Fatalf("after the upgrade vector search finds %q", titles(rs))
+	}
+}
+
+// An ACL Postgres cannot index (a token past 8 KB) removes its document,
+// however it arrives: it neither stalls the run nor leaves the document
+// open to those it was open to before.
+func TestAnACLThatCannotBeStoredRemovesTheDocument(t *testing.T) {
+	noise := make([]byte, 9000)
+	for i, r := 0, rand.New(rand.NewPCG(1, 1)); i < len(noise); i++ {
+		noise[i] = byte('!' + r.IntN(90)) // does not compress
+	}
+	huge := "group:docs:" + string(noise)
+	for name, change := range map[string]connector.Event{
+		"with new text": doc("1", "Plan", "second draft", huge),
+		"alone":         doc("1", "Plan", "plan", huge),
+		"SetACL":        connector.SetACL{ExternalID: "1", ACL: []string{huge}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := testenv.Engine(t)
+			src := testenv.Source(t, e, "push", "docs")
+			apply(t, e, src.ID, doc("1", "Plan", "plan", acl.Public), doc("2", "Notes", "notes", acl.Public), doc("3", "Old", "old", acl.Public))
+			st := apply(t, e, src.ID, change, connector.SetACL{ExternalID: "2", ACL: []string{"user:ana@example.com"}}, connector.Delete{ExternalID: "3"})
+			if st.Failed != 1 || st.Deleted != 1 {
+				t.Errorf("%+v", st)
+			}
+			two := model.DocumentID(src.ID, "2")
+			docs, err := e.Store.Documents(context.Background(), testenv.Tenant, []string{model.DocumentID(src.ID, "1"), two, model.DocumentID(src.ID, "3")}, false)
+			if err != nil || len(docs) != 1 || docs[two].ACL[0] != "user:ana@example.com" {
+				t.Errorf("stored %+v %v", docs, err)
+			}
+		})
 	}
 }

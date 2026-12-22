@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"slices"
 	"sort"
@@ -121,8 +122,9 @@ func (e *Engine) Apply(ctx context.Context, f store.Fence, tenantID, sourceID st
 		if len(aclQueue) == 0 {
 			return nil
 		}
-		n, err := e.refreshACLs(ctx, f, src, aclQueue)
+		n, failed, err := e.refreshACLs(ctx, f, src, aclQueue)
 		st.Upserted += n
+		st.Failed += failed
 		clear(aclQueue)
 		return err
 	}
@@ -250,8 +252,9 @@ func aboutPassages(d connector.Document) int {
 
 // refreshACLs applies SetACL events: each stored document of the source
 // named whose ACL differs is given the new one; ids not stored are
-// skipped. It returns how many changed.
-func (e *Engine) refreshACLs(ctx context.Context, f store.Fence, src model.Source, byExternal map[string][]string) (int, error) {
+// skipped. It returns how many changed, and how many could not (see
+// setACLs).
+func (e *Engine) refreshACLs(ctx context.Context, f store.Fence, src model.Source, byExternal map[string][]string) (changed, failed int, err error) {
 	ids := make([]string, 0, len(byExternal))
 	next := make(map[string][]string, len(byExternal))
 	for ext, tokens := range byExternal {
@@ -262,24 +265,21 @@ func (e *Engine) refreshACLs(ctx context.Context, f store.Fence, src model.Sourc
 		norm := acl.Normalize(clean)
 		if len(norm) == 0 {
 			// Nobody could read it; an Upsert says that, not an ACL change.
-			return 0, fmt.Errorf("the ACL change of %q names nobody", truncateUTF8(cleanText(ext), 200))
+			return 0, 0, fmt.Errorf("the ACL change of %q names nobody", truncateUTF8(cleanText(ext), 200))
 		}
-		id := model.DocumentID(src.ID, ext)
-		ids = append(ids, id)
-		next[id] = norm
+		ids = append(ids, model.DocumentID(src.ID, ext))
+		next[ext] = norm
 	}
 	sort.Strings(ids)
 	states, err := e.Store.DocStates(ctx, ids)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	changed := map[string][]string{}
-	for _, id := range ids {
-		if old, ok := states[id]; ok && !sameStrings(old.ACL, next[id]) {
-			changed[id] = next[id]
-		}
-	}
-	return e.setACLs(ctx, f, src.TenantID, changed)
+	maps.DeleteFunc(next, func(ext string, tokens []string) bool {
+		old, ok := states[model.DocumentID(src.ID, ext)]
+		return !ok || sameStrings(old.ACL, tokens)
+	})
+	return e.setACLs(ctx, f, src, next)
 }
 
 // passageFormat names how passages and their vectors are built. Changing
@@ -468,7 +468,7 @@ func (e *Engine) upsertExpecting(ctx context.Context, f store.Fence, src model.S
 		}
 	}
 	var texts []string
-	acls := map[string][]string{} // pure ACL changes
+	acls := map[string][]string{} // pure ACL changes, by external id
 	hide := map[string][]string{} // stored versions, until replaced
 	for i := range preps {
 		p := &preps[i]
@@ -478,11 +478,11 @@ func (e *Engine) upsertExpecting(ctx context.Context, f store.Fence, src model.S
 			// A rewrite carries the ACL it read; it never changes one.
 			unchanged++
 		case ok && old.ContentHash == p.doc.ContentHash:
-			acls[p.doc.ID] = p.doc.ACL
+			acls[p.doc.ExternalID] = p.doc.ACL
 		default:
 			if ok && expect == nil {
 				if a := acl.Narrow(old.ACL, p.doc.ACL); !sameStrings(a, old.ACL) {
-					hide[p.doc.ID] = a
+					hide[p.doc.ExternalID] = a
 				}
 			}
 			p.changed = true
@@ -495,10 +495,12 @@ func (e *Engine) upsertExpecting(ctx context.Context, f store.Fence, src model.S
 	// does not keep a document open to people who lost it. Where the text
 	// changes too, the stored text stays open only to people who may read
 	// both versions.
-	if upserted, err = e.setACLs(ctx, f, tenantID, acls); err != nil {
+	upserted, removed, err := e.setACLs(ctx, f, src, acls)
+	failed += removed
+	if err != nil {
 		return upserted, unchanged, failed, err
 	}
-	if _, err = e.setACLs(ctx, f, tenantID, hide); err != nil {
+	if _, _, err = e.setACLs(ctx, f, src, hide); err != nil {
 		return upserted, unchanged, failed, err
 	}
 	var vectors [][]float32
@@ -576,27 +578,45 @@ func (e *Engine) embedPassages(ctx context.Context, texts []string) ([][]float32
 	return vectors, dims, nil
 }
 
-// setACLs changes the ACLs of documents whose text is unchanged, in one
-// transaction when the backend can. A document deleted since its state was
-// read is skipped: the delete is newer than the change.
-func (e *Engine) setACLs(ctx context.Context, f store.Fence, tenantID string, acls map[string][]string) (int, error) {
+// setACLs changes the ACLs of documents, by external id, whose text is
+// unchanged, in one transaction when the backend can. A document deleted
+// since its state was read is skipped: the delete is newer than the change.
+// If the store refuses what an ACL holds (a token too long for its index),
+// each is changed alone, and a document whose ACL still cannot be stored is
+// removed and counted, as in write: keeping it would keep it open to the
+// people it had before.
+func (e *Engine) setACLs(ctx context.Context, f store.Fence, src model.Source, acls map[string][]string) (changed, failed int, err error) {
 	if len(acls) == 0 {
-		return 0, nil
+		return 0, 0, nil
+	}
+	byID := make(map[string][]string, len(acls))
+	for ext, tokens := range acls {
+		byID[model.DocumentID(src.ID, ext)] = tokens
 	}
 	if bw, ok := e.Store.(store.BatchWriter); ok {
-		return bw.SetACLs(ctx, f, tenantID, acls)
+		changed, err = bw.SetACLs(ctx, f, src.TenantID, byID)
+		if err == nil || !perDocument(ctx, err) {
+			return changed, 0, err
+		}
+		changed = 0
 	}
-	n := 0
-	for id, a := range acls {
-		err := e.Store.SetACL(ctx, f, tenantID, id, a)
+	for ext, tokens := range acls {
+		err := e.Store.SetACL(ctx, f, src.TenantID, model.DocumentID(src.ID, ext), tokens)
 		switch {
 		case err == nil:
-			n++
-		case !errors.Is(err, store.ErrNotFound):
-			return n, err
+			changed++
+		case errors.Is(err, store.ErrNotFound):
+		case !perDocument(ctx, err):
+			return changed, failed, err
+		default:
+			failed++
+			e.Log.Warn("could not store a document's new ACL; removing the document", "source", src.ID, "external_id", ext, "error", err)
+			if _, err := e.Store.DeleteDocuments(ctx, f, src.TenantID, src.ID, []string{ext}); err != nil {
+				return changed, failed, err
+			}
 		}
 	}
-	return n, nil
+	return changed, failed, nil
 }
 
 // write stores documents, in one transaction when the backend can. If that
