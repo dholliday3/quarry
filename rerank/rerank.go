@@ -13,6 +13,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/dholliday3/quarry/internal/apierror"
 )
 
 type Reranker interface {
@@ -56,7 +58,7 @@ func (r *HTTP) Rerank(ctx context.Context, query string, texts []string) ([]floa
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("rerank endpoint returned %d: %.300s", resp.StatusCode, data)
+		return nil, fmt.Errorf("rerank endpoint returned %s", apierror.Describe(resp.StatusCode, data))
 	}
 	type item struct {
 		Index int     `json:"index"`

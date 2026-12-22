@@ -17,6 +17,8 @@ import (
 	"sync"
 	"time"
 	"unicode"
+
+	"github.com/dholliday3/quarry/internal/apierror"
 )
 
 // Batch is how many texts go in one request.
@@ -314,10 +316,10 @@ func (o *OpenAI) embed(ctx context.Context, texts []string, retries int) ([][]fl
 			}
 		}
 		if refusal(resp.StatusCode) {
-			return nil, fmt.Errorf("%w: %d: %.300s", errRefused, resp.StatusCode, data)
+			return nil, fmt.Errorf("%w: %s", errRefused, apierror.Describe(resp.StatusCode, data))
 		}
 		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("embeddings endpoint returned %d: %.300s", resp.StatusCode, data)
+			return nil, fmt.Errorf("embeddings endpoint returned %s", apierror.Describe(resp.StatusCode, data))
 		}
 		var parsed struct {
 			Data []struct {
