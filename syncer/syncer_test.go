@@ -429,6 +429,33 @@ func TestFetcherTTL(t *testing.T) {
 	}
 }
 
+// panics is a connector that trips over one odd item.
+type panics struct{}
+
+func (panics) NextBatch(context.Context, string) (connector.Batch, error) {
+	var seen map[string]bool
+	seen["odd"] = true
+	return connector.Batch{}, nil
+}
+
+// A connector's panic is that run's failure, not the server's end.
+func TestAPanicFailsTheRunOnly(t *testing.T) {
+	e := testenv.Engine(t)
+	ctx := context.Background()
+	reg := connector.NewRegistry()
+	reg.Register("panics", func(json.RawMessage, connector.Env) (connector.Connector, error) { return panics{}, nil })
+	sec, _ := secrets.New(e.Store, "")
+	r := &syncer.Runner{Engine: e, Registry: reg, Secrets: sec}
+	src := testenv.Source(t, e, "panics", "p")
+	if _, err := r.SyncOnce(ctx, src); err == nil || !strings.Contains(err.Error(), "nil map") {
+		t.Fatalf("got %v", err)
+	}
+	s, err := e.Store.GetSource(ctx, testenv.Tenant, src.ID)
+	if err != nil || s.LastError == "" || s.Syncing {
+		t.Fatalf("the failure should be recorded and the lease released: %+v %v", s, err)
+	}
+}
+
 // backends runs fn on a fresh Postgres engine and a fresh SQLite one.
 func backends(t *testing.T, fn func(t *testing.T, e *engine.Engine)) {
 	t.Run("Postgres", func(t *testing.T) { fn(t, testenv.Engine(t)) })

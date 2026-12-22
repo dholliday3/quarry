@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -256,8 +257,15 @@ func (r *Runner) recordRun(ctx context.Context, src model.Source, start time.Tim
 	}
 }
 
-func (r *Runner) run(ctx context.Context, src model.Source, fence store.Fence, cursor string) (Report, error) {
-	var rep Report
+// run reads the source to its end. A panic (one odd item can trip a
+// connector or a file reader) fails the run rather than the server.
+func (r *Runner) run(ctx context.Context, src model.Source, fence store.Fence, cursor string) (rep Report, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			r.Engine.Log.Error("panic during a sync", "source", src.ID, "kind", src.Kind, "panic", fmt.Sprint(p), "stack", string(debug.Stack()))
+			err = fmt.Errorf("syncing the %s source failed inside Quarry: %v", src.Kind, p)
+		}
+	}()
 	conn, err := r.Build(ctx, src)
 	if err != nil {
 		return rep, err
