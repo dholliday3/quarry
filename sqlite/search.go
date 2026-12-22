@@ -312,31 +312,36 @@ func queryTerms(text string) []string {
 // BM25 weight (FTS5's inverse document frequency floors at almost zero for
 // terms in half the passages), but matching them makes FTS5 score a large
 // share of the file, which is most of a keyword search's time for
-// questions full of words like "the" and "how".
+// questions full of words like "the" and "how". A file under pruneFloor
+// passages is quick to score whole, and there a word in one passage in
+// eight may be the only match. A term that matches nothing costs nothing,
+// so it stays, but it is not the rarer word that lets the others go.
 func (db *DB) prune(ctx context.Context, terms []string) ([]string, error) {
 	if len(terms) < 2 {
 		return terms, nil
 	}
 	total, err := db.df.total(ctx, db)
-	if err != nil {
-		return nil, err
+	if err != nil || total < pruneFloor {
+		return terms, err
 	}
 	out := terms[:0:0]
-	rarest, rarestDF := "", int64(-1)
+	matching := false // out holds a term that matches something
+	rarest, rarestDF := "", int64(0)
 	for _, t := range terms {
 		n, err := db.df.of(ctx, db, t)
 		if err != nil {
 			return nil, err
 		}
-		if rarestDF < 0 || n < rarestDF {
+		if n > 0 && (rarestDF == 0 || n < rarestDF) {
 			rarest, rarestDF = t, n
 		}
 		if pruneDivisor*n < total {
 			out = append(out, t)
+			matching = matching || n > 0
 		}
 	}
-	if len(out) == 0 {
-		out = []string{rarest}
+	if !matching && rarestDF > 0 {
+		out = append(out, rarest)
 	}
 	return out, nil
 }
@@ -514,6 +519,11 @@ func (db *DB) SourceSizes(ctx context.Context, sourceID string) (SourceSize, err
 // left keyword nDCG@10 at 0.898 against 0.900 and cut keyword p95 from 150
 // to 49 ms and hybrid p95 from 246 to 71 ms.
 const pruneDivisor = 8
+
+// pruneFloor is how many passages a file holds before common terms are
+// dropped. Scoring every passage of 20,000 took 20 ms (docs/sqlite-tier.md),
+// so of 1,000, about one.
+const pruneFloor = 1000
 
 // filters renders the query's source, date and author filters as SQL on
 // passages p, appending their values to args.
