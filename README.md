@@ -177,6 +177,10 @@ claude mcp add --transport http quarry http://localhost:7700/mcp \
   --header "X-Quarry-Principal: ivan@acme.com"
 ```
 
+**eve.** One connection file, `agent/connections/quarry.ts`, gives an eve
+agent the same two tools, each turn searching as its own person:
+[docs/eve.md](docs/eve.md).
+
 **REST.** `POST /v1/search` and `GET /v1/documents/{id}`; the full
 reference, every route and token kind, is in [docs/api.md](docs/api.md).
 
