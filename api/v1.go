@@ -84,6 +84,9 @@ func (s *server) request(b searchBody) (engine.Request, error) {
 	if n := orDefault(s.Limits.MaxFilterValues, maxFilterValues); len(b.Sources) > n || len(b.Authors) > n {
 		return engine.Request{}, badRequest("sources and authors take up to %d values each", n)
 	}
+	if hasNUL(b.Authors...) {
+		return engine.Request{}, badRequest("authors may not contain NUL bytes")
+	}
 	if _, err := engine.ParseTime("updated_after", b.UpdatedAfter); err != nil {
 		return engine.Request{}, badRequest("%s", err.Error())
 	}
@@ -326,8 +329,8 @@ func (s *server) createSource(w http.ResponseWriter, r *http.Request, c *caller)
 	}
 	body.Kind = strings.TrimSpace(body.Kind)
 	body.Name = strings.TrimSpace(body.Name)
-	if body.Name == "" || len(body.Name) > 200 {
-		return badRequest("name is required, up to 200 characters")
+	if err := checkSourceName(body.Name); err != nil {
+		return err
 	}
 	if !slices.Contains(s.Runner.Registry.Kinds(), body.Kind) {
 		return badRequest("unknown source kind %q; expected one of %s", body.Kind, strings.Join(s.Runner.Registry.Kinds(), ", "))
@@ -355,6 +358,13 @@ func (s *server) createSource(w http.ResponseWriter, r *http.Request, c *caller)
 		return err
 	}
 	writeJSON(w, http.StatusCreated, viewSource(src, true, 0))
+	return nil
+}
+
+func checkSourceName(name string) error {
+	if name == "" || len(name) > 200 || hasNUL(name) {
+		return badRequest("name is required, up to 200 characters, with no NUL bytes")
+	}
 	return nil
 }
 
@@ -402,8 +412,9 @@ func (s *server) updateSource(w http.ResponseWriter, r *http.Request, c *caller)
 	}
 	name := src.Name
 	if body.Name != nil {
-		if name = strings.TrimSpace(*body.Name); name == "" || len(name) > 200 {
-			return badRequest("name is required, up to 200 characters")
+		name = strings.TrimSpace(*body.Name)
+		if err := checkSourceName(name); err != nil {
+			return err
 		}
 	}
 	cfg := src.Config
@@ -709,6 +720,9 @@ func (s *server) putPrincipal(w http.ResponseWriter, r *http.Request, c *caller)
 	if err := decode(r, &body, true); err != nil {
 		return err
 	}
+	if hasNUL(body.Name) {
+		return badRequest("name may not contain NUL bytes")
+	}
 	if err := s.Engine.Store.SetPerson(r.Context(), c.tenant, email, strings.TrimSpace(body.Name)); err != nil {
 		return err
 	}
@@ -732,6 +746,9 @@ func (s *server) putPartition(w http.ResponseWriter, r *http.Request, c *caller)
 	email := acl.NormalizeEmail(body.Email)
 	if !strings.Contains(email, "@") {
 		return badRequest("email must be an email address")
+	}
+	if hasNUL(email) {
+		return badRequest("email may not contain NUL bytes")
 	}
 	// Bindings are kept per tenant, so no tenant can take over another's.
 	if err := s.Engine.Store.SetPartition(r.Context(), c.tenant, partition, email); err != nil {
@@ -780,6 +797,9 @@ func (s *server) createToken(w http.ResponseWriter, r *http.Request, c *caller) 
 	}
 	t := model.Token{TenantID: c.tenant, Kind: kind, Label: strings.TrimSpace(body.Label)}
 	principal := acl.NormalizeEmail(body.Principal)
+	if hasNUL(t.Label, principal) {
+		return badRequest("label and principal may not contain NUL bytes")
+	}
 	sourceID := strings.TrimSpace(body.SourceID)
 	switch kind {
 	case model.User:

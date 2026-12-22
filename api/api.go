@@ -30,9 +30,12 @@ import (
 	"math"
 	"net/http"
 	"runtime/debug"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dholliday3/quarry/engine"
 	"github.com/dholliday3/quarry/model"
@@ -230,7 +233,7 @@ func New(d Deps) *Server {
 	mux.Handle("/mcp", s.limit(s.MaxBody, mcpTimeout, mcpHandler))
 	s.routeWith(mux, "POST /oc/memory", []model.TokenKind{model.Admin, model.Service}, ocMaxBody, ocTimeout, s.ocMemory)
 
-	return &Server{Handler: s.track(s.recoverer(jsonFallback(mux))), s: s}
+	return &Server{Handler: s.track(s.recoverer(storablePath(jsonFallback(mux)))), s: s}
 }
 
 // track counts each request as work in progress, so Close can wait for
@@ -268,6 +271,25 @@ func (s *server) ready(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// storablePath answers a path holding a NUL byte or invalid UTF-8, which
+// Postgres refuses even to compare with, as naming nothing: no id, name or
+// address Quarry keeps holds either.
+func storablePath(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hasNUL(r.URL.Path) || !utf8.ValidString(r.URL.Path) {
+			writeJSON(w, http.StatusNotFound, errorBody("not_found", "nothing has a NUL byte or invalid UTF-8 in its name"))
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
+// hasNUL reports whether a request's text holds a NUL byte. JSON decoding
+// already made the rest of it valid UTF-8.
+func hasNUL(texts ...string) bool {
+	return slices.ContainsFunc(texts, func(s string) bool { return strings.ContainsRune(s, 0) })
 }
 
 // jsonFallback answers requests that match no route, or match one under

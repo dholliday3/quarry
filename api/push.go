@@ -165,6 +165,9 @@ func (e pushEvent) event() (connector.Event, error) {
 		if e.To != "" && e.To <= e.From {
 			return nil, badRequest("a retain_range needs from < to")
 		}
+		if hasNUL(e.From, e.To) {
+			return nil, badRequest("a retain_range's from and to may not contain NUL bytes")
+		}
 		return connector.RetainRange{From: e.From, To: e.To, Keep: *e.Keep}, nil
 	case "acl":
 		if strings.TrimSpace(e.ExternalID) == "" {
@@ -178,6 +181,9 @@ func (e pushEvent) event() (connector.Event, error) {
 		if !acl.IsGroup(e.Group) {
 			return nil, badRequest("group %q must be a group token, starting with \"group:\"", e.Group)
 		}
+		if hasNUL(e.Group) || hasNUL(e.Members...) {
+			return nil, badRequest("group %q: a group and its members may not contain NUL bytes", e.Group)
+		}
 		members := make([]string, 0, len(e.Members))
 		for _, m := range e.Members {
 			if m = acl.NormalizeEmail(m); m != "" {
@@ -189,6 +195,9 @@ func (e pushEvent) event() (connector.Event, error) {
 		email := acl.NormalizeEmail(e.Email)
 		if !strings.Contains(email, "@") {
 			return nil, badRequest("a person needs email, an email address")
+		}
+		if hasNUL(email, e.Name) {
+			return nil, badRequest("a person's email and name may not contain NUL bytes")
 		}
 		return connector.Person{Email: email, Name: strings.TrimSpace(e.Name)}, nil
 	}

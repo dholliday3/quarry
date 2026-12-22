@@ -1181,6 +1181,9 @@ func boostRecent(hits []search.Hit, docs map[string]model.Document, boost float6
 // index-only source the text is read live from the source, and the source's
 // current permissions must allow p too.
 func (e *Engine) Fetch(ctx context.Context, tenantID string, p acl.Principal, id string) (model.Document, error) {
+	if unstorable(id) {
+		return model.Document{}, store.ErrNotFound
+	}
 	docs, err := e.Store.Documents(ctx, tenantID, []string{id}, true)
 	if err != nil {
 		return model.Document{}, err

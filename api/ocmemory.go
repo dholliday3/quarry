@@ -77,6 +77,9 @@ func (s *server) ocMemory(w http.ResponseWriter, r *http.Request, c *caller) err
 	if strings.TrimSpace(req.Partition) == "" {
 		return ocInvalid("partition is required")
 	}
+	if hasNUL(req.Partition) {
+		return ocInvalid("partition may not contain NUL bytes")
+	}
 	ctx := r.Context()
 	if req.DeadlineAt != "" {
 		deadline, err := time.Parse(time.RFC3339Nano, req.DeadlineAt)
