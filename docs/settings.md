@@ -95,7 +95,7 @@ list only sources they can read in.
 
 | Key | Variable | Default | What it does | Security |
 | --- | --- | --- | --- | --- |
-| `embeddings.url` | `QUARRY_EMBEDDINGS_URL` | (none) | Any OpenAI-compatible embeddings endpoint (OpenAI, Text Embeddings Inference, Ollama, vLLM). Set with `embeddings.model`, or neither for the offline hashing embedder, which matches shared words only. | |
+| `embeddings.url` | `QUARRY_EMBEDDINGS_URL` | (none) | Any OpenAI-compatible embeddings endpoint (OpenAI, Text Embeddings Inference, Ollama, vLLM). Set with `embeddings.model`, or neither for the offline hashing embedder, which matches shared words only. A passage the model refuses (400, 413 or 422, such as one over its token limit) is stored without a vector: keyword search finds it, vector search does not, and a warning names the document. | |
 | `embeddings.model` | `QUARRY_EMBEDDINGS_MODEL` | (none) | The model name. Changing model rebuilds every passage's vector on the next start. | |
 | `embeddings.key` | `QUARRY_EMBEDDINGS_KEY` | (none) | Secret. The endpoint's API key, if it needs one. | |
 | `embeddings.query_prefix` | `QUARRY_EMBEDDINGS_QUERY_PREFIX` | (none) | Put before each query, for models that expect one. | |

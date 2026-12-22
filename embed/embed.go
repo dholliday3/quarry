@@ -41,7 +41,9 @@ func batchEnd(texts []string, start int) int {
 type Embedder interface {
 	// Model names the model; vectors from different models never mix.
 	Model() string
-	// EmbedPassages embeds document text.
+	// EmbedPassages embeds document text. A text the model will not take,
+	// such as one over its token limit, gets a nil vector; the others are
+	// embedded all the same.
 	EmbedPassages(ctx context.Context, texts []string) ([][]float32, error)
 	// EmbedQuery embeds a search query.
 	EmbedQuery(ctx context.Context, text string) ([]float32, error)
@@ -181,6 +183,10 @@ func (o *OpenAI) EmbedPassages(ctx context.Context, texts []string) ([][]float32
 		once.Do(func() { first = err })
 		cancel()
 	}
+	takesOthers := sync.OnceValue(func() bool {
+		_, err := o.embed(ctx, []string{o.PassagePrefix + "ok"}, 0)
+		return err == nil
+	})
 	for range workers {
 		go func() {
 			for sp := range next {
@@ -192,7 +198,7 @@ func (o *OpenAI) EmbedPassages(ctx context.Context, texts []string) ([][]float32
 					}
 					batch = p
 				}
-				v, err := o.embedSplitting(ctx, batch)
+				v, err := o.embedSplitting(ctx, batch, takesOthers)
 				if err != nil {
 					fail(err)
 					errs <- err
@@ -226,22 +232,36 @@ send:
 	return out, nil
 }
 
-// errTooLarge is an endpoint refusing a request as too big (413), such as
-// Text Embeddings Inference's default limit of 32 inputs.
-var errTooLarge = errors.New("embeddings request too large")
+// errRefused is an endpoint refusing a request for what it holds: too many
+// texts (Text Embeddings Inference takes 32 by default), or one it will not
+// embed (over the model's token limit, say).
+var errRefused = errors.New("embeddings endpoint refused the request")
 
-// embedSplitting halves a batch the endpoint refuses as too large.
-func (o *OpenAI) embedSplitting(ctx context.Context, texts []string) ([][]float32, error) {
+func refusal(status int) bool {
+	return status == http.StatusBadRequest || status == http.StatusRequestEntityTooLarge || status == http.StatusUnprocessableEntity
+}
+
+// embedSplitting halves a batch the endpoint refuses, down to the texts it
+// will not take alone, which get a nil vector. takesOthers asks whether the
+// endpoint embeds anything: if not (a wrong model name, say), the refusal
+// is not the text's fault and is returned.
+func (o *OpenAI) embedSplitting(ctx context.Context, texts []string, takesOthers func() bool) ([][]float32, error) {
 	v, err := o.embed(ctx, texts, 3)
-	if !errors.Is(err, errTooLarge) || len(texts) == 1 {
+	if !errors.Is(err, errRefused) {
 		return v, err
 	}
+	if len(texts) == 1 {
+		if takesOthers() {
+			return [][]float32{nil}, nil
+		}
+		return nil, err
+	}
 	half := len(texts) / 2
-	a, err := o.embedSplitting(ctx, texts[:half])
+	a, err := o.embedSplitting(ctx, texts[:half], takesOthers)
 	if err != nil {
 		return nil, err
 	}
-	b, err := o.embedSplitting(ctx, texts[half:])
+	b, err := o.embedSplitting(ctx, texts[half:], takesOthers)
 	if err != nil {
 		return nil, err
 	}
@@ -281,8 +301,8 @@ func (o *OpenAI) embed(ctx context.Context, texts []string, retries int) ([][]fl
 				return nil, ctx.Err()
 			}
 		}
-		if resp.StatusCode == http.StatusRequestEntityTooLarge && len(texts) > 1 {
-			return nil, fmt.Errorf("%w: %.300s", errTooLarge, data)
+		if refusal(resp.StatusCode) {
+			return nil, fmt.Errorf("%w: %d: %.300s", errRefused, resp.StatusCode, data)
 		}
 		if resp.StatusCode != http.StatusOK {
 			return nil, fmt.Errorf("embeddings endpoint returned %d: %.300s", resp.StatusCode, data)

@@ -45,6 +45,8 @@ func Run(t *testing.T, f Factory) {
 		{"NoTokensSeeNothing", noTokensSeeNothing},
 		{"UnchangedSkippedAndACLChangesApply", unchangedSkippedAndACLChangesApply},
 		{"ACLNarrowingAppliesToEveryMode", aclNarrowing},
+		{"PermissionsNarrowWhileEmbeddingsAreDown", narrowingWithoutEmbeddings},
+		{"RefusedPassagesAreFoundByKeyword", refusedPassages},
 		{"SetACLEventChangesOnlyTheACL", setACLEvent},
 		{"RetainRangeAndDelete", retainRangeAndDelete},
 		{"DeletingASourceLeavesNoTrace", deletingASource},
@@ -237,6 +239,72 @@ func aclNarrowing(t *testing.T, e *engine.Engine) {
 		if got := indexTitles(t, e, mode, "roadmap", tokensOf(t, e, "bob@example.com")); len(got) != 0 {
 			t.Errorf("%s: after unsharing the index still shows bob %v", mode, got)
 		}
+	}
+}
+
+// faultyEmbedder is down, or refuses texts holding a word.
+type faultyEmbedder struct {
+	embed.Embedder
+	down   error
+	refuse string
+}
+
+func (f faultyEmbedder) EmbedPassages(ctx context.Context, texts []string) ([][]float32, error) {
+	if f.down != nil {
+		return nil, f.down
+	}
+	out, err := f.Embedder.EmbedPassages(ctx, texts)
+	for i, t := range texts {
+		if strings.Contains(t, f.refuse) {
+			out[i] = nil
+		}
+	}
+	return out, err
+}
+
+// A run that cannot embed still takes documents away from people who lost
+// them, whether or not their text changed too, and gives no one the old
+// text of a document whose next version they may read.
+func narrowingWithoutEmbeddings(t *testing.T, e *engine.Engine) {
+	src := source(t, e, "docs")
+	apply(t, e, src.ID,
+		doc("1", "Salary bands", "salary table", acl.Public),
+		doc("2", "Salary review", "salary draft", acl.Public),
+		doc("3", "Salary notes", "salary names", "user:cfo@x.com"))
+	e.Embedder = faultyEmbedder{Embedder: e.Embedder, down: errors.New("quota exhausted")}
+	_, err := e.Apply(context.Background(), store.Fence{}, Tenant, src.ID, []connector.Event{
+		doc("1", "Salary bands", "salary table", "user:cfo@x.com"),
+		doc("2", "Salary review", "salary draft, second version", "user:cfo@x.com"),
+		doc("3", "Salary notes", "salary, names removed", acl.Public),
+	})
+	if err == nil {
+		t.Fatal("the run should fail, to be tried again")
+	}
+	q := engine.Request{Query: "salary", Mode: search.Keyword}
+	if got := titles(t, e, "bob@x.com", q); len(got) != 0 {
+		t.Errorf("bob still finds %v", got)
+	}
+	if got := titles(t, e, "cfo@x.com", q); len(got) != 3 {
+		t.Errorf("the cfo should still find all three: %v", got)
+	}
+}
+
+// A passage the embedding model refuses is stored without a vector, and
+// holds back nothing else in the run.
+func refusedPassages(t *testing.T, e *engine.Engine) {
+	src := source(t, e, "docs")
+	apply(t, e, src.ID, doc("old", "Old", "gone soon", acl.Public))
+	e.Embedder = faultyEmbedder{Embedder: e.Embedder, refuse: "0x9f"}
+	st := apply(t, e, src.ID, doc("dump", "Hex dump", "0x9f 0x3c", acl.Public), doc("1", "Parking", "north garage", acl.Public),
+		connector.Delete{ExternalID: "old"})
+	if st.Upserted != 2 || st.Deleted != 1 || st.Failed != 0 {
+		t.Fatalf("%+v", st)
+	}
+	if got := titles(t, e, "", engine.Request{Query: "0x9f dump", Mode: search.Keyword}); !slices.Equal(got, []string{"Hex dump"}) {
+		t.Errorf("keyword search finds %v", got)
+	}
+	if got := titles(t, e, "", engine.Request{Query: "north garage", Mode: search.Vector}); !slices.Equal(got, []string{"Parking"}) {
+		t.Errorf("vector search finds %v", got)
 	}
 }
 

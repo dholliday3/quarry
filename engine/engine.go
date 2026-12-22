@@ -286,7 +286,9 @@ func truncateUTF8(s string, n int) string {
 type prepared struct {
 	doc    model.Document
 	chunks []string
-	state  string // "new", "acl", "same"
+	// changed says its text, or how it is indexed, differs from what is
+	// stored, so its passages are written anew.
+	changed bool
 }
 
 func (e *Engine) contentHash(d connector.Document, text string) string {
@@ -412,87 +414,112 @@ func (e *Engine) upsertExpecting(ctx context.Context, f store.Fence, src model.S
 		}
 	}
 	var texts []string
+	acls := map[string][]string{} // pure ACL changes
+	hide := map[string][]string{} // stored versions, until replaced
 	for i := range preps {
 		p := &preps[i]
 		old, ok := states[p.doc.ID]
 		switch {
 		case ok && old.ContentHash == p.doc.ContentHash && (expect != nil || sameStrings(old.ACL, p.doc.ACL)):
 			// A rewrite carries the ACL it read; it never changes one.
-			p.state = "same"
+			unchanged++
 		case ok && old.ContentHash == p.doc.ContentHash:
-			p.state = "acl"
+			acls[p.doc.ID] = p.doc.ACL
 		default:
-			p.state = "new"
+			if ok && expect == nil {
+				if a := acl.Narrow(old.ACL, p.doc.ACL); !sameStrings(a, old.ACL) {
+					hide[p.doc.ID] = a
+				}
+			}
+			p.changed = true
 			var inputs []string
 			p.chunks, inputs = Passages(src, p.doc.Title, p.doc.Body)
 			texts = append(texts, inputs...)
 		}
 	}
+	// Permission changes come before embedding, so an endpoint that is down
+	// does not keep a document open to people who lost it. Where the text
+	// changes too, the stored text stays open only to people who may read
+	// both versions.
+	if upserted, err = e.setACLs(ctx, f, tenantID, acls); err != nil {
+		return upserted, unchanged, failed, err
+	}
+	if _, err = e.setACLs(ctx, f, tenantID, hide); err != nil {
+		return upserted, unchanged, failed, err
+	}
 	var vectors [][]float32
 	if len(texts) > 0 {
-		if vectors, err = e.embedPassages(ctx, texts); err != nil {
-			return 0, 0, 0, err
+		var dims int
+		if vectors, dims, err = e.embedPassages(ctx, texts); err != nil {
+			return upserted, unchanged, failed, err
 		}
 		if d, ok := e.Index.(dimsEnsurer); ok {
-			if err := d.EnsureDims(ctx, len(vectors[0])); err != nil {
-				return 0, 0, 0, err
+			if err := d.EnsureDims(ctx, dims); err != nil {
+				return upserted, unchanged, failed, err
 			}
 		}
 	}
 	next := 0
 	var writes []store.DocumentWrite
-	acls := map[string][]string{}
 	for _, p := range preps {
-		switch p.state {
-		case "same":
-			unchanged++
-		case "acl":
-			acls[p.doc.ID] = p.doc.ACL
-		case "new":
-			if src.ContentMode == model.IndexOnly {
-				// Passages keep the text search needs; the whole document is
-				// read live from the source when fetched.
-				p.doc.Body = ""
-			}
-			passages := make([]model.Passage, len(p.chunks))
-			for i, c := range p.chunks {
-				passages[i] = model.Passage{Text: c, Embedding: vectors[next]}
-				next++
-			}
-			w := store.DocumentWrite{Doc: p.doc, Passages: passages}
-			if expect != nil {
-				st := expect[p.doc.ID]
-				w.Expect = &st
-			}
-			writes = append(writes, w)
+		if !p.changed {
+			continue
 		}
-	}
-	changed, err := e.setACLs(ctx, f, tenantID, acls)
-	upserted += changed
-	if err != nil {
-		return upserted, unchanged, failed, err
+		if src.ContentMode == model.IndexOnly {
+			// Passages keep the text search needs; the whole document is
+			// read live from the source when fetched.
+			p.doc.Body = ""
+		}
+		passages := make([]model.Passage, len(p.chunks))
+		refused := 0
+		for i, c := range p.chunks {
+			passages[i] = model.Passage{Text: c, Embedding: vectors[next]}
+			if len(vectors[next]) == 0 {
+				refused++
+			}
+			next++
+		}
+		if refused > 0 {
+			e.Log.Warn("the embedding model refused part of a document; keyword search alone finds that part",
+				"source", sourceID, "external_id", p.doc.ExternalID, "passages", len(passages), "refused", refused)
+		}
+		w := store.DocumentWrite{Doc: p.doc, Passages: passages}
+		if expect != nil {
+			st := expect[p.doc.ID]
+			w.Expect = &st
+		}
+		writes = append(writes, w)
 	}
 	written, notWritten, err := e.write(ctx, f, src, writes)
 	return upserted + written, unchanged, failed + notWritten, err
 }
 
 // embedPassages embeds texts and checks that the embedder kept its side of
-// the bargain: one vector per text, all of one size. A misbehaving
-// endpoint would otherwise pair passages with the wrong vectors, or panic.
-func (e *Engine) embedPassages(ctx context.Context, texts []string) ([][]float32, error) {
+// the bargain: one vector per text (none for a text it refused), all of
+// one size, which is returned with them (0 if it refused every text). A
+// misbehaving endpoint would otherwise pair passages with the wrong
+// vectors, or panic.
+func (e *Engine) embedPassages(ctx context.Context, texts []string) ([][]float32, int, error) {
 	vectors, err := e.Embedder.EmbedPassages(ctx, texts)
 	if err != nil {
-		return nil, fmt.Errorf("embed: %w", err)
+		return nil, 0, fmt.Errorf("embed: %w", err)
 	}
 	if len(vectors) != len(texts) {
-		return nil, fmt.Errorf("embed: %d vectors for %d passages", len(vectors), len(texts))
+		return nil, 0, fmt.Errorf("embed: %d vectors for %d passages", len(vectors), len(texts))
 	}
+	dims := 0
 	for _, v := range vectors {
-		if len(v) == 0 || len(v) != len(vectors[0]) {
-			return nil, fmt.Errorf("embed: vectors of %d and %d dimensions in one batch", len(vectors[0]), len(v))
+		if len(v) == 0 {
+			continue
+		}
+		if dims == 0 {
+			dims = len(v)
+		}
+		if len(v) != dims {
+			return nil, 0, fmt.Errorf("embed: vectors of %d and %d dimensions in one batch", dims, len(v))
 		}
 	}
-	return vectors, nil
+	return vectors, dims, nil
 }
 
 // setACLs changes the ACLs of documents whose text is unchanged, in one
