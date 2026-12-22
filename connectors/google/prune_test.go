@@ -636,3 +636,27 @@ func TestDriveRunFailsWhenEveryUserIsBlocked(t *testing.T) {
 		t.Error("the next run did not read the new user list")
 	}
 }
+
+// A user refused Drive's API midway, in a shared drive's listing, is not
+// taken for crawled: the drive's files are read once they can be again.
+func TestDriveUserBlockedMidCrawlIsCrawledAgain(t *testing.T) {
+	w := sharedDriveWorld()
+	fake := newFakeGoogle(t, func() *gWorld { return w })
+	fake.refuse = func(who string, r *http.Request) string {
+		if who == "ben@acme.com" && r.URL.Query().Get("corpora") == "drive" {
+			return "domainPolicy"
+		}
+		return ""
+	}
+	d := fake.drive(t, map[string]any{"users": []string{"ben@acme.com", "eve@acme.com"}})
+	s := conformance.NewSink()
+	_, cur, _ := s.Run(t, d, "drive", "")
+	if _, ok := readCursor(t, cur).Tokens["ben@acme.com"]; ok || s.Doc("drive", "f-budget") == nil {
+		t.Error("ben counts as crawled, or his own files were not kept")
+	}
+	fake.refuse = nil
+	s.Run(t, d, "drive", cur)
+	if s.Doc("drive", "f-secret") == nil {
+		t.Error("the shared drive's files were never read")
+	}
+}

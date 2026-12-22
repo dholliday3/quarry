@@ -1042,8 +1042,9 @@ func (d *Drive) crawl(ctx context.Context, st *driveCursor, subject string, srv 
 		call = call.PageToken(st.Page)
 	}
 	list, err := call.Do()
-	if err != nil && st.Scopes[0] != "" && unreadable(err) {
-		// Not a member any more, or the drive is gone.
+	if err != nil && st.Scopes[0] != "" && unreadable(err) && !hasReason(err, "domainPolicy") {
+		// Not a member any more, or the drive is gone. (A user refused Drive
+		// altogether is not done with: they are crawled again later.)
 		d.auth.log.Warn("google_drive: passing over a shared drive its member can no longer list", "drive", st.Scopes[0], "user", subject, "error", err)
 		list, err = &drive.FileList{}, nil
 	}
