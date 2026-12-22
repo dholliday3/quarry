@@ -160,7 +160,7 @@ func TestAFailingSourceWaitsLongerEachTime(t *testing.T) {
 	if due() {
 		t.Error("the second wait should be longer than the first")
 	}
-	if err := st.RequestSync(ctx, testenv.Tenant, src.ID); err != nil || !due() {
+	if err := st.RequestSync(ctx, testenv.Tenant, src.ID, true); err != nil || !due() {
 		t.Errorf("a sync asked for by hand should not wait: %v", err)
 	}
 	for range 40 {

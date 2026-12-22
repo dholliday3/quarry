@@ -65,6 +65,7 @@ func Run(t *testing.T, f Factory) {
 		{"SyncHistoryAndSearchLog", activity},
 		{"ContentModeIsKept", contentModeIsKept},
 		{"FailedSourcesBackOff", failedSourcesBackOff},
+		{"CrashedRunIsDue", crashedRunIsDue},
 		{"ConcurrentSearchAndWrites", concurrentSearchAndWrites},
 		{"UpgradeYieldsToConcurrentChanges", upgradeYields},
 		{"ZeroMinSimilarityDropsOppositeMatches", zeroMinSimilarity},
@@ -931,36 +932,89 @@ func contentModeIsKept(t *testing.T, e *engine.Engine) {
 }
 
 func failedSourcesBackOff(t *testing.T, e *engine.Engine) {
+	old := store.RetryAfter
+	store.RetryAfter = 200 * time.Millisecond
+	defer func() { store.RetryAfter = old }()
 	ctx := context.Background()
 	src, err := e.Store.CreateSource(ctx, model.Source{TenantID: Tenant, Kind: "files", Name: "f"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	due := func() bool {
+		t.Helper()
 		srcs, err := e.Store.DueSources(ctx, time.Hour)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return slices.ContainsFunc(srcs, func(s model.Source) bool { return s.ID == src.ID })
 	}
+	run := func(result error) {
+		t.Helper()
+		f, _, err := e.Store.BeginSync(ctx, src.ID, "a", time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Store.EndSync(ctx, f, result); err != nil {
+			t.Fatal(err)
+		}
+	}
+	request := func(now bool) {
+		t.Helper()
+		if err := e.Store.RequestSync(ctx, Tenant, src.ID, now); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if !due() {
 		t.Fatal("a new source should be due")
+	}
+	run(nil)
+	if due() {
+		t.Fatal("due right after a good run")
+	}
+	request(false)
+	if !due() {
+		t.Fatal("a requested run should be due")
+	}
+	run(errors.New("boom"))
+	request(false) // as each Slack message does
+	if due() {
+		t.Fatal("a change notice should not skip the wait after a failure")
+	}
+	request(true)
+	if !due() {
+		t.Fatal("a person asking for a run skips the wait")
+	}
+	run(errors.New("boom"))
+	if due() {
+		t.Fatal("a source that just failed should wait before its next run")
+	}
+	time.Sleep(store.RetryAfter + 50*time.Millisecond)
+	if !due() {
+		t.Fatal("a requested run that failed should be tried again after its wait, not after the interval")
+	}
+}
+
+// A run cut short by a crash leaves its lease to lapse; the source is then
+// due, though its last good run is recent.
+func crashedRunIsDue(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src, err := e.Store.CreateSource(ctx, model.Source{TenantID: Tenant, Kind: "files", Name: "f"})
+	if err != nil {
+		t.Fatal(err)
 	}
 	f, _, err := e.Store.BeginSync(ctx, src.ID, "a", time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.Store.EndSync(ctx, f, errors.New("boom")); err != nil {
+	if err := e.Store.EndSync(ctx, f, nil); err != nil {
 		t.Fatal(err)
 	}
-	if due() {
-		t.Fatal("a source that just failed should wait before its next run")
-	}
-	if err := e.Store.RequestSync(ctx, Tenant, src.ID); err != nil {
+	if _, _, err := e.Store.BeginSync(ctx, src.ID, "a", 50*time.Millisecond); err != nil {
 		t.Fatal(err)
 	}
-	if !due() {
-		t.Fatal("asking for a run overrides the wait")
+	time.Sleep(100 * time.Millisecond)
+	if srcs, err := e.Store.DueSources(ctx, time.Hour); err != nil || len(srcs) != 1 {
+		t.Fatalf("due after the crashed run's lease lapsed: %v %v", srcs, err)
 	}
 }
 

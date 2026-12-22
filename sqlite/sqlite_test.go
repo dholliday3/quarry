@@ -371,13 +371,26 @@ func TestReopenFreesSyncLeases(t *testing.T) {
 		t.Fatal(err)
 	}
 	db.EnsureTenant(ctx, tenant, "T")
-	src := source(t, db, "s")
+	src, err := db.CreateSource(ctx, model.Source{TenantID: tenant, Kind: "files", Name: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	good, _, err := db.BeginSync(ctx, src.ID, "gone", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EndSync(ctx, good, nil); err != nil {
+		t.Fatal(err)
+	}
 	old, _, err := db.BeginSync(ctx, src.ID, "gone", time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
 	db.Close() // as if the process stopped mid-run
 	db = openAt(t, path)
+	if due, err := db.DueSources(ctx, time.Hour); err != nil || len(due) != 1 {
+		t.Fatalf("the run cut short should be due again: %v %v", due, err)
+	}
 	f, _, err := db.BeginSync(ctx, src.ID, "new", time.Hour)
 	if err != nil {
 		t.Fatalf("a lease from a stopped process should be free on open: %v", err)

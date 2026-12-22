@@ -654,7 +654,7 @@ func (s *server) syncSource(w http.ResponseWriter, r *http.Request, c *caller) e
 	if !s.work.start() {
 		return newError(http.StatusServiceUnavailable, "shutting_down", "the server is shutting down")
 	}
-	if err := s.Engine.Store.RequestSync(r.Context(), c.tenant, src.ID); err != nil {
+	if err := s.Engine.Store.RequestSync(r.Context(), c.tenant, src.ID, true); err != nil {
 		s.work.done()
 		if errors.Is(err, store.ErrNotFound) {
 			return notFound("source")
@@ -686,7 +686,7 @@ func (s *server) runChangedSync(src model.Source) {
 	if !errors.Is(err, store.ErrFenced) {
 		return // SyncOnce records and logs a run's outcome itself
 	}
-	if err := s.Engine.Store.RequestSync(s.ctx, src.TenantID, src.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
+	if err := s.Engine.Store.RequestSync(s.ctx, src.TenantID, src.ID, true); err != nil && !errors.Is(err, store.ErrNotFound) {
 		s.Log.Warn("could not request a sync after a config change", "source", src.ID, "error", err)
 		return
 	}

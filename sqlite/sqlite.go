@@ -159,9 +159,12 @@ func Open(ctx context.Context, path string, opt Options) (*DB, error) {
 	}
 	// The file lock means no other process runs syncs on this file, so a
 	// lease still held is from a process that stopped mid-run: free it
-	// rather than wait for it to lapse. lease_run stays, so fences of the
-	// old run never match again.
-	if _, err := db.w.ExecContext(ctx, `UPDATE sources SET lease_until = NULL, lease_holder = '' WHERE lease_until IS NOT NULL`); err != nil {
+	// rather than wait for it to lapse, and ask for the run again, since it
+	// was cut short. lease_run stays, so fences of the old run never match
+	// again.
+	if _, err := db.w.ExecContext(ctx, `UPDATE sources SET lease_until = NULL, lease_holder = '',
+			sync_requested_at = CASE WHEN kind = 'push' THEN sync_requested_at ELSE COALESCE(sync_requested_at, ?) END
+		WHERE lease_until IS NOT NULL`, nowMS()); err != nil {
 		return fail(fmt.Errorf("sqlite: free sync leases: %w", err))
 	}
 	if db.r, err = sql.Open("sqlite", u+"?_pragma=query_only(1)&"+pragmas); err != nil {

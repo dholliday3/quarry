@@ -456,24 +456,25 @@ func (db *DB) ReadableSources(ctx context.Context, tenantID string, tokens, amon
 	return out, err
 }
 
-// RequestSync asks for a run as soon as the server is free.
-func (db *DB) RequestSync(ctx context.Context, tenantID, id string) error {
-	return affected(db.plain(ctx, `UPDATE sources SET sync_requested_at = COALESCE(sync_requested_at, ?) WHERE tenant_id = ? AND id = ?`, nowMS(), tenantID, id))
+// RequestSync asks for a run as soon as the server is free; see
+// store.Backend.
+func (db *DB) RequestSync(ctx context.Context, tenantID, id string, now bool) error {
+	return affected(db.plain(ctx, `UPDATE sources SET sync_requested_at = COALESCE(sync_requested_at, ?),
+			failures = CASE WHEN ? THEN 0 ELSE failures END
+		WHERE tenant_id = ? AND id = ?`, nowMS(), now, tenantID, id))
 }
 
-// DueSources lists sources to sync now: requested, or not synced within
-// interval and not waiting after a failure (store.RetryAfter, doubling with
-// each failure up to interval). Push sources are never due.
+// DueSources lists sources to sync now, by the same rules as Postgres (see
+// store.Store.DueSources).
 func (db *DB) DueSources(ctx context.Context, interval time.Duration) ([]model.Source, error) {
 	now := nowMS()
 	iv, retry := interval.Milliseconds(), store.RetryAfter.Milliseconds()
 	return db.sources(ctx, `
 		SELECT `+sourceCols+` FROM sources
 		WHERE kind <> 'push'
-		  AND (lease_until IS NULL OR lease_until < ?)
-		  AND (sync_requested_at IS NOT NULL
-		    OR ((last_sync_at IS NULL OR last_sync_at < ?)
-		      AND (failures = 0 OR failed_at < ? - min(?, ? * (1 << (min(failures, 30) - 1))))))
+		  AND (lease_until < ? OR (lease_until IS NULL AND CASE WHEN failures = 0
+		    THEN sync_requested_at IS NOT NULL OR last_sync_at IS NULL OR last_sync_at < ?
+		    ELSE failed_at < ? - min(?, ? * (1 << (min(failures, 30) - 1))) END))
 		ORDER BY sync_requested_at IS NULL, sync_requested_at, last_sync_at IS NOT NULL, last_sync_at`,
 		now, now, now-iv, now, iv, retry)
 }
