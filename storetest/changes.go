@@ -191,7 +191,7 @@ func changeLogWritePaths(t *testing.T, e *engine.Engine) {
 	}
 	d := docs[id("1")]
 	d.TenantID, d.Title = Tenant, "Roadmap (renamed)"
-	if err := e.Store.PutDocument(ctx, store.Fence{}, d, nil, e.Embedder.Model()); err != nil {
+	if err := e.Store.PutDocuments(ctx, store.Fence{}, []store.DocumentWrite{{Doc: d}}, e.Embedder.Model()); err != nil {
 		t.Fatal(err)
 	}
 	expect(t, e, &cur, "a write of the title only")
@@ -200,22 +200,20 @@ func changeLogWritePaths(t *testing.T, e *engine.Engine) {
 	apply(t, e, src.ID, linked("1", "Roadmap", "Next year, revised", "https://wiki.example/1", acl.Public))
 	expect(t, e, &cur, "new content", "https://wiki.example/1 "+version(t, e, id("1")))
 
-	// ACL changes: the engine's SetACL event, the backend's SetACL and
-	// SetACLs, and an upsert whose ACL alone changed.
+	// ACL changes: the engine's SetACL event, the backend's SetACLs, and an
+	// upsert whose ACL alone changed.
 	apply(t, e, src.ID, connector.SetACL{ExternalID: "2", ACL: []string{"user:ana@example.com", "user:bob@example.com"}})
 	expect(t, e, &cur, "a SetACL event", id("2")+" "+version(t, e, id("2")))
 	apply(t, e, src.ID, connector.SetACL{ExternalID: "2", ACL: []string{"user:bob@example.com", "user:ana@example.com"}})
 	expect(t, e, &cur, "a SetACL event that changes only the order")
-	if err := e.Store.SetACL(ctx, store.Fence{}, Tenant, id("2"), []string{acl.Public}); err != nil {
+	if _, err := e.Store.SetACLs(ctx, store.Fence{}, Tenant, map[string][]string{id("2"): {acl.Public}}); err != nil {
 		t.Fatal(err)
 	}
-	expect(t, e, &cur, "SetACL", id("2")+" "+version(t, e, id("2")))
-	if bw, ok := e.Store.(store.BatchWriter); ok {
-		if _, err := bw.SetACLs(ctx, store.Fence{}, Tenant, map[string][]string{id("1"): {"domain:example.com"}, id("2"): {acl.Public}}); err != nil {
-			t.Fatal(err)
-		}
-		expect(t, e, &cur, "SetACLs (one changed)", "https://wiki.example/1 "+version(t, e, id("1")))
+	expect(t, e, &cur, "SetACLs", id("2")+" "+version(t, e, id("2")))
+	if _, err := e.Store.SetACLs(ctx, store.Fence{}, Tenant, map[string][]string{id("1"): {"domain:example.com"}, id("2"): {acl.Public}}); err != nil {
+		t.Fatal(err)
 	}
+	expect(t, e, &cur, "SetACLs (one changed)", "https://wiki.example/1 "+version(t, e, id("1")))
 	apply(t, e, src.ID, linked("1", "Roadmap", "Next year, revised", "https://wiki.example/1", acl.Public))
 	expect(t, e, &cur, "an upsert of a new ACL", "https://wiki.example/1 "+version(t, e, id("1")))
 
@@ -526,7 +524,7 @@ func changeLogBeforeVersionHashes(t *testing.T, e *engine.Engine) {
 	}
 	// As stored before the column: no version hash.
 	d.TenantID, d.VersionHash = Tenant, ""
-	if err := e.Store.PutDocument(ctx, store.Fence{}, d, nil, e.Embedder.Model()); err != nil {
+	if err := e.Store.PutDocuments(ctx, store.Fence{}, []store.DocumentWrite{{Doc: d}}, e.Embedder.Model()); err != nil {
 		t.Fatal(err)
 	}
 	var cur store.ChangeCursor
@@ -790,7 +788,7 @@ func changeLogFillsVersionHashes(t *testing.T, e *engine.Engine) {
 	src := source(t, e, "docs")
 	put := func(d model.Document) {
 		t.Helper()
-		if err := e.Store.PutDocument(ctx, store.Fence{}, d, nil, e.Embedder.Model()); err != nil {
+		if err := e.Store.PutDocuments(ctx, store.Fence{}, []store.DocumentWrite{{Doc: d}}, e.Embedder.Model()); err != nil {
 			t.Fatal(err)
 		}
 	}

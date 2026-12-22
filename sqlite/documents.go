@@ -61,15 +61,9 @@ func writeACL(ctx context.Context, tx *sql.Tx, docID string, acl []string) error
 	return err
 }
 
-// PutDocument writes a document and replaces its passages. A document
-// whose source keeps only an index (no full text here) is written with an
-// empty Body.
-func (db *DB) PutDocument(ctx context.Context, f store.Fence, d model.Document, passages []model.Passage, embedModel string) error {
-	return db.PutDocuments(ctx, f, []store.DocumentWrite{{Doc: d, Passages: passages}}, embedModel)
-}
-
-// PutDocuments writes several documents in one transaction, as
-// store.BatchWriter asks: one commit (and one fsync) for the whole batch.
+// PutDocuments writes documents and replaces their passages, in one
+// transaction: one commit (and one fsync) for the whole batch. A document
+// whose source keeps only an index (no full text here) has an empty Body.
 func (db *DB) PutDocuments(ctx context.Context, f store.Fence, docs []store.DocumentWrite, embedModel string) error {
 	if len(docs) == 0 {
 		return nil
@@ -144,32 +138,8 @@ func (db *DB) PutDocuments(ctx context.Context, f store.Fence, docs []store.Docu
 	return dataError(err)
 }
 
-// SetACL changes who can see a document, leaving its text alone.
-func (db *DB) SetACL(ctx context.Context, f store.Fence, tenantID, docID string, acl []string) error {
-	if acl == nil {
-		acl = []string{}
-	}
-	return db.write(ctx, func(tx *sql.Tx, ch *change) error {
-		if err := checkFence(ctx, tx, f); err != nil {
-			return err
-		}
-		res, err := tx.ExecContext(ctx, `UPDATE documents SET acl = ? WHERE id = ? AND tenant_id = ?`, list(acl), docID, tenantID)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return store.ErrNotFound
-		}
-		if err := writeACL(ctx, tx, docID, acl); err != nil {
-			return err
-		}
-		ch.setACL(docID, acl)
-		return nil
-	})
-}
-
-// SetACLs changes who can see several documents in one transaction,
-// skipping documents that no longer exist.
+// SetACLs changes who can see documents, leaving their text alone, in one
+// transaction. It skips documents that no longer exist.
 func (db *DB) SetACLs(ctx context.Context, f store.Fence, tenantID string, acls map[string][]string) (int, error) {
 	if len(acls) == 0 {
 		return 0, nil

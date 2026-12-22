@@ -15,8 +15,13 @@ import (
 type Backend interface {
 	// Documents and passages.
 	DocStates(ctx context.Context, ids []string) (map[string]DocState, error)
-	PutDocument(ctx context.Context, f Fence, d model.Document, passages []model.Passage, embedModel string) error
-	SetACL(ctx context.Context, f Fence, tenantID, docID string, acl []string) error
+	// PutDocuments writes documents, with their passages, in one
+	// transaction.
+	PutDocuments(ctx context.Context, f Fence, docs []DocumentWrite, embedModel string) error
+	// SetACLs changes the ACLs of documents (by id) in one transaction and
+	// returns how many it changed. Documents that no longer exist are
+	// skipped.
+	SetACLs(ctx context.Context, f Fence, tenantID string, acls map[string][]string) (int, error)
 	DeleteDocuments(ctx context.Context, f Fence, tenantID, sourceID string, externalIDs []string) (int64, error)
 	Retain(ctx context.Context, f Fence, tenantID, sourceID string, keep []string, from, to string) (int64, error)
 	Documents(ctx context.Context, tenantID string, ids []string, withBody bool) (map[string]model.Document, error)
@@ -94,16 +99,4 @@ type Backend interface {
 	RecordPush(ctx context.Context, sourceID string) error
 }
 
-// BatchWriter is implemented by backends that write several documents in
-// one transaction; the engine uses it when present.
-type BatchWriter interface {
-	PutDocuments(ctx context.Context, f Fence, docs []DocumentWrite, embedModel string) error
-	// SetACLs changes the ACLs of documents (by id) and returns how many
-	// it changed. Documents that no longer exist are skipped.
-	SetACLs(ctx context.Context, f Fence, tenantID string, acls map[string][]string) (int, error)
-}
-
-var (
-	_ Backend     = (*Store)(nil)
-	_ BatchWriter = (*Store)(nil)
-)
+var _ Backend = (*Store)(nil)

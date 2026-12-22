@@ -73,7 +73,7 @@ func TestCascadesLogRemovals(t *testing.T) {
 	}
 	d := model.Document{ID: model.DocumentID(theirs.ID, "x"), TenantID: "gone", SourceID: theirs.ID, ExternalID: "x",
 		Title: "X", ContentHash: "h", ACL: []string{acl.Public}}
-	if err := db.PutDocument(ctx, store.Fence{}, d, nil, "m"); err != nil {
+	if err := db.PutDocuments(ctx, store.Fence{}, []store.DocumentWrite{{Doc: d}}, "m"); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.ExecRaw(ctx, `DELETE FROM tenants WHERE id = 'gone'`); err != nil {
@@ -129,7 +129,7 @@ func TestFileGainsTheChangeLog(t *testing.T) {
 		db.Close()
 	}
 	db = openAt(t, path)
-	if err := db.SetACL(ctx, store.Fence{}, tenant, old, []string{"user:ana@example.com"}); err != nil {
+	if _, err := db.SetACLs(ctx, store.Fence{}, tenant, map[string][]string{old: {"user:ana@example.com"}}); err != nil {
 		t.Fatal(err)
 	}
 	p, err := db.Changes(ctx, tenant, store.ChangeCursor{}, 10, nil)

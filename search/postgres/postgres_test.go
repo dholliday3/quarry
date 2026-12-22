@@ -76,7 +76,7 @@ func TestOpenRebuildsMissingVectorIndexes(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := model.Document{ID: model.DocumentID(src.ID, "1"), TenantID: "t", SourceID: src.ID, ExternalID: "1", Title: "One", ContentHash: "h", ACL: []string{"public"}}
-	if err := st.PutDocument(ctx, store.Fence{}, d, []model.Passage{{Text: "one", Embedding: make([]float32, 8)}}, "m"); err != nil {
+	if err := st.PutDocuments(ctx, store.Fence{}, []store.DocumentWrite{{Doc: d, Passages: []model.Passage{{Text: "one", Embedding: make([]float32, 8)}}}}, "m"); err != nil {
 		t.Fatal(err)
 	}
 	if indexExists(t, st, "passages_hnsw_8") {

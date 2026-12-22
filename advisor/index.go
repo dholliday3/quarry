@@ -24,7 +24,7 @@ func groupOf(id string) string {
 // index writes docs the way the engine does: passages built by
 // engine.Passages, embedded in batches, each document in its group, one transaction per
 // batch. It returns how many passages it wrote.
-func index(ctx context.Context, w store.BatchWriter, e embed.Embedder, tenant, sourceID string, docs []SampleDoc) (int, error) {
+func index(ctx context.Context, w store.Backend, e embed.Embedder, tenant, sourceID string, docs []SampleDoc) (int, error) {
 	passages := 0
 	for start := 0; start < len(docs); start += embed.Batch {
 		batch := docs[start:min(start+embed.Batch, len(docs))]

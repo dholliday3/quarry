@@ -1228,7 +1228,7 @@ func writeAfterEndSync(t *testing.T, e *engine.Engine) {
 	}
 }
 
-// SetACL with another tenant changes nothing.
+// SetACLs with another tenant changes nothing.
 func setACLStaysInTenant(t *testing.T, e *engine.Engine) {
 	ctx := context.Background()
 	src := source(t, e, "docs")
@@ -1237,11 +1237,11 @@ func setACLStaysInTenant(t *testing.T, e *engine.Engine) {
 	if err := e.Store.EnsureTenant(ctx, "other", "Other"); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.Store.SetACL(ctx, store.Fence{}, "other", id, []string{acl.Public}); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("SetACL in another tenant: got %v, want ErrNotFound", err)
+	if n, err := e.Store.SetACLs(ctx, store.Fence{}, "other", map[string][]string{id: {acl.Public}}); err != nil || n != 0 {
+		t.Fatalf("SetACLs in another tenant changed %d, %v", n, err)
 	}
 	if got := indexTitles(t, e, search.Keyword, "merger", []string{acl.Public}); len(got) != 0 {
-		t.Fatalf("another tenant's SetACL opened the document: %v", got)
+		t.Fatalf("another tenant's SetACLs opened the document: %v", got)
 	}
 }
 
@@ -1368,7 +1368,7 @@ func unstorableIDs(t *testing.T, e *engine.Engine) {
 	// An id that fit before ids were checked.
 	d := model.Document{ID: model.DocumentID(src.ID, older), TenantID: Tenant, SourceID: src.ID, ExternalID: older,
 		Title: "Older", ContentHash: "h", ACL: []string{acl.Public}}
-	if err := e.Store.PutDocument(ctx, store.Fence{}, d, []model.Passage{{Text: "zebra older"}}, e.Embedder.Model()); err != nil {
+	if err := e.Store.PutDocuments(ctx, store.Fence{}, []store.DocumentWrite{{Doc: d, Passages: []model.Passage{{Text: "zebra older"}}}}, e.Embedder.Model()); err != nil {
 		t.Fatal(err)
 	}
 	st, err := e.Apply(ctx, store.Fence{}, Tenant, src.ID, []connector.Event{

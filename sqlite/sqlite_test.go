@@ -61,7 +61,7 @@ func put(t testing.TB, db *sqlite.DB, f store.Fence, sourceID, extID, title, tex
 	for _, c := range chunk.Text(title + "\n\n" + text) {
 		ps = append(ps, model.Passage{Text: c, Embedding: emb.One(c)})
 	}
-	if err := db.PutDocument(context.Background(), f, d, ps, emb.Model()); err != nil {
+	if err := db.PutDocuments(context.Background(), f, []store.DocumentWrite{{Doc: d, Passages: ps}}, emb.Model()); err != nil {
 		t.Fatal(err)
 	}
 	return d.ID
@@ -230,7 +230,7 @@ func TestDeleteSourceDropsEveryVector(t *testing.T) {
 	src := source(t, db, "s")
 	// A document written under another tenant than its source's.
 	d := model.Document{ID: "odd", TenantID: "other", SourceID: src.ID, ExternalID: "odd", Title: "Odd", ACL: []string{acl.Public}, ContentHash: "h"}
-	if err := db.PutDocument(ctx, store.Fence{}, d, []model.Passage{{Text: "odd", Embedding: emb.One("odd")}}, emb.Model()); err != nil {
+	if err := db.PutDocuments(ctx, store.Fence{}, []store.DocumentWrite{{Doc: d, Passages: []model.Passage{{Text: "odd", Embedding: emb.One("odd")}}}}, emb.Model()); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.DeleteSource(ctx, tenant, src.ID); err != nil {
@@ -432,7 +432,7 @@ func TestReopenFreesSyncLeases(t *testing.T) {
 func TestConstraintFailuresAreDataErrors(t *testing.T) {
 	db := open(t)
 	d := model.Document{ID: "doc_x", TenantID: tenant, SourceID: "no-such-source", ExternalID: "x", Title: "X", ACL: []string{acl.Public}}
-	err := db.PutDocument(context.Background(), store.Fence{}, d, nil, emb.Model())
+	err := db.PutDocuments(context.Background(), store.Fence{}, []store.DocumentWrite{{Doc: d}}, emb.Model())
 	if err == nil || !store.IsDataError(err) {
 		t.Fatalf("got %v, want a data error", err)
 	}
@@ -446,7 +446,7 @@ func TestTooBigIsADataError(t *testing.T) {
 	db.LimitLength(t, 4096)
 	d := model.Document{ID: model.DocumentID(src.ID, "x"), TenantID: tenant, SourceID: src.ID, ExternalID: "x", Title: "X",
 		ACL: []string{acl.Public}, Body: strings.Repeat("x", 8192)}
-	err := db.PutDocument(context.Background(), store.Fence{}, d, nil, emb.Model())
+	err := db.PutDocuments(context.Background(), store.Fence{}, []store.DocumentWrite{{Doc: d}}, emb.Model())
 	if err == nil || !store.IsDataError(err) {
 		t.Fatalf("got %v, want a data error", err)
 	}

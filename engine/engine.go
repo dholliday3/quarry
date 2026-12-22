@@ -610,8 +610,8 @@ func (e *Engine) embedPassages(ctx context.Context, texts []string) ([][]float32
 }
 
 // setACLs changes the ACLs of documents, by external id, whose text is
-// unchanged, in one transaction when the backend can. A document deleted
-// since its state was read is skipped: the delete is newer than the change.
+// unchanged, in one transaction. A document deleted since its state was
+// read is skipped: the delete is newer than the change.
 // If the store refuses what an ACL holds (a token too long for its index),
 // each is changed alone, and a document whose ACL still cannot be stored is
 // removed and counted, as in write: keeping it would keep it open to the
@@ -624,38 +624,36 @@ func (e *Engine) setACLs(ctx context.Context, f store.Fence, src model.Source, a
 	for ext, tokens := range acls {
 		byID[model.DocumentID(src.ID, ext)] = tokens
 	}
-	if bw, ok := e.Store.(store.BatchWriter); ok {
-		changed, err = bw.SetACLs(ctx, f, src.TenantID, byID)
-		if err == nil || !perDocument(ctx, err) {
-			return changed, 0, err
-		}
-		changed = 0
+	changed, err = e.Store.SetACLs(ctx, f, src.TenantID, byID)
+	if err == nil || !perDocument(ctx, err) {
+		return changed, 0, err
 	}
-	for ext, tokens := range acls {
-		err := e.Store.SetACL(ctx, f, src.TenantID, model.DocumentID(src.ID, ext), tokens)
-		switch {
-		case err == nil:
-			changed++
-		case errors.Is(err, store.ErrNotFound):
-		case !perDocument(ctx, err):
+	changed = 0
+	for ext := range acls {
+		id := model.DocumentID(src.ID, ext)
+		n, err := e.Store.SetACLs(ctx, f, src.TenantID, map[string][]string{id: byID[id]})
+		if err == nil {
+			changed += n
+			continue
+		}
+		if !perDocument(ctx, err) {
 			return changed, failed, err
-		default:
-			failed++
-			e.Log.Warn("could not store a document's new ACL; removing the document", "source", src.ID, "external_id", ext, "error", err)
-			if _, err := e.Store.DeleteDocuments(ctx, f, src.TenantID, src.ID, []string{ext}); err != nil {
-				return changed, failed, err
-			}
+		}
+		failed++
+		e.Log.Warn("could not store a document's new ACL; removing the document", "source", src.ID, "external_id", ext, "error", err)
+		if _, err := e.Store.DeleteDocuments(ctx, f, src.TenantID, src.ID, []string{ext}); err != nil {
+			return changed, failed, err
 		}
 	}
 	return changed, failed, nil
 }
 
-// write stores documents, in one transaction when the backend can. If that
-// fails because of what a document holds, each document is written alone,
-// and a document that still fails is removed and counted, so one bad item
-// cannot stall a source's sync (and its deletions and permission changes)
-// forever. Any other failure, such as a deadlock or a timeout, is returned
-// so the run is retried with nothing removed.
+// write stores documents in one transaction. If that fails because of what
+// a document holds, each document is written alone, and a document that
+// still fails is removed and counted, so one bad item cannot stall a
+// source's sync (and its deletions and permission changes) forever. Any
+// other failure, such as a deadlock or a timeout, is returned so the run is
+// retried with nothing removed.
 //
 // A conditional write (a rewrite, see DocumentWrite.Expect) that fails
 // keeps the stored copy: it was written by the source, and only the
@@ -664,26 +662,16 @@ func (e *Engine) write(ctx context.Context, f store.Fence, src model.Source, wri
 	if len(writes) == 0 {
 		return 0, 0, nil
 	}
-	bw, batches := e.Store.(store.BatchWriter)
-	if batches {
-		err := e.putDocuments(ctx, bw, f, writes)
-		if err == nil {
-			return len(writes), 0, nil
-		}
-		if !perDocument(ctx, err) {
-			return 0, 0, err
-		}
+	err := e.putDocuments(ctx, f, writes)
+	if err == nil {
+		return len(writes), 0, nil
+	}
+	if !perDocument(ctx, err) {
+		return 0, 0, err
 	}
 	written, failed := 0, 0
 	for _, w := range writes {
-		var err error
-		if batches {
-			err = e.putDocuments(ctx, bw, f, []store.DocumentWrite{w})
-		} else if w.Expect == nil {
-			err = e.Store.PutDocument(ctx, f, w.Doc, w.Passages, e.Embedder.Model())
-		} else {
-			return written, failed, errors.New("this backend cannot write conditionally")
-		}
+		err := e.putDocuments(ctx, f, []store.DocumentWrite{w})
 		if err == nil {
 			written++
 			continue
@@ -747,10 +735,10 @@ const (
 // failing the whole upgrade until the next start; a sync's own write is
 // not, since its run is retried as a whole. Being conditional, a retried
 // rewrite still leaves alone whatever the sync changed.
-func (e *Engine) putDocuments(ctx context.Context, bw store.BatchWriter, f store.Fence, writes []store.DocumentWrite) error {
+func (e *Engine) putDocuments(ctx context.Context, f store.Fence, writes []store.DocumentWrite) error {
 	wait := conflictBackoff
 	for try := 0; ; try++ {
-		err := bw.PutDocuments(ctx, f, writes, e.Embedder.Model())
+		err := e.Store.PutDocuments(ctx, f, writes, e.Embedder.Model())
 		if err == nil || writes[0].Expect == nil || try == conflictRetries || !store.IsConflict(err) {
 			return err
 		}

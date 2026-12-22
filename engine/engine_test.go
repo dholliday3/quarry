@@ -360,7 +360,4 @@ func TestWritesAfterTheLeaseEndedAreFenced(t *testing.T) {
 	if _, err := e.Apply(ctx, f, testenv.Tenant, src.ID, []connector.Event{doc("1", "Late", "late write", acl.Public)}); !errors.Is(err, store.ErrFenced) {
 		t.Fatalf("got %v, want ErrFenced", err)
 	}
-	if err := e.Store.SetACL(ctx, store.Fence{}, "another-tenant", "doc_x", []string{acl.Public}); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("SetACL across tenants: %v", err)
-	}
 }

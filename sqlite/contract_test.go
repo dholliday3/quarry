@@ -7,7 +7,6 @@ import (
 )
 
 var (
-	_ store.Backend     = (*sqlite.DB)(nil)
-	_ store.BatchWriter = (*sqlite.DB)(nil)
-	_ search.Index      = (*sqlite.DB)(nil)
+	_ store.Backend = (*sqlite.DB)(nil)
+	_ search.Index  = (*sqlite.DB)(nil)
 )

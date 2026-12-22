@@ -57,7 +57,7 @@ func TestCascadesLogRemovals(t *testing.T) {
 	want := []string{model.DocumentID(src.ID, "a"), model.DocumentID(src.ID, "b")}
 	slices.Sort(want)
 	for _, ext := range []string{"a", "b"} {
-		if err := st.PutDocument(ctx, store.Fence{}, document(src.ID, ext), nil, "m"); err != nil {
+		if err := st.PutDocuments(ctx, store.Fence{}, []store.DocumentWrite{{Doc: document(src.ID, ext)}}, "m"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -77,7 +77,7 @@ func TestCascadesLogRemovals(t *testing.T) {
 	}
 	d := document(theirs.ID, "x")
 	d.TenantID = "gone"
-	if err := st.PutDocument(ctx, store.Fence{}, d, nil, "m"); err != nil {
+	if err := st.PutDocuments(ctx, store.Fence{}, []store.DocumentWrite{{Doc: d}}, "m"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.Pool.Exec(ctx, `DELETE FROM tenants WHERE id = 'gone'`); err != nil {
@@ -99,7 +99,7 @@ func TestChunkedDeleteSourceLogsEveryDocument(t *testing.T) {
 	for i := range 5 {
 		d := document(src.ID, fmt.Sprint(i))
 		want = append(want, d.ID)
-		if err := st.PutDocument(ctx, store.Fence{}, d, nil, "m"); err != nil {
+		if err := st.PutDocuments(ctx, store.Fence{}, []store.DocumentWrite{{Doc: d}}, "m"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -183,7 +183,7 @@ func TestDatabaseGainsTheChangeLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	old := document(src.ID, "old")
-	if err := st.PutDocument(ctx, store.Fence{}, old, nil, "m"); err != nil {
+	if err := st.PutDocuments(ctx, store.Fence{}, []store.DocumentWrite{{Doc: old}}, "m"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.Pool.Exec(ctx, `DROP TRIGGER documents_log_change ON documents; DROP FUNCTION quarry_log_document_change();
@@ -205,7 +205,7 @@ func TestDatabaseGainsTheChangeLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	if err := st.SetACL(ctx, store.Fence{}, testenv.Tenant, old.ID, []string{"user:ana@example.com"}); err != nil {
+	if _, err := st.SetACLs(ctx, store.Fence{}, testenv.Tenant, map[string][]string{old.ID: {"user:ana@example.com"}}); err != nil {
 		t.Fatal(err)
 	}
 	var p store.ChangePage
@@ -246,7 +246,7 @@ func TestLongURLs(t *testing.T) {
 	long := "https://docs.example/" + hex.EncodeToString(b)
 	d := document(src.ID, "long")
 	d.URL = long
-	if err := st.PutDocument(ctx, store.Fence{}, d, nil, "m"); err != nil {
+	if err := st.PutDocuments(ctx, store.Fence{}, []store.DocumentWrite{{Doc: d}}, "m"); err != nil {
 		t.Fatalf("writing a %d-byte url: %v", len(long), err)
 	}
 	found := func(st *store.Store) {
@@ -266,7 +266,7 @@ func TestLongURLs(t *testing.T) {
 	}
 	d2 := document(src.ID, "long2")
 	d2.URL = long + "/2"
-	if err := st.PutDocument(ctx, store.Fence{}, d2, nil, "m"); err != nil {
+	if err := st.PutDocuments(ctx, store.Fence{}, []store.DocumentWrite{{Doc: d2}}, "m"); err != nil {
 		t.Fatal(err)
 	}
 	st.Close()
@@ -391,7 +391,7 @@ func TestPreReleaseLogIsReplaced(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.PutDocument(ctx, store.Fence{}, document(src.ID, "a"), nil, "m"); err != nil {
+	if err := st.PutDocuments(ctx, store.Fence{}, []store.DocumentWrite{{Doc: document(src.ID, "a")}}, "m"); err != nil {
 		t.Fatalf("writing into the new log: %v", err)
 	}
 }
@@ -416,7 +416,7 @@ func TestRestoredLogStartsOver(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, ext := range []string{"a", "b"} {
-		if err := st.PutDocument(ctx, store.Fence{}, document(src.ID, ext), nil, "m"); err != nil {
+		if err := st.PutDocuments(ctx, store.Fence{}, []store.DocumentWrite{{Doc: document(src.ID, ext)}}, "m"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -447,7 +447,7 @@ func TestRestoredLogStartsOver(t *testing.T) {
 	if _, err := st.Changes(ctx, testenv.Tenant, before.Next, 10, nil); !errors.Is(err, store.ErrCursorExpired) {
 		t.Errorf("a cursor of the log before: %v", err)
 	}
-	if err := st.PutDocument(ctx, store.Fence{}, document(src.ID, "c"), nil, "m"); err != nil {
+	if err := st.PutDocuments(ctx, store.Fence{}, []store.DocumentWrite{{Doc: document(src.ID, "c")}}, "m"); err != nil {
 		t.Fatal(err)
 	}
 	var got []string
@@ -488,7 +488,7 @@ func TestMigrationBesideWritesKeepsTheLog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.PutDocument(ctx, store.Fence{}, document(src.ID, "a"), nil, "m"); err != nil {
+	if err := st.PutDocuments(ctx, store.Fence{}, []store.DocumentWrite{{Doc: document(src.ID, "a")}}, "m"); err != nil {
 		t.Fatal(err)
 	}
 	logID := func() string {
@@ -516,7 +516,7 @@ func TestMigrationBesideWritesKeepsTheLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	// ...another server writes and commits under a later one...
-	if err := st.PutDocument(ctx, store.Fence{}, document(src.ID, "b"), nil, "m"); err != nil {
+	if err := st.PutDocuments(ctx, store.Fence{}, []store.DocumentWrite{{Doc: document(src.ID, "b")}}, "m"); err != nil {
 		t.Fatal(err)
 	}
 	// ...and then the migration runs.
@@ -572,7 +572,7 @@ func TestMovedDatabaseStartsTheLogOver(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.PutDocument(ctx, store.Fence{}, document(src.ID, "a"), nil, "m"); err != nil {
+	if err := st.PutDocuments(ctx, store.Fence{}, []store.DocumentWrite{{Doc: document(src.ID, "a")}}, "m"); err != nil {
 		t.Fatal(err)
 	}
 	before := changesOf(t, st, store.ChangeCursor{}, 1)
@@ -634,7 +634,7 @@ func TestOlderCopyExpiresNewerCursors(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, ext := range []string{"a", "b", "c"} {
-		if err := st.PutDocument(ctx, store.Fence{}, document(src.ID, ext), nil, "m"); err != nil {
+		if err := st.PutDocuments(ctx, store.Fence{}, []store.DocumentWrite{{Doc: document(src.ID, ext)}}, "m"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -659,7 +659,7 @@ func TestOlderCopyExpiresNewerCursors(t *testing.T) {
 		t.Errorf("a cursor past the older copy's log: %v", err)
 	}
 	for _, ext := range []string{"d", "e", "f"} {
-		if err := st.PutDocument(ctx, store.Fence{}, document(src.ID, ext), nil, "m"); err != nil {
+		if err := st.PutDocuments(ctx, store.Fence{}, []store.DocumentWrite{{Doc: document(src.ID, ext)}}, "m"); err != nil {
 			t.Fatal(err)
 		}
 	}
