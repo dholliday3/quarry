@@ -64,6 +64,10 @@ type searchBody struct {
 	Assist bool `json:"assist"`
 }
 
+// withoutNUL drops NUL bytes from a query: Postgres refuses them in text,
+// in the search log as in a search.
+func withoutNUL(s string) string { return strings.ReplaceAll(s, "\x00", "") }
+
 func (s *server) request(b searchBody) (engine.Request, error) {
 	mode := search.Mode(strings.TrimSpace(b.Mode))
 	switch mode {
@@ -89,7 +93,7 @@ func (s *server) request(b searchBody) (engine.Request, error) {
 	if b.RecencyBoost < 0 || b.RecencyBoost > 1 {
 		return engine.Request{}, badRequest("recency_boost must be between 0 and 1")
 	}
-	return engine.Request{Query: b.Query, Limit: b.Limit, Mode: mode, SourceIDs: b.Sources,
+	return engine.Request{Query: withoutNUL(b.Query), Limit: b.Limit, Mode: mode, SourceIDs: b.Sources,
 		UpdatedAfter: b.UpdatedAfter, UpdatedBefore: b.UpdatedBefore, Authors: b.Authors, RecencyBoost: b.RecencyBoost}, nil
 }
 

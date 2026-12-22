@@ -724,6 +724,30 @@ func TestStatusAndSearchLog(t *testing.T) {
 	}
 }
 
+// Postgres refuses NUL in text, and the log writes many searches at once:
+// one holding a NUL must not cost it the others.
+func TestNULsDoNotEraseTheSearchLog(t *testing.T) {
+	en := newEnv(t, func(d *Deps) { d.SearchLogDays = 1 })
+	en.must(en.do("POST", "/v1/search", en.service, nil, map[string]any{"query": "merger"}), 200, nil)
+	en.must(en.do("POST", "/v1/search", en.service, nil, map[string]any{"query": "pay\x00roll"}), 200, nil)
+	if status, body := en.memory(en.service, recall("p", "on\x00boarding")); status != 200 {
+		t.Fatalf("recall: %d %v", status, body)
+	}
+	en.api.Close() // writes what is queued
+	log, err := en.e.Store.(store.Activity).SearchLog(context.Background(), testenv.Tenant, time.Now().Add(-time.Hour), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var queries []string
+	for _, s := range log {
+		queries = append(queries, s.Query)
+	}
+	slices.Sort(queries)
+	if !slices.Equal(queries, []string{"merger", "onboarding", "payroll"}) {
+		t.Fatalf("logged %q", queries)
+	}
+}
+
 func mustSource(t *testing.T, en *env, id string) model.Source {
 	t.Helper()
 	src, err := en.e.Store.GetSource(context.Background(), testenv.Tenant, id)

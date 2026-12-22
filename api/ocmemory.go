@@ -136,7 +136,7 @@ func (s *server) ocRecall(ctx context.Context, w http.ResponseWriter, c *caller,
 		// searches its first limits.max_query_bytes (4 KB by default), the
 		// search limit, rather than refusing
 		// to recall anything.
-		query = strings.TrimSpace(truncateBytes(strings.TrimSpace(req.Input.Text), s.maxQueryBytes()))
+		query = strings.TrimSpace(truncateBytes(strings.TrimSpace(withoutNUL(req.Input.Text)), s.maxQueryBytes()))
 	}
 	if query == "" {
 		writeJSON(w, http.StatusOK, map[string]any{"text": "", "sources": []ocSource{}})
