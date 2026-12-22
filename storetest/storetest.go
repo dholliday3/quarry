@@ -47,6 +47,7 @@ func Run(t *testing.T, f Factory) {
 		{"ACLNarrowingAppliesToEveryMode", aclNarrowing},
 		{"PermissionsNarrowWhileEmbeddingsAreDown", narrowingWithoutEmbeddings},
 		{"RefusedPassagesAreFoundByKeyword", refusedPassages},
+		{"AHungEmbedderLeavesKeywords", hungEmbedder},
 		{"SetACLEventChangesOnlyTheACL", setACLEvent},
 		{"RetainRangeAndDelete", retainRangeAndDelete},
 		{"DeletingASourceLeavesNoTrace", deletingASource},
@@ -305,6 +306,24 @@ func refusedPassages(t *testing.T, e *engine.Engine) {
 	}
 	if got := titles(t, e, "", engine.Request{Query: "north garage", Mode: search.Vector}); !slices.Equal(got, []string{"Parking"}) {
 		t.Errorf("vector search finds %v", got)
+	}
+}
+
+// hung is an embedder that accepts a query and never answers.
+type hung struct{ embed.Embedder }
+
+func (hung) EmbedQuery(ctx context.Context, _ string) ([]float32, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func hungEmbedder(t *testing.T, e *engine.Engine) {
+	src := source(t, e, "docs")
+	apply(t, e, src.ID, doc("1", "Parking", "north garage", acl.Public))
+	e.Embedder = hung{e.Embedder}
+	e.Limits.EmbedQuery = 50 * time.Millisecond
+	if got := titles(t, e, "", engine.Request{Query: "garage"}); !slices.Equal(got, []string{"Parking"}) {
+		t.Errorf("found %v", got)
 	}
 }
 

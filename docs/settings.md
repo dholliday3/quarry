@@ -101,6 +101,7 @@ list only sources they can read in.
 | `embeddings.query_prefix` | `QUARRY_EMBEDDINGS_QUERY_PREFIX` | (none) | Put before each query, for models that expect one. | |
 | `embeddings.passage_prefix` | `QUARRY_EMBEDDINGS_PASSAGE_PREFIX` | (none) | Put before each passage, for models that expect one. | |
 | `embeddings.concurrency` | `QUARRY_EMBEDDINGS_CONCURRENCY` | `4` | Embedding requests in flight per batch being indexed, so up to this times `sync.workers` at once. Short documents are gathered until they fill that many requests of 64 passages (at most 16). Raise it for a hosted API with high rate limits; set 1 for a small local model. | |
+| `embeddings.query_timeout_secs` | `QUARRY_EMBEDDINGS_QUERY_TIMEOUT_SECS` | `5` | How long a hybrid search waits for its query's embedding before it answers with keyword results alone (at least 1). It never waits past half the time its request has left. 5 is half the memory API's 10 second limit. A `vector` search waits as long as its request may. | |
 | `embeddings.query_cache_size` | `QUARRY_QUERY_CACHE_SIZE` | `2000` | Query embeddings kept in memory, so a repeated search skips the model. 0 turns the cache off. | |
 | `embeddings.query_cache_ttl_secs` | `QUARRY_QUERY_CACHE_TTL_SECS` | `3600` | How long a cached query embedding is kept; 0 keeps entries until they are pushed out. | |
 | `embeddings.hash_dims` | `QUARRY_HASH_DIMS` | `256` | Vector size of the offline hashing embedder (1 or more), used when no model is set. | |

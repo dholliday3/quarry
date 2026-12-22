@@ -245,6 +245,7 @@ func open(ctx context.Context, path string, serving bool) (*app, error) {
 	}
 	a.engine = &engine.Engine{Store: st, Index: index, Embedder: emb, Reranker: rr, Log: log, Fusion: fusion, HybridAlpha: cfg.Search.HybridAlpha,
 		Limits: engine.Limits{DefaultLimit: cfg.Search.DefaultLimit, MaxLimit: cfg.Search.MaxLimit, PassagesPerDoc: cfg.Search.PassagesPerDocument,
+			EmbedQuery:       secs(cfg.Embeddings.QueryTimeoutSecs),
 			AssistCandidates: cfg.Assist.MaxCandidates, AssistRewrite: secs(cfg.Assist.RewriteTimeoutSecs), AssistPick: secs(cfg.Assist.PickTimeoutSecs)}}
 	a.engine.SetLiveCache(cfg.Fetch.CacheBytes, cfg.Fetch.CacheMaxDocumentBytes)
 	if as := cfg.Assist; as.URL != "" {

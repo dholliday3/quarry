@@ -232,7 +232,16 @@ func (s slowEmbedder) EmbedQuery(ctx context.Context, text string) ([]float32, e
 func TestMemoryHonoursDeadline(t *testing.T) {
 	en := newEnv(t)
 	en.e.Embedder = slowEmbedder{Hash: en.e.Embedder.(embed.Hash), delay: 3 * time.Second}
+	// A recall falls back to keywords while there is still time.
 	body := recall("p", "payroll")
+	body["deadlineAt"] = time.Now().Add(2 * time.Second).UTC().Format(time.RFC3339Nano)
+	if status, b := en.memory(en.service, body); status != http.StatusOK || !strings.Contains(b["text"].(string), "payroll") {
+		t.Errorf("recall beside a slow embedder: %d %v", status, b)
+	}
+	// A vector search has no fallback.
+	body = recall("p", "")
+	body["operation"], body["tool"] = "tool", "search"
+	body["arguments"] = map[string]any{"query": "payroll", "mode": "vector"}
 	body["deadlineAt"] = time.Now().Add(300 * time.Millisecond).UTC().Format(time.RFC3339Nano)
 	start := time.Now()
 	status, b := en.memory(en.service, body)

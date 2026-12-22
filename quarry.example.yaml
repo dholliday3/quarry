@@ -36,6 +36,7 @@ embeddings:
   # query_prefix: ""
   # passage_prefix: ""
   # concurrency: 4
+  # query_timeout_secs: 5
   # query_cache_size: 2000
   # query_cache_ttl_secs: 3600
   # hash_dims: 256

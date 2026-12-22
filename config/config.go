@@ -467,7 +467,7 @@ func (c *Config) validate() error {
 	if c.Assist.URL != "" && c.Assist.Concurrency < 1 {
 		return fmt.Errorf("%s must be 1 or more", name("assist.concurrency"))
 	}
-	for _, k := range []string{"embeddings.concurrency", "embeddings.hash_dims", "search.default_limit", "search.max_limit",
+	for _, k := range []string{"embeddings.concurrency", "embeddings.query_timeout_secs", "embeddings.hash_dims", "search.default_limit", "search.max_limit",
 		"search.passages_per_document", "changes.keep_days", "assist.rewrite_timeout_secs", "assist.pick_timeout_secs", "assist.max_candidates",
 		"rerank.timeout_secs", "limits.max_query_bytes", "limits.max_filter_values", "fetch.reader_ttl_secs",
 		"parse.max_file_bytes", "parse.max_text_bytes", "parse.pdf_timeout_secs", "connectors.http_timeout_secs"} {
@@ -486,6 +486,7 @@ func (c *Config) validate() error {
 		what string
 	}{
 		{"server.shutdown_grace_secs", day, "a day"},
+		{"embeddings.query_timeout_secs", day, "a day"},
 		{"assist.rewrite_timeout_secs", day, "a day"},
 		{"assist.pick_timeout_secs", day, "a day"},
 		{"rerank.timeout_secs", day, "a day"},

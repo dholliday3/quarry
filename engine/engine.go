@@ -817,6 +817,8 @@ type Limits struct {
 	DefaultLimit, MaxLimit int
 	// PassagesPerDoc is how many passages each result shows.
 	PassagesPerDoc int
+	// EmbedQuery bounds a hybrid search's wait for its query's embedding.
+	EmbedQuery time.Duration
 	// AssistCandidates is how many documents the model picks from, so the
 	// most an assisted search returns.
 	AssistCandidates int
@@ -895,7 +897,9 @@ func (e *Engine) Search(ctx context.Context, tenantID string, p acl.Principal, r
 	halves, split := e.Index.(search.Halves)
 	split = split && q.Mode == search.Hybrid
 	if q.Mode != search.Keyword && !split {
-		v, err := e.Embedder.EmbedQuery(ctx, r.Query)
+		ectx, cancel := e.embedContext(ctx, q.Mode)
+		v, err := e.Embedder.EmbedQuery(ectx, r.Query)
+		cancel()
 		if err = e.useVector(ctx, &q, v, err); err != nil {
 			return nil, err
 		}
@@ -936,6 +940,25 @@ func (e *Engine) Search(ctx context.Context, tenantID string, p acl.Principal, r
 	}
 }
 
+// embedQueryTimeout bounds the wait for a query's embedding unless
+// Limits.EmbedQuery says otherwise.
+const embedQueryTimeout = 5 * time.Second
+
+// embedContext bounds a hybrid search's wait for its query's embedding: at
+// most half the time the request has left, so an endpoint that never
+// answers leaves time for the keyword results. A vector search has nothing
+// to fall back to, and waits as long as the request may.
+func (e *Engine) embedContext(ctx context.Context, mode search.Mode) (context.Context, context.CancelFunc) {
+	if mode != search.Hybrid {
+		return context.WithCancel(ctx)
+	}
+	d := or(e.Limits.EmbedQuery, embedQueryTimeout)
+	if dl, ok := ctx.Deadline(); ok {
+		d = min(d, time.Until(dl)/2)
+	}
+	return context.WithTimeout(ctx, d)
+}
+
 // useVector sets the query's embedding, or falls back to keywords when a
 // hybrid search's embedding failed.
 func (e *Engine) useVector(ctx context.Context, q *search.Query, v []float32, err error) error {
@@ -960,7 +983,7 @@ func (e *Engine) searchWhileEmbedding(ctx context.Context, halves search.Halves,
 		err error
 	}
 	ch := make(chan embedded, 1)
-	ectx, cancel := context.WithCancel(ctx)
+	ectx, cancel := e.embedContext(ctx, q.Mode)
 	defer cancel()
 	go func() {
 		v, err := e.Embedder.EmbedQuery(ectx, q.Text)
