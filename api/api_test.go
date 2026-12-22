@@ -963,6 +963,13 @@ func TestSourceFilterChecksOnlyTheNamedSources(t *testing.T) {
 	if r.status != 400 || !strings.Contains(string(r.body), `kind \"two\"`) {
 		t.Errorf("a named source the user cannot read in: %d %s", r.status, r.body)
 	}
+	// The first value is refused whether it is hidden or does not exist.
+	for _, name := range []string{"two", "four"} {
+		r := en.do("POST", "/v1/search", en.user, nil, map[string]any{"query": "x", "sources": []string{name, "zzz"}})
+		if r.status != 400 || !strings.Contains(string(r.body), `kind \"`+name+`\"`) {
+			t.Errorf("[%s zzz]: %d %s", name, r.status, r.body)
+		}
+	}
 }
 
 // A source change is logged with who made it and which keys changed, never

@@ -109,13 +109,12 @@ func (s *server) resolveSources(ctx context.Context, c *caller, values []string)
 	}
 	// Only the sources the values name are checked for a readable
 	// document: the check costs a lookup per source, and a search names
-	// few of the sources in scope.
+	// few of the sources in scope. A value that names none of them is
+	// reported below, with those that name only sources the caller may not
+	// see: reporting it here would tell the two apart.
 	var named []model.Source
 	for _, v := range values {
-		ids, unmatched := model.MatchSources(scoped, []string{v})
-		if unmatched != "" {
-			return nil, badRequest("no source with the id, name or kind %q", unmatched)
-		}
+		ids, _ := model.MatchSources(scoped, []string{v})
 		for _, src := range scoped {
 			if slices.Contains(ids, src.ID) && !slices.ContainsFunc(named, func(n model.Source) bool { return n.ID == src.ID }) {
 				named = append(named, src)
