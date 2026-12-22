@@ -250,7 +250,7 @@ read.
 - A repository whose issues GitHub won't list (the token can't read them, or any other refusal but a bad token or a rate limit) is skipped with a warning and keeps what was indexed; the rest of the run goes on.
 - Issue lists are read by the cursor GitHub gives with each page, as it refuses the later pages of a long list (thousands of issues) by page number.
 - Profile lookups are cached for a day and capped at 1,000 per run, so a large organization's people are matched over its first few runs.
-- Known gaps: a deleted comment stays in its issue's document until the issue next changes, and with Enterprise Managed Users, guest collaborators listed as organization members can see internal repositories here though GitHub hides them.
+- Known gaps: pull request reviews and their inline comments aren't indexed, only the conversation's comments; a deleted comment stays in its issue's document until the issue next changes, and with Enterprise Managed Users, guest collaborators listed as organization members can see internal repositories here though GitHub hides them.
 - Rate limits are waited out, up to 15 minutes; a longer wait fails the run and the next run resumes.
 - `api_url` points at GitHub Enterprise Server and needs `QUARRY_ALLOW_CUSTOM_ENDPOINTS`.
 

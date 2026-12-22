@@ -152,12 +152,6 @@ func (l *Listing) Add(ids ...string) {
 	}
 }
 
-// Has says whether id was listed.
-func (l *Listing) Has(id string) bool {
-	_, ok := l.ids[id]
-	return ok
-}
-
 // Len is how many ids were listed.
 func (l *Listing) Len() int { return len(l.ids) }
 

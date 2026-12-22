@@ -26,9 +26,10 @@ const (
 	serverErrorWait = time.Second
 )
 
-// retrying sends every API request of one user (all of them reads), waiting out rate limits
-// (up to connutil.MaxWait) and retrying server errors a few times. client
-// applies its timeout to each try, so waits do not count against it.
+// retrying sends every API request of one user (all of them reads), waiting
+// out rate limits (up to connutil.MaxWait) and retrying server errors a few
+// times. client applies its timeout to each try, so waits do not count
+// against it.
 type retrying struct {
 	client *http.Client
 	log    *slog.Logger

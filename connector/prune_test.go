@@ -81,7 +81,7 @@ func TestPruneStatus(t *testing.T) {
 func TestListingGuard(t *testing.T) {
 	l := NewListing("", "")
 	l.Add("b", "a", "b")
-	if !l.Has("a") || l.Has("c") || l.Len() != 2 {
+	if l.Len() != 2 {
 		t.Errorf("listing %v", l.ids)
 	}
 	if got := l.Complete(); !reflect.DeepEqual(got, Retain{Keep: []string{"a", "b"}}) {

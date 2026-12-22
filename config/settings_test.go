@@ -78,10 +78,10 @@ connectors:
 	if c, err = Load(path); err != nil || c.Server.Addr != "127.0.0.1:9000" || c.Connectors.Files.Root != "/srv/files" || c.Sources["server.addr"] != SourceFile {
 		t.Errorf("an empty variable changed the file's value: %q %q, %v", c.Server.Addr, c.Connectors.Files.Root, err)
 	}
-	// QUARRY_CONFIG names the file for FromEnv.
+	// QUARRY_CONFIG names the file for quarry serve.
 	t.Setenv(FileEnv, path)
-	if c, err = FromEnv(); err != nil || c.Server.Tenant != "acme" {
-		t.Errorf("FromEnv with QUARRY_CONFIG: %q, %v", c.Server.Tenant, err)
+	if c, err = fromEnv(); err != nil || c.Server.Tenant != "acme" {
+		t.Errorf("with QUARRY_CONFIG: %q, %v", c.Server.Tenant, err)
 	}
 }
 
@@ -334,3 +334,7 @@ func TestExample(t *testing.T) {
 		}
 	}
 }
+
+// fromEnv loads the settings file QUARRY_CONFIG names, if any, and the
+// environment, as quarry serve does.
+func fromEnv() (Config, error) { return Load(os.Getenv(FileEnv)) }

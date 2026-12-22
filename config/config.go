@@ -118,10 +118,6 @@ func Defaults() Config {
 	return c
 }
 
-// FromEnv reads the settings file QUARRY_CONFIG names, if any, and the
-// environment. Every setting is listed in docs/settings.md.
-func FromEnv() (Config, error) { return Load(os.Getenv(FileEnv)) }
-
 // Load reads the settings file at path (none when path is empty), then
 // the environment, and checks the result.
 func Load(path string) (Config, error) {
