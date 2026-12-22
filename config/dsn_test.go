@@ -8,6 +8,7 @@ import (
 // quarry settings never prints a database password, in whichever form
 // Postgres takes it, and a string it cannot read is hidden whole.
 func TestDatabaseURLIsShownWithoutItsPassword(t *testing.T) {
+	clearEnv(t)
 	for _, c := range []struct {
 		url, want string
 		secret    bool

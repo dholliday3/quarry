@@ -1,6 +1,6 @@
-# Quarry settings file. Every setting is shown at its built-in default,
-# commented out: uncomment a line to change it. docs/settings.md says
-# what each one does.
+# Quarry settings file. Every setting is shown at its built-in default
+# (older names left out), commented out: uncomment a line to change it.
+# docs/settings.md says what each one does.
 #
 # Point Quarry at this file with QUARRY_CONFIG=/path/to/quarry.yaml or
 # `quarry serve --config /path/to/quarry.yaml`. QUARRY_* environment
@@ -44,6 +44,7 @@ embeddings:
 search:
   # fusion: score
   # hybrid_alpha: 0.5
+  # Unset, the hashing embedder uses 0.15; a 0 set here applies to it too.
   # min_similarity: 0
   # require_bm25: false
   # default_limit: 10
@@ -114,15 +115,11 @@ connectors:
   # source to remove what was deleted there (0: every run, at most 8760).
   github:
     # prune_hours: 6
-    # Older name of prune_hours; prune_hours wins when both are set.
-    # reconcile_hours: 0
   google_drive:
     # prune_hours: 24
   intercom:
     # Security opt-in: workspace lets every teammate read every conversation.
     # conversation_access: assigned
     # prune_hours: 24
-    # Older name of prune_hours; prune_hours wins when both are set.
-    # reconcile_hours: 0
   slack:
     # prune_hours: 168

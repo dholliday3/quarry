@@ -10,13 +10,14 @@ import (
 	"testing"
 )
 
-// clearEnv unsets every QUARRY_ variable for the test, so the developer's
-// own environment cannot change what the loader sees.
+// clearEnv unsets every QUARRY_ variable for the test, and every PG one, which
+// the Postgres driver reads, so the developer's own environment cannot change
+// what the loader sees.
 func clearEnv(t *testing.T) {
 	t.Helper()
 	for _, kv := range os.Environ() {
 		k, _, _ := strings.Cut(kv, "=")
-		if strings.HasPrefix(k, "QUARRY_") {
+		if strings.HasPrefix(k, "QUARRY_") || strings.HasPrefix(k, "PG") {
 			t.Setenv(k, "") // restores the value after the test
 			os.Unsetenv(k)
 		}
@@ -77,10 +78,10 @@ connectors:
 	if c, err = Load(path); err != nil || c.Server.Addr != "127.0.0.1:9000" || c.Connectors.Files.Root != "/srv/files" || c.Sources["server.addr"] != SourceFile {
 		t.Errorf("an empty variable changed the file's value: %q %q, %v", c.Server.Addr, c.Connectors.Files.Root, err)
 	}
-	// QUARRY_CONFIG names the file for FromEnv.
+	// QUARRY_CONFIG names the file for quarry serve.
 	t.Setenv(FileEnv, path)
-	if c, err = FromEnv(); err != nil || c.Server.Tenant != "acme" {
-		t.Errorf("FromEnv with QUARRY_CONFIG: %q, %v", c.Server.Tenant, err)
+	if c, err = fromEnv(); err != nil || c.Server.Tenant != "acme" {
+		t.Errorf("with QUARRY_CONFIG: %q, %v", c.Server.Tenant, err)
 	}
 }
 
@@ -289,7 +290,8 @@ func TestDocs(t *testing.T) {
 
 // TestExample checks quarry.example.yaml: it loads as shipped (every
 // setting commented out), and with every setting uncommented it sets each
-// one, at its default.
+// one, at its default. The older names of a setting stay out of it: they have
+// no default, so uncommenting one would change the new name's.
 func TestExample(t *testing.T) {
 	clearEnv(t)
 	data, err := os.ReadFile("../quarry.example.yaml")
@@ -313,6 +315,12 @@ func TestExample(t *testing.T) {
 	}
 	def := Defaults()
 	for _, s := range Settings() {
+		if strings.HasSuffix(s.Key, ".reconcile_hours") {
+			if c.Sources[s.Key] == SourceFile {
+				t.Errorf("quarry.example.yaml has %s, an older name", s.Key)
+			}
+			continue
+		}
 		if c.Sources[s.Key] != SourceFile {
 			t.Errorf("quarry.example.yaml lacks %s", s.Key)
 			continue
@@ -326,3 +334,7 @@ func TestExample(t *testing.T) {
 		}
 	}
 }
+
+// fromEnv loads the settings file QUARRY_CONFIG names, if any, and the
+// environment, as quarry serve does.
+func fromEnv() (Config, error) { return Load(os.Getenv(FileEnv)) }

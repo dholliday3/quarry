@@ -49,10 +49,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -766,9 +768,7 @@ func (c *Connector) conversationDoc(r *roster, conv conversation) connector.Docu
 	}
 	if title == "" {
 		title, _, _ = strings.Cut(first, "\n")
-		if len(title) > 80 {
-			title = strings.TrimSpace(title[:strings.LastIndex(title[:80], " ")+1]) + "…"
-		}
+		title = shorten(title, 80)
 	}
 	if title == "" {
 		title = "Conversation " + conv.ID
@@ -800,14 +800,32 @@ func orDefault(s, d string) string {
 
 func day(unix int64) string { return time.Unix(unix, 0).UTC().Format("2006-01-02") }
 
-// text turns an Intercom body (HTML, or plain text with display_as) into
-// plain text.
+// shorten cuts s to at most n characters, after a word when it has a space
+// to cut at.
+func shorten(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	cut := string(r[:n])
+	if i := strings.LastIndex(cut, " "); i > 0 {
+		cut = cut[:i]
+	}
+	return strings.TrimSpace(cut) + "…"
+}
+
+// markup matches a body that is HTML: Intercom wraps those in an element.
+// Conversations are asked for as plain text, where "<" is just a character,
+// as in "Bob <bob@example.com>".
+var markup = regexp.MustCompile(`(?i)^<(!doctype|html|body|p|div|h[1-6]|ul|ol|li|pre|blockquote|table|img|br|hr|a|b|i|em|strong|span|code)[\s/>]`)
+
+// text turns a conversation's body or title, HTML or plain, into plain text.
 func text(s string) string {
 	s = strings.TrimSpace(s)
-	if strings.ContainsAny(s, "<&") {
-		s = strings.TrimSpace(parse.HTML(s))
+	if markup.MatchString(s) {
+		return strings.TrimSpace(parse.HTML(s))
 	}
-	return s
+	return html.UnescapeString(s)
 }
 
 type article struct {
@@ -924,7 +942,7 @@ func (c *Connector) articleDoc(r *roster, a article) connector.Document {
 	return connector.Document{
 		ExternalID: ArticleID(string(a.ID)),
 		Title:      orDefault(strings.TrimSpace(a.Title), "Article "+string(a.ID)),
-		Text:       text(a.Body),
+		Text:       strings.TrimSpace(parse.HTML(a.Body)),
 		URL:        a.URL,
 		Author:     r.admins[string(a.AuthorID)].name,
 		UpdatedAt:  a.UpdatedAt,

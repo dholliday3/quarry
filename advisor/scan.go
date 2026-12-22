@@ -106,37 +106,29 @@ func Take(ctx context.Context, scanners ...Scanner) (Inventory, error) {
 // supported files up to parse.MaxFileBytes, hidden files and folders
 // skipped, symlinks read as their target inside the folder (and only when
 // the link's folder has the target's ACL), and files nobody may read (a
-// .quarry-acl naming nobody, or one that cannot be read) left out. Folders it cannot read are counted, not fatal.
+// .quarry-acl naming nobody, or one that cannot be read) left out. Folders it
+// cannot read are passed over.
 type Dir struct{ Root string }
 
 func (d Dir) Scan(ctx context.Context, fn func(Item) error) error {
-	_, err := d.walk(ctx, fn)
-	return err
-}
-
-// walk calls fn for every file and returns how many folders it could not
-// read.
-func (d Dir) walk(ctx context.Context, fn func(Item) error) (int, error) {
 	base, err := filepath.Abs(d.Root)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	if base, err = filepath.EvalSymlinks(base); err != nil {
-		return 0, err
+		return err
 	}
 	root, err := os.OpenRoot(base)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	defer root.Close()
-	unreadable := 0
 	// Any ACL will do for the default: the scan only asks whether someone
 	// may read a folder.
 	acls := files.NewACLs(root, []string{acl.Public})
-	err = fs.WalkDir(root.FS(), ".", func(p string, e fs.DirEntry, err error) error {
+	return fs.WalkDir(root.FS(), ".", func(p string, e fs.DirEntry, err error) error {
 		if err != nil {
 			if p != "." {
-				unreadable++
 				if e != nil && e.IsDir() {
 					return fs.SkipDir
 				}
@@ -182,7 +174,6 @@ func (d Dir) walk(ctx context.Context, fn func(Item) error) (int, error) {
 			Supported:  parse.Supported(p) && info.Size() <= int64(parse.MaxFileBytes),
 		})
 	})
-	return unreadable, err
 }
 
 // Sample reads up to n supported files from the folder, spread evenly

@@ -42,7 +42,7 @@ func TestSQLiteSettings(t *testing.T) {
 	t.Chdir(dir)
 	t.Setenv("QUARRY_DATABASE_URL", "  sqlite:data/quarry.db\n")
 	t.Setenv("QUARRY_DATABASE_POOL_SIZE", "")
-	c, err := FromEnv()
+	c, err := fromEnv()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,12 +53,12 @@ func TestSQLiteSettings(t *testing.T) {
 		t.Errorf("default read connections %d, want 0 (the SQLite default)", c.Database.PoolSize)
 	}
 	t.Setenv("QUARRY_DATABASE_POOL_SIZE", "12")
-	if c, err = FromEnv(); err != nil || c.Database.PoolSize != 12 {
+	if c, err = fromEnv(); err != nil || c.Database.PoolSize != 12 {
 		t.Errorf("a set pool size: %d, %v", c.Database.PoolSize, err)
 	}
 	t.Setenv("QUARRY_DATABASE_URL", "postgres://quarry@db/quarry")
 	t.Setenv("QUARRY_DATABASE_POOL_SIZE", "")
-	if c, err = FromEnv(); err != nil || c.SQLitePath != "" || c.Database.PoolSize != 10 {
+	if c, err = fromEnv(); err != nil || c.SQLitePath != "" || c.Database.PoolSize != 10 {
 		t.Errorf("Postgres: path %q, pool %d, %v", c.SQLitePath, c.Database.PoolSize, err)
 	}
 }
@@ -116,7 +116,7 @@ func TestValidate(t *testing.T) {
 			for k, v := range c.env {
 				t.Setenv(k, v)
 			}
-			_, err := FromEnv()
+			_, err := fromEnv()
 			if c.bad == "" && err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -136,7 +136,7 @@ func TestPruneHoursAlias(t *testing.T) {
 		"QUARRY_INTERCOM_RECONCILE_HOURS", "QUARRY_SLACK_PRUNE_HOURS", "QUARRY_GOOGLE_DRIVE_PRUNE_HOURS"} {
 		t.Setenv(k, "")
 	}
-	c, err := FromEnv()
+	c, err := fromEnv()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +151,7 @@ func TestPruneHoursAlias(t *testing.T) {
 	// The older name alone applies, 0 included.
 	t.Setenv("QUARRY_GITHUB_RECONCILE_HOURS", "0")
 	t.Setenv("QUARRY_INTERCOM_RECONCILE_HOURS", "12")
-	if c, err = FromEnv(); err != nil {
+	if c, err = fromEnv(); err != nil {
 		t.Fatal(err)
 	}
 	if c.Connectors.GitHub.PruneHours != 0 || c.Connectors.Intercom.PruneHours != 12 || len(c.Notes) != 0 {
@@ -174,7 +174,7 @@ func TestPruneHoursAlias(t *testing.T) {
 		t.Errorf("notes: %v", c.Notes)
 	}
 	t.Setenv("QUARRY_INTERCOM_PRUNE_HOURS", "48")
-	if c, err = FromEnv(); err != nil || c.Connectors.Intercom.PruneHours != 48 || len(c.Notes) != 1 {
+	if c, err = fromEnv(); err != nil || c.Connectors.Intercom.PruneHours != 48 || len(c.Notes) != 1 {
 		t.Errorf("intercom both set: %d, %v, %v", c.Connectors.Intercom.PruneHours, c.Notes, err)
 	}
 }

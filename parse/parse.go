@@ -76,16 +76,6 @@ func Ext(name string) string { return strings.ToLower(strings.TrimPrefix(path.Ex
 // Supported reports whether Quarry can read the file type.
 func Supported(name string) bool { _, ok := byExt[Ext(name)]; return ok }
 
-// Extensions lists the readable file types.
-func Extensions() []string {
-	out := make([]string, 0, len(byExt))
-	for e := range byExt {
-		out = append(out, e)
-	}
-	sort.Strings(out)
-	return out
-}
-
 // Extract reads a file's text by its extension.
 func Extract(name string, data []byte) (string, error) {
 	f, ok := byExt[Ext(name)]
