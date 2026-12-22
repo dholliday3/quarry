@@ -96,8 +96,11 @@ func (e *Engine) Apply(ctx context.Context, f store.Fence, tenantID, sourceID st
 	if err != nil {
 		return st, fmt.Errorf("source %s: %w", sourceID, err)
 	}
-	// Upserts in a row are written together so their embeddings batch.
+	// Upserts in a row are written together so their embeddings batch and
+	// the embedder's requests run side by side.
+	enough := e.passagesPerWrite()
 	var pending []connector.Document
+	passages := 0 // about how many pending makes
 	queued := map[string]bool{}
 	flush := func() error {
 		if len(pending) == 0 {
@@ -108,6 +111,7 @@ func (e *Engine) Apply(ctx context.Context, f store.Fence, tenantID, sourceID st
 		st.Unchanged += same
 		st.Failed += failed
 		pending = pending[:0]
+		passages = 0
 		clear(queued)
 		return err
 	}
@@ -122,7 +126,32 @@ func (e *Engine) Apply(ctx context.Context, f store.Fence, tenantID, sourceID st
 		clear(aclQueue)
 		return err
 	}
+	// Deletes in a row share a transaction.
+	var gone []string
+	flushDeletes := func() error {
+		if len(gone) == 0 {
+			return nil
+		}
+		n, err := e.Store.DeleteDocuments(ctx, f, tenantID, sourceID, gone)
+		st.Deleted += int(n)
+		gone = gone[:0]
+		return err
+	}
 	for _, ev := range events {
+		if d, ok := ev.(connector.Delete); ok {
+			if err := errors.Join(flush(), flushACLs()); err != nil {
+				return st, err
+			}
+			if gone = append(gone, d.ExternalID); len(gone) >= deletesPerWrite {
+				if err := flushDeletes(); err != nil {
+					return st, err
+				}
+			}
+			continue
+		}
+		if err := flushDeletes(); err != nil {
+			return st, err
+		}
 		if a, ok := ev.(connector.SetACL); ok {
 			if err := flush(); err != nil {
 				return st, err
@@ -149,7 +178,8 @@ func (e *Engine) Apply(ctx context.Context, f store.Fence, tenantID, sourceID st
 			}
 			queued[u.Doc.ExternalID] = true
 			pending = append(pending, u.Doc)
-			if len(pending) >= embed.Batch {
+			passages += aboutPassages(u.Doc)
+			if len(pending) >= embed.Batch && passages >= enough {
 				if err := flush(); err != nil {
 					return st, err
 				}
@@ -162,8 +192,6 @@ func (e *Engine) Apply(ctx context.Context, f store.Fence, tenantID, sourceID st
 		var n int64
 		var err error
 		switch ev := ev.(type) {
-		case connector.Delete:
-			n, err = e.Store.DeleteDocuments(ctx, f, tenantID, sourceID, []string{ev.ExternalID})
 		case connector.Retain:
 			n, err = e.Store.Retain(ctx, f, tenantID, sourceID, storable(ev.Keep), "", "")
 		case connector.RetainRange:
@@ -188,10 +216,36 @@ func (e *Engine) Apply(ctx context.Context, f store.Fence, tenantID, sourceID st
 			return st, err
 		}
 	}
-	if err := flushACLs(); err != nil {
-		return st, err
+	// At most one of the three holds anything.
+	return st, errors.Join(flushDeletes(), flushACLs(), flush())
+}
+
+const (
+	// deletesPerWrite caps how many documents one transaction deletes.
+	deletesPerWrite = 1000
+	// maxParallel caps how many requests' worth of passages is gathered, and
+	// so the size of one write: 16 requests are 1,024 short documents.
+	maxParallel = 16
+)
+
+// passagesPerWrite is how many passages keep all the embedder's requests
+// busy at once.
+func (e *Engine) passagesPerWrite() int {
+	n := 1
+	if p, ok := e.Embedder.(embed.Parallel); ok {
+		n = min(max(p.Requests(), 1), maxParallel)
 	}
-	return st, flush()
+	return n * embed.Batch
+}
+
+// aboutPassages estimates how many passages a document makes, at least one,
+// before its text is read or split.
+func aboutPassages(d connector.Document) int {
+	n := len(d.Text)
+	if n == 0 && d.File != nil {
+		n = len(d.File.Content)
+	}
+	return 1 + n/(6*chunk.WordsPerChunk) // about 6 bytes a word
 }
 
 // refreshACLs applies SetACL events: each stored document of the source

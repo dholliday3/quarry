@@ -55,6 +55,13 @@ type MinSimilarity interface {
 	MinSimilarity() float64
 }
 
+// Parallel is implemented by embedders that keep several requests of Batch
+// texts in flight; Requests is how many. Whoever embeds passages gathers
+// that much text first, or the requests go one at a time.
+type Parallel interface {
+	Requests() int
+}
+
 // Normalize scales v to unit length in place.
 func Normalize(v []float32) {
 	var sum float64
@@ -150,6 +157,14 @@ func (o *OpenAI) Model() string { return o.Name }
 
 func (o *OpenAI) MinSimilarity() float64 { return o.MinSim }
 
+// Requests implements Parallel.
+func (o *OpenAI) Requests() int {
+	if o.Concurrency == 0 {
+		return DefaultConcurrency
+	}
+	return max(o.Concurrency, 1)
+}
+
 func (o *OpenAI) EmbedQuery(ctx context.Context, text string) ([]float32, error) {
 	// Someone is waiting: no retries, so the search can fall back to keywords.
 	v, err := o.embed(ctx, []string{o.QueryPrefix + text}, 0)
@@ -167,10 +182,7 @@ func (o *OpenAI) EmbedPassages(ctx context.Context, texts []string) ([][]float32
 		spans = append(spans, span{start, end})
 	}
 	out := make([][]float32, len(texts))
-	workers := min(max(o.Concurrency, 1), len(spans))
-	if o.Concurrency == 0 {
-		workers = min(DefaultConcurrency, len(spans))
-	}
+	workers := min(o.Requests(), len(spans))
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	next := make(chan span)

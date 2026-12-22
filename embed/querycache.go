@@ -104,5 +104,13 @@ func (c *QueryCache) MinSimilarity() float64 {
 	return 0
 }
 
+// Requests passes on how many requests the wrapped embedder keeps in flight.
+func (c *QueryCache) Requests() int {
+	if p, ok := c.Embedder.(Parallel); ok {
+		return p.Requests()
+	}
+	return 1
+}
+
 // Unwrap is the embedder behind the cache.
 func (c *QueryCache) Unwrap() Embedder { return c.Embedder }
