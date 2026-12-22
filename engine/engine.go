@@ -941,7 +941,8 @@ func (e *Engine) Search(ctx context.Context, tenantID string, p acl.Principal, r
 		return []Result{}, nil
 	}
 	// Enough passages that several per document still fill the page.
-	q.Limit = r.Limit * 3
+	perDoc := or(e.Limits.PassagesPerDoc, passagesPerDoc)
+	q.Limit = r.Limit * max(perDoc, 3)
 	if e.Reranker != nil {
 		q.Limit = max(q.Limit, rerankCandidate)
 	}
@@ -973,7 +974,7 @@ func (e *Engine) Search(ctx context.Context, tenantID string, p acl.Principal, r
 		// to find.
 		exhausted := len(hits) == prev || len(hits) < q.Limit*3/4 || q.Limit >= maxCandidates
 		prev = len(hits)
-		hits, docs := bestPerDocument(hits, or(e.Limits.PassagesPerDoc, passagesPerDoc))
+		hits, docs := bestPerDocument(hits, perDoc)
 		if docs >= r.Limit || exhausted {
 			hits = hits[:min(page, len(hits))]
 			if q.Mode != search.Vector {
