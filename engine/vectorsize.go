@@ -20,9 +20,10 @@ type vectorSize struct {
 	// failed is when, and why, the embedder last could not say.
 	failed   error
 	failedAt time.Time
-	// changed holds the tenants already told of a change of size since this
-	// server started; nil means there was none.
-	changed map[string]bool
+	// changed is set once the size has changed since this server started,
+	// and forgotten holds the tenants whose recorded size was cleared.
+	changed   bool
+	forgotten map[string]bool
 }
 
 // probeAgain is how long an embedder that could not say its size is left
@@ -54,7 +55,7 @@ func (e *Engine) querySize(ctx context.Context, again bool) (int, error) {
 	}
 	e.size.failed = nil
 	if e.size.dims > 0 && e.size.dims != len(v) {
-		e.size.changed = map[string]bool{}
+		e.size.changed = true
 	}
 	e.size.dims = len(v)
 	return e.size.dims, nil
@@ -76,8 +77,8 @@ func (e *Engine) checkVectorSize(ctx context.Context, tenantID string, dims int)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		e.Log.Warn("could not check the size of the embedding model's vectors", "error", err)
-		return nil
+		e.Log.Warn("could not check the size of the embedding model's vectors; they are looked at again on the next start", "error", err)
+		return e.forgetSize(ctx, tenantID)
 	}
 	if want != dims {
 		return fmt.Errorf("embed: %s gave passages vectors of %d dimensions but queries %d, so vector search could never find them; check the embeddings endpoint",
@@ -90,8 +91,19 @@ func (e *Engine) checkVectorSize(ctx context.Context, tenantID string, dims int)
 // changed it, so the next start looks for passages of the other size.
 func (e *Engine) noteNewSize(ctx context.Context, tenantID string) error {
 	e.size.mu.Lock()
+	changed := e.size.changed
+	e.size.mu.Unlock()
+	if !changed {
+		return nil
+	}
+	return e.forgetSize(ctx, tenantID)
+}
+
+// forgetSize clears the size recorded for the tenant, once.
+func (e *Engine) forgetSize(ctx context.Context, tenantID string) error {
+	e.size.mu.Lock()
 	defer e.size.mu.Unlock()
-	if e.size.changed == nil || e.size.changed[tenantID] {
+	if e.size.forgotten[tenantID] {
 		return nil
 	}
 	if m, ok := e.Store.(store.Meta); ok {
@@ -99,8 +111,22 @@ func (e *Engine) noteNewSize(ctx context.Context, tenantID string) error {
 			return err
 		}
 	}
-	e.size.changed[tenantID] = true
+	if e.size.forgotten == nil {
+		e.size.forgotten = map[string]bool{}
+	}
+	e.size.forgotten[tenantID] = true
 	return nil
+}
+
+// recordSize records the size every passage of the tenant now has, unless
+// passages of another may have come in since this server started.
+func (e *Engine) recordSize(ctx context.Context, m store.Meta, tenantID, size string) error {
+	e.size.mu.Lock()
+	defer e.size.mu.Unlock()
+	if e.size.changed || e.size.forgotten[tenantID] {
+		return nil
+	}
+	return m.SetMeta(ctx, metaVectorSize(tenantID), size)
 }
 
 func metaVectorSize(tenantID string) string { return "vector_size:" + tenantID }
@@ -141,5 +167,5 @@ func (e *Engine) rebuildWrongSizes(ctx context.Context, m store.Meta, tenantID s
 			return err
 		}
 	}
-	return m.SetMeta(ctx, key, want)
+	return e.recordSize(ctx, m, tenantID, want)
 }

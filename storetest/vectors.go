@@ -2,6 +2,7 @@ package storetest
 
 import (
 	"context"
+	"errors"
 	"math"
 	"slices"
 	"strings"
@@ -20,6 +21,7 @@ import (
 var vectorTests = []test{
 	{"ZeroVectorsMatchNothing", zeroVectors},
 	{"VectorsOfAnotherSizeAreRefused", wrongVectorSize},
+	{"VectorsOfAPassingSizeAreRebuilt", passingVectorSize},
 	{"StoredVectorsOfAnotherSizeAreRebuilt", storedWrongVectorSize},
 }
 
@@ -94,8 +96,46 @@ func wrongVectorSize(t *testing.T, e *engine.Engine) {
 	// An endpoint that changed for queries too is believed.
 	e.Embedder = resized{works, 32, 32}
 	apply(t, e, src.ID, doc("2", "Lunch", "salad", acl.Public))
-	if got := titles(t, e, "", engine.Request{Query: "salad", Mode: search.Vector}); !slices.Equal(got, []string{"Lunch"}) {
+	salad := engine.Request{Query: "salad", Mode: search.Vector}
+	if got := titles(t, e, "", salad); !slices.Equal(got, []string{"Lunch"}) {
 		t.Errorf("found %v", got)
+	}
+}
+
+// failingQueries embeds passages but not queries.
+type failingQueries struct{ embed.Embedder }
+
+func (failingQueries) EmbedQuery(context.Context, string) ([]float32, error) {
+	return nil, errors.New("down")
+}
+
+// Vectors stored in a size the endpoint had for a while, or while it could
+// not say its size, are found again after a restart.
+func passingVectorSize(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src := source(t, e, "docs")
+	works := e.Embedder
+	restart := func(em embed.Embedder) *engine.Engine {
+		n := &engine.Engine{Store: e.Store, Index: e.Index, Embedder: em, Log: e.Log}
+		if err := n.Upgrade(ctx, Tenant); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	salad := engine.Request{Query: "salad", Mode: search.Vector}
+	n := restart(works)
+	apply(t, n, src.ID, doc("1", "Parking", "north garage", acl.Public))
+	n.Embedder = resized{works, 32, 32}
+	apply(t, n, src.ID, doc("2", "Lunch", "salad", acl.Public))
+	n = restart(works)
+	if got := titles(t, n, "", salad); !slices.Contains(got, "Lunch") {
+		t.Errorf("after the size changed and changed back: %v", got)
+	}
+	n = &engine.Engine{Store: e.Store, Index: e.Index, Embedder: failingQueries{resized{works, 32, 32}}, Log: e.Log}
+	apply(t, n, src.ID, doc("3", "Dinner", "salad soup", acl.Public))
+	n = restart(works)
+	if got := titles(t, n, "", salad); !slices.Contains(got, "Dinner") {
+		t.Errorf("after the size could not be checked: %v", got)
 	}
 }
 

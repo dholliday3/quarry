@@ -11,7 +11,7 @@ import (
 
 // A write holds the source's row, so a renewal waits for it. When the write
 // takes longer than the lease, the renewal still gives the run a whole lease,
-// ahead of another run that was waiting to take it.
+// and another run is refused at once rather than left waiting.
 func TestARenewalOutlastsALongWrite(t *testing.T) {
 	e := testenv.Engine(t)
 	ctx := context.Background()
@@ -30,22 +30,21 @@ func TestARenewalOutlastsALongWrite(t *testing.T) {
 	if _, err := write.Exec(ctx, `SELECT 1 FROM sources WHERE id = $1 FOR SHARE`, src.ID); err != nil {
 		t.Fatal(err)
 	}
-	renewed, taken := make(chan error, 1), make(chan error, 1)
+	renewed := make(chan error, 1)
 	go func() { renewed <- st.RenewSync(ctx, f, time.Minute) }()
 	time.Sleep(2 * lease)
-	go func() {
-		_, _, err := st.BeginSync(ctx, src.ID, "b", time.Minute)
-		taken <- err
-	}()
-	time.Sleep(lease / 5)
+	began := time.Now()
+	if _, _, err := st.BeginSync(ctx, src.ID, "b", time.Minute); err != store.ErrFenced || time.Since(began) > lease {
+		t.Errorf("another run during the write: %v after %s", err, time.Since(began))
+	}
 	if err := write.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-renewed; err != nil {
 		t.Errorf("renewal: %v", err)
 	}
-	if err := <-taken; err != store.ErrFenced {
-		t.Errorf("the other run: %v", err)
+	if _, _, err := st.BeginSync(ctx, src.ID, "b", time.Minute); err != store.ErrFenced {
+		t.Errorf("another run after the renewal: %v", err)
 	}
 	var left float64
 	if err := st.Pool.QueryRow(ctx, `SELECT extract(epoch FROM lease_until - now()) FROM sources WHERE id = $1`, src.ID).Scan(&left); err != nil || left < 59 {

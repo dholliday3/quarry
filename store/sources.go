@@ -292,14 +292,17 @@ func (s *Store) DueSources(ctx context.Context, interval time.Duration) ([]model
 }
 
 // BeginSync takes the source's lease for ttl. It returns the run's fence,
-// or ErrFenced when another run holds the lease.
+// or ErrFenced when another run holds the lease. A run whose write is under
+// way holds the source's row, and its lease with it however long the write
+// takes: that is answered at once too, not waited for.
 func (s *Store) BeginSync(ctx context.Context, sourceID, holder string, ttl time.Duration) (Fence, string, error) {
 	var run int64
 	var cursor string
 	err := s.Pool.QueryRow(ctx, `
 		UPDATE sources SET lease_holder = $2, lease_run = lease_run + 1,
 			lease_until = now() + $3::interval, sync_requested_at = NULL
-		WHERE id = $1 AND (lease_until IS NULL OR lease_until < now())
+		WHERE id = (SELECT id FROM sources WHERE id = $1 AND (lease_until IS NULL OR lease_until < now())
+			FOR NO KEY UPDATE SKIP LOCKED)
 		RETURNING lease_run, cursor`, sourceID, holder, ttl.String()).Scan(&run, &cursor)
 	if err == pgx.ErrNoRows {
 		return Fence{}, "", ErrFenced
