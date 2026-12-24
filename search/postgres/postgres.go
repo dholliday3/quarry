@@ -350,7 +350,14 @@ func filters(q search.Query, args []any, bm25 bool) (string, []any) {
 
 func (ix *Index) keyword(ctx context.Context, q search.Query, n int) ([]search.Hit, error) {
 	grams, plain := gramTerms(q.Text)
-	args := []any{q.Text, q.TenantID, q.Tokens, n}
+	// The iphone of iPhoneの設定 is a word of other texts too.
+	text := q.Text
+	for _, g := range grams {
+		if !spaceless.Has(g) {
+			text += " " + g
+		}
+	}
+	args := []any{text, q.TenantID, q.Tokens, n}
 	filter, args := filters(q, args, ix.BM25)
 	var sql string
 	if ix.BM25 {

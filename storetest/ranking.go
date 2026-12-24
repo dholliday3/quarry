@@ -47,6 +47,7 @@ func mixedCorpus(t *testing.T, e *engine.Engine) {
 		doc("keys", "API keys", "API keys are made in the settings. Rotate API keys every quarter.", acl.Public),
 		doc("ja", "会議メモ", "新しいAPIの話を少しした。昼食はカレーだった。来週の予定も決めた。", acl.Public),
 		doc("nfd", norm.NFD.String("가이드"), norm.NFD.String("설치 가이드는 여기에 있습니다."), acl.Public),
+		doc("sso", "Phones", "How to reset an iPhone and its SSO settings.", acl.Public),
 		doc("refund", "規程集", "この規程は返金規程の詳細を定める。", acl.Public),
 		doc("kana", "ひらがな", "それはそうですがどうしたらよいのでしょうかというはなしです。", acl.Public),
 	}
@@ -63,7 +64,7 @@ func mixedCorpus(t *testing.T, e *engine.Engine) {
 		}
 	}
 	long := kana.String() + "返金規程の詳細"
-	for q, want := range map[string]string{"API keys": "API keys", "가이드": norm.NFD.String("가이드"), long + " zebra rotate quarter": ""} {
+	for q, want := range map[string]string{"API keys": "API keys", "iPhoneの設定": "Phones", "SSOとは": "Phones", "가이드": norm.NFD.String("가이드"), long + " zebra rotate quarter": ""} {
 		rs, err := e.Search(ctx, Tenant, acl.Anonymous(), engine.Request{Query: q, Mode: search.Keyword})
 		if err != nil {
 			t.Fatal(err)
