@@ -108,15 +108,17 @@ func titleOf(title string) versionTitle {
 
 // versionOf reports whether two titles name one text in two versions:
 // "Refund policy 2020" and "Refund policy", or "Refund policy v1" and "v2".
-// Two dates or numbers, as in "Weekly report 2025-03-07" and "2025-03-14",
-// or one title for both, are as often a series of different texts.
+// Two dates or numbers, as in "Weekly report 2025-03-07" and "2025-03-14" or
+// "Release notes v1.2" and "v1.3", or one title for both, are as often a
+// series of different texts.
 func (t versionTitle) versionOf(o versionTitle) bool {
-	return len(t.name) > 0 && slices.Equal(t.name, o.name) && (t.marked || o.marked || t.numbered != o.numbered)
+	return len(t.name) > 0 && slices.Equal(t.name, o.name) && !(t.numbered && o.numbered) &&
+		(t.marked || o.marked || t.numbered != o.numbered)
 }
 
 var versionMarks = func() map[string]bool {
 	m := map[string]bool{}
-	for _, w := range strings.Fields(`v version versions old older new newer latest current previous final draft copy updated update archived archive
+	for _, w := range strings.Fields(`v version versions old older new newer latest current previous final draft copy updated archived archive
 		deprecated outdated legacy superseded revised revision rev obsolete`) {
 		m[w] = true
 	}
