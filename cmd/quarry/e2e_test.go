@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -322,5 +323,64 @@ func TestSettingsCommand(t *testing.T) {
 	out, err := cmd.CombinedOutput()
 	if err == nil || !strings.Contains(string(out), `unknown setting "server.adress"`) {
 		t.Errorf("serve with a misspelt key: %v\n%s", err, out)
+	}
+}
+
+// A server killed part way through a push leaves nothing that holds up the
+// next one: the push is taken as soon as the server is back.
+func TestAPushAfterAKilledServer(t *testing.T) {
+	dbURL := testdb.URL(t)
+	bin := build(t)
+	t.Run("Postgres", func(t *testing.T) { pushAfterKill(t, bin, dbURL) })
+	t.Run("SQLite", func(t *testing.T) { pushAfterKill(t, bin, "sqlite://"+filepath.Join(t.TempDir(), "quarry.db")) })
+}
+
+func pushAfterKill(t *testing.T, bin, dbURL string) {
+	// An embeddings endpoint that never answers for a document marked slow.
+	pushing := make(chan struct{}, 1)
+	release := make(chan struct{})
+	embeddings := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var in struct{ Input []string }
+		json.NewDecoder(r.Body).Decode(&in)
+		data := make([]map[string]any, len(in.Input))
+		for i, text := range in.Input {
+			if strings.Contains(text, "slow") {
+				pushing <- struct{}{}
+				<-release
+				return
+			}
+			data[i] = map[string]any{"index": i, "embedding": []float32{1, 0, 0}}
+		}
+		json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+	defer embeddings.Close()
+	defer close(release)
+	root := t.TempDir()
+	env := []string{"QUARRY_EMBEDDINGS_URL=" + embeddings.URL, "QUARRY_EMBEDDINGS_MODEL=test"}
+	s := start(t, bin, dbURL, root, env...)
+	wiki := s.call("POST", "/v1/sources", admin, "", map[string]any{"kind": "push", "name": "wiki"}, 201)["id"].(string)
+	path := "/v1/sources/" + wiki + "/documents"
+	upsert := func(text string) map[string]any {
+		return map[string]any{"upsert": []map[string]any{{"external_id": "1", "title": "Parking", "text": text, "acl": []string{"public"}}}}
+	}
+	go func() {
+		b, _ := json.Marshal(upsert("slow"))
+		req, _ := http.NewRequest("POST", s.base+path, bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer "+admin)
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			resp.Body.Close()
+		}
+	}()
+	<-pushing
+	s.cmd.Process.Kill()
+	s.cmd.Wait()
+	s = start(t, bin, dbURL, root, env...)
+	began := time.Now()
+	s.call("POST", path, admin, "", upsert("north garage"), 200)
+	if took := time.Since(began); took > 5*time.Second {
+		t.Errorf("the push after the crash took %s", took)
+	}
+	if got := titlesOf(s.call("POST", "/v1/search", admin, "", map[string]any{"query": "garage"}, 200)); got != "Parking" {
+		t.Errorf("found %q", got)
 	}
 }

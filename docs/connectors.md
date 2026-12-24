@@ -133,7 +133,9 @@ Content-Type: application/json
 A keyed shorthand (`people`, `groups`, `upsert`, `delete`, `retain_range`,
 `retain`, applied in that order) is also accepted; send one form or the other.
 The whole request is validated before anything is applied, and the push holds
-the source's sync lease while it applies, so two pushes never interleave. The
+the source's sync lease while it applies, so two pushes never interleave (one
+that waits 15 seconds for another gets 409; one whose server crashed holds up
+nothing). The
 response counts what happened: `{"upserted", "unchanged", "deleted",
 "groups", "people"}`.
 
