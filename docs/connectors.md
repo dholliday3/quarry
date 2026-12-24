@@ -133,8 +133,10 @@ Content-Type: application/json
 A keyed shorthand (`people`, `groups`, `upsert`, `delete`, `retain_range`,
 `retain`, applied in that order) is also accepted; send one form or the other.
 The whole request is validated before anything is applied, and the push holds
-the source's sync lease while it applies, so two pushes never interleave. The
-response counts what happened: `{"upserted", "unchanged", "deleted",
+the source's sync lease while it applies, so two pushes never interleave: one
+waits up to 15 seconds for another, then gets 409. A server that crashes
+during a push holds up the source for at most 10 seconds, so the next push
+waits and then goes through. The response counts what happened: `{"upserted", "unchanged", "deleted",
 "groups", "people"}`.
 
 Two ways to run a push connector:

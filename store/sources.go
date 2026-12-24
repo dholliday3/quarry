@@ -292,14 +292,17 @@ func (s *Store) DueSources(ctx context.Context, interval time.Duration) ([]model
 }
 
 // BeginSync takes the source's lease for ttl. It returns the run's fence,
-// or ErrFenced when another run holds the lease.
+// or ErrFenced when another run holds the lease. A run whose write is under
+// way holds the source's row, and its lease with it however long the write
+// takes: that is answered at once too, not waited for.
 func (s *Store) BeginSync(ctx context.Context, sourceID, holder string, ttl time.Duration) (Fence, string, error) {
 	var run int64
 	var cursor string
 	err := s.Pool.QueryRow(ctx, `
 		UPDATE sources SET lease_holder = $2, lease_run = lease_run + 1,
 			lease_until = now() + $3::interval, sync_requested_at = NULL
-		WHERE id = $1 AND (lease_until IS NULL OR lease_until < now())
+		WHERE id = (SELECT id FROM sources WHERE id = $1 AND (lease_until IS NULL OR lease_until < now())
+			FOR NO KEY UPDATE SKIP LOCKED)
 		RETURNING lease_run, cursor`, sourceID, holder, ttl.String()).Scan(&run, &cursor)
 	if err == pgx.ErrNoRows {
 		return Fence{}, "", ErrFenced
@@ -307,10 +310,12 @@ func (s *Store) BeginSync(ctx context.Context, sourceID, holder string, ttl time
 	return Fence{SourceID: sourceID, Run: run}, cursor, err
 }
 
-// RenewSync extends a run's lease; ErrFenced means it was lost.
+// RenewSync extends a run's lease; ErrFenced means it was lost. It may wait
+// for a write of the same run, so the new end counts from when it is set.
 func (s *Store) RenewSync(ctx context.Context, f Fence, ttl time.Duration) error {
-	tag, err := s.Pool.Exec(ctx, `UPDATE sources SET lease_until = now() + $3::interval
-		WHERE id = $1 AND lease_run = $2 AND lease_until > now()`, f.SourceID, f.Run, ttl.String())
+	tag, err := s.Pool.Exec(ctx, `WITH mine AS MATERIALIZED (
+			SELECT id FROM sources WHERE id = $1 AND lease_run = $2 AND lease_until IS NOT NULL FOR NO KEY UPDATE)
+		UPDATE sources s SET lease_until = clock_timestamp() + $3::interval FROM mine WHERE s.id = mine.id`, f.SourceID, f.Run, ttl.String())
 	if err == nil && tag.RowsAffected() == 0 {
 		return ErrFenced
 	}
@@ -320,7 +325,7 @@ func (s *Store) RenewSync(ctx context.Context, f Fence, ttl time.Duration) error
 // SaveCursor records progress for a run that still holds its lease.
 func (s *Store) SaveCursor(ctx context.Context, f Fence, cursor string) error {
 	tag, err := s.Pool.Exec(ctx, `UPDATE sources SET cursor = $3
-		WHERE id = $1 AND lease_run = $2 AND lease_until > now()`, f.SourceID, f.Run, cursor)
+		WHERE id = $1 AND lease_run = $2 AND lease_until IS NOT NULL`, f.SourceID, f.Run, cursor)
 	if err == nil && tag.RowsAffected() == 0 {
 		return ErrFenced
 	}

@@ -151,7 +151,7 @@ func checkFence(ctx context.Context, tx pgx.Tx, f Fence) error {
 		return nil
 	}
 	var ok bool
-	err := tx.QueryRow(ctx, `SELECT COALESCE(lease_run = $2 AND lease_until > now(), false) FROM sources WHERE id = $1 FOR SHARE`, f.SourceID, f.Run).Scan(&ok)
+	err := tx.QueryRow(ctx, `SELECT COALESCE(lease_run = $2 AND lease_until IS NOT NULL, false) FROM sources WHERE id = $1 FOR SHARE`, f.SourceID, f.Run).Scan(&ok)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !ok) {
 		return ErrFenced
 	}

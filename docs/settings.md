@@ -82,7 +82,7 @@ list only sources they can read in.
 | Key | Variable | Default | What it does | Security |
 | --- | --- | --- | --- | --- |
 | `database.url` | `QUARRY_DATABASE_URL` | (none) | Required. Postgres with pgvector, or a SQLite file: `sqlite:///absolute/path.db` or `sqlite:relative/path.db`. A password in it is a secret. | |
-| `database.pool_size` | `QUARRY_DATABASE_POOL_SIZE` | `10` | Postgres connections (0 for the driver's default, at most 10000). On SQLite, connections serving searches; unset there means the CPU count, at most 4 (writes always use one). | |
+| `database.pool_size` | `QUARRY_DATABASE_POOL_SIZE` | `10` | Postgres connections (0 for the driver's default, at most 10000), besides one that marks the server as alive while it syncs or takes pushes. On SQLite, connections serving searches; unset there means the CPU count, at most 4 (writes always use one). | |
 
 ## auth
 
@@ -96,7 +96,7 @@ list only sources they can read in.
 | Key | Variable | Default | What it does | Security |
 | --- | --- | --- | --- | --- |
 | `embeddings.url` | `QUARRY_EMBEDDINGS_URL` | (none) | Any OpenAI-compatible embeddings endpoint (OpenAI, Text Embeddings Inference, Ollama, vLLM). Set with `embeddings.model`, or neither for the offline hashing embedder, which matches shared words only. A passage the model refuses (400, 413 or 422, such as one over its token limit) is stored without a vector: keyword search finds it, vector search does not, and a warning names the document. | |
-| `embeddings.model` | `QUARRY_EMBEDDINGS_MODEL` | (none) | The model name. Changing model rebuilds every passage's vector on the next start. | |
+| `embeddings.model` | `QUARRY_EMBEDDINGS_MODEL` | (none) | The model name. Changing model rebuilds every passage's vector on the next start, as does the same name giving vectors of another size. While running, a push or sync whose vectors are of another size than the model's query vectors fails. | |
 | `embeddings.key` | `QUARRY_EMBEDDINGS_KEY` | (none) | Secret. The endpoint's API key, if it needs one. | |
 | `embeddings.query_prefix` | `QUARRY_EMBEDDINGS_QUERY_PREFIX` | (none) | Put before each query, for models that expect one. | |
 | `embeddings.passage_prefix` | `QUARRY_EMBEDDINGS_PASSAGE_PREFIX` | (none) | Put before each passage, for models that expect one. | |
@@ -283,7 +283,7 @@ data or let a setting undo a protection:
   60 seconds for MCP) and the HTTP server's own timeouts, which are set
   just above them. They interlock; put a proxy in front for anything
   stricter.
-- **Sync leases** (5 minutes, renewed while a run works) and the retry
+- **Sync leases** (30 seconds, 10 for a push, renewed while the run works) and the retry
   back-off after a failure: they keep two servers from syncing one source
   at once.
 - **The search log's shutdown write** (at most 3 seconds) and its queue:

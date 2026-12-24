@@ -34,7 +34,8 @@ type Runner struct {
 	Holder string
 	// Interval between scheduled syncs of a source.
 	Interval time.Duration
-	// Lease is how long a run holds a source without renewing.
+	// Lease is how long a run holds a source without renewing, so also how
+	// long a crashed server holds up the source's next run.
 	Lease time.Duration
 	// Workers is how many sources sync at once on this server.
 	Workers int
@@ -78,7 +79,7 @@ func (r *Runner) defaults() {
 			r.Interval = 15 * time.Minute
 		}
 		if r.Lease == 0 {
-			r.Lease = 5 * time.Minute
+			r.Lease = 30 * time.Second
 		}
 		if r.Workers == 0 {
 			r.Workers = 2
@@ -310,7 +311,7 @@ func (r *Runner) run(ctx context.Context, src model.Source, fence store.Fence, c
 // heartbeat renews the lease; losing it cancels the run, so a stalled
 // server's writes stop and the cursor of a newer run is never overwritten.
 func (r *Runner) heartbeat(ctx context.Context, cancel context.CancelCauseFunc, f store.Fence) {
-	t := time.NewTicker(r.Lease / 3)
+	t := time.NewTicker(r.Lease / 5)
 	defer t.Stop()
 	for {
 		select {
@@ -323,7 +324,7 @@ func (r *Runner) heartbeat(ctx context.Context, cancel context.CancelCauseFunc, 
 				return
 			}
 			if err != nil && ctx.Err() == nil {
-				// It may pass; if not, the lease lapses and writes are refused.
+				// It may pass; if not, the lease lapses for others to take.
 				r.Engine.Log.Warn("could not renew a sync lease; will try again", "source", f.SourceID, "error", err)
 			}
 		}

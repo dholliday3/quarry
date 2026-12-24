@@ -35,12 +35,14 @@ const Tenant = "default"
 // returns.
 type Factory func(t testing.TB) *engine.Engine
 
+type test struct {
+	name string
+	fn   func(*testing.T, *engine.Engine)
+}
+
 // Run runs every check against the backend f builds.
 func Run(t *testing.T, f Factory) {
-	tests := []struct {
-		name string
-		fn   func(*testing.T, *engine.Engine)
-	}{
+	tests := []test{
 		{"PermissionsInEveryMode", permissionsInEveryMode},
 		{"NoTokensSeeNothing", noTokensSeeNothing},
 		{"UnchangedSkippedAndACLChangesApply", unchangedSkippedAndACLChangesApply},
@@ -71,6 +73,7 @@ func Run(t *testing.T, f Factory) {
 		{"ContentModeIsKept", contentModeIsKept},
 		{"FailedSourcesBackOff", failedSourcesBackOff},
 		{"CrashedRunIsDue", crashedRunIsDue},
+		{"ALapsedLeaseIsFreeToTake", lapsedLease},
 		{"StoppedRunIsDueWithoutAFailure", stoppedRunIsDue},
 		{"ConcurrentSearchAndWrites", concurrentSearchAndWrites},
 		{"UpgradeYieldsToConcurrentChanges", upgradeYields},
@@ -78,6 +81,7 @@ func Run(t *testing.T, f Factory) {
 		{"UnstorableIDsAreSkipped", unstorableIDs},
 	}
 	tests = append(tests, changeTests...)
+	tests = append(tests, vectorTests...)
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) { tc.fn(t, f(t)) })
 	}
@@ -1145,6 +1149,44 @@ func crashedRunIsDue(t *testing.T, e *engine.Engine) {
 	time.Sleep(100 * time.Millisecond)
 	if srcs, err := e.Store.DueSources(ctx, time.Hour); err != nil || len(srcs) != 1 {
 		t.Fatalf("due after the crashed run's lease lapsed: %v %v", srcs, err)
+	}
+}
+
+// A lease its holder was too slow to renew is still its holder's until
+// another run takes it, and never after that.
+func lapsedLease(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src := source(t, e, "docs")
+	const short = 50 * time.Millisecond
+	a, _, err := e.Store.BeginSync(ctx, src.ID, "a", short)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * short)
+	if _, err := e.Apply(ctx, a, Tenant, src.ID, []connector.Event{doc("1", "Parking", "north garage", acl.Public)}); err != nil {
+		t.Errorf("a write under a lapsed lease nobody took: %v", err)
+	}
+	if err := e.Store.SaveCursor(ctx, a, "x"); err != nil {
+		t.Errorf("its cursor: %v", err)
+	}
+	if err := e.Store.RenewSync(ctx, a, time.Minute); err != nil {
+		t.Errorf("its renewal: %v", err)
+	}
+	if _, _, err := e.Store.BeginSync(ctx, src.ID, "b", time.Minute); !errors.Is(err, store.ErrFenced) {
+		t.Errorf("b took the renewed lease: %v", err)
+	}
+	if err := e.Store.RenewSync(ctx, a, short); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * short)
+	if _, _, err := e.Store.BeginSync(ctx, src.ID, "b", time.Minute); err != nil {
+		t.Fatalf("b should take the lapsed lease: %v", err)
+	}
+	_, err = e.Apply(ctx, a, Tenant, src.ID, []connector.Event{doc("1", "Parking", "south garage", acl.Public)})
+	for what, err := range map[string]error{"write": err, "cursor": e.Store.SaveCursor(ctx, a, "y"), "renewal": e.Store.RenewSync(ctx, a, time.Minute)} {
+		if !errors.Is(err, store.ErrFenced) {
+			t.Errorf("a's %s after b took over: %v", what, err)
+		}
 	}
 }
 

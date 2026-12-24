@@ -60,6 +60,12 @@ side, and an existing install may notice them:
   post as attachments or blocks have their content. Threads outside the
   lookback window get this when they are next read in full, or when the
   source starts over, as above.
+- **An embeddings endpoint that gives vectors of the wrong size is
+  refused.** Passages whose vectors were of another size than the model's
+  query vectors used to be stored, and vector search never found them. Now
+  the push or sync fails, saying so in the source's last error, with its
+  deletes and permission changes applied. The first start after upgrading
+  looks for documents stored that way and indexes them again.
 
 A database written by a pre-release build needs no manual steps: the
 server upgrades it on start. It may first rebuild the BM25 index (searches

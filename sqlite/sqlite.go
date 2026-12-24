@@ -235,8 +235,8 @@ func checkFence(ctx context.Context, tx *sql.Tx, f store.Fence) error {
 		return nil
 	}
 	var ok bool
-	err := tx.QueryRowContext(ctx, `SELECT coalesce(lease_run = ? AND lease_until > ?, 0) FROM sources WHERE id = ?`,
-		f.Run, nowMS(), f.SourceID).Scan(&ok)
+	err := tx.QueryRowContext(ctx, `SELECT coalesce(lease_run = ? AND lease_until IS NOT NULL, 0) FROM sources WHERE id = ?`,
+		f.Run, f.SourceID).Scan(&ok)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && !ok) {
 		return store.ErrFenced
 	}

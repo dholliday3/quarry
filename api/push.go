@@ -67,9 +67,11 @@ type pushRange struct {
 }
 
 // Push lease timing: a push holds the source like a sync run does, so two
-// writers never interleave their events.
+// writers never interleave their events. The lease is shorter than the wait
+// for it, so a push after a server crashed during another succeeds.
 const (
-	pushLease     = 2 * time.Minute
+	pushLease     = 10 * time.Second
+	pushRenew     = 2 * time.Second
 	pushLeaseWait = 15 * time.Second
 	// pushFinish bounds releasing the lease and recording the push.
 	pushFinish = 10 * time.Second
@@ -307,14 +309,14 @@ func (s *server) takeLease(ctx context.Context, sourceID, holder string) (store.
 // renewLease keeps a push's lease until ctx ends; losing it cancels the
 // push, so its remaining writes are refused rather than interleaved.
 func (s *server) renewLease(ctx context.Context, cancel context.CancelCauseFunc, f store.Fence) {
-	t := time.NewTicker(pushLease / 3)
+	t := time.NewTicker(pushRenew)
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			// Any other error may pass; if not, the lease lapses and writes are refused.
+			// Any other error may pass; if not, the lease lapses for others to take.
 			if err := s.Engine.Store.RenewSync(ctx, f, pushLease); errors.Is(err, store.ErrFenced) {
 				cancel(err)
 				return

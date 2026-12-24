@@ -508,15 +508,14 @@ func (db *DB) fenced(ctx context.Context, query string, args ...any) error {
 
 // RenewSync extends a run's lease; ErrFenced means it was lost.
 func (db *DB) RenewSync(ctx context.Context, f store.Fence, ttl time.Duration) error {
-	now := nowMS()
-	return db.fenced(ctx, `UPDATE sources SET lease_until = ? WHERE id = ? AND lease_run = ? AND lease_until > ?`,
-		now+ttl.Milliseconds(), f.SourceID, f.Run, now)
+	return db.fenced(ctx, `UPDATE sources SET lease_until = ? WHERE id = ? AND lease_run = ? AND lease_until IS NOT NULL`,
+		nowMS()+ttl.Milliseconds(), f.SourceID, f.Run)
 }
 
 // SaveCursor records progress for a run that still holds its lease.
 func (db *DB) SaveCursor(ctx context.Context, f store.Fence, cursor string) error {
-	return db.fenced(ctx, `UPDATE sources SET cursor = ? WHERE id = ? AND lease_run = ? AND lease_until > ?`,
-		cursor, f.SourceID, f.Run, nowMS())
+	return db.fenced(ctx, `UPDATE sources SET cursor = ? WHERE id = ? AND lease_run = ? AND lease_until IS NOT NULL`,
+		cursor, f.SourceID, f.Run)
 }
 
 // EndSync releases the lease and records the outcome.

@@ -89,6 +89,11 @@ type Backend interface {
 	// comes with every change at the source leaves the wait in place.
 	RequestSync(ctx context.Context, tenantID, id string, now bool) error
 	DueSources(ctx context.Context, interval time.Duration) ([]model.Source, error)
+	// BeginSync takes the source's lease for ttl, if no other run holds it:
+	// its last holder released it, or let it lapse by not renewing it. A
+	// lapsed lease that nobody took is still its holder's, who may write
+	// under it and renew it, so ttl can be short: it only says how long a
+	// crashed server holds up the next run.
 	BeginSync(ctx context.Context, sourceID, holder string, ttl time.Duration) (Fence, string, error)
 	RenewSync(ctx context.Context, f Fence, ttl time.Duration) error
 	SaveCursor(ctx context.Context, f Fence, cursor string) error
