@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/dholliday3/quarry/acl"
@@ -46,5 +47,42 @@ func TestIndexSpacelessOnOlderPassages(t *testing.T) {
 	}
 	if n, err := st.IndexSpaceless(ctx); err != nil || n != 0 {
 		t.Errorf("second run: %d %v", n, err)
+	}
+}
+
+// The upgrade runs while permissions change, and neither stops the other.
+func TestIndexSpacelessBesidePermissionChanges(t *testing.T) {
+	e := testenv.Engine(t)
+	st := e.Store.(*store.Store)
+	ctx := context.Background()
+	src := testenv.Source(t, e, "push", "wiki")
+	var evs, acls []connector.Event
+	for i := range 800 {
+		id := fmt.Sprint(i)
+		evs = append(evs, connector.Upsert{Doc: connector.Document{ExternalID: id, Title: "方針", Text: "返金は三十日以内です。" + id, ACL: []string{acl.Public}}})
+		acls = append(acls, connector.SetACL{ExternalID: id, ACL: []string{acl.User("a@x.com")}})
+	}
+	if _, err := e.Apply(ctx, store.Fence{}, testenv.Tenant, src.ID, evs); err != nil {
+		t.Fatal(err)
+	}
+	for round := range 4 {
+		if _, err := st.Pool.Exec(ctx, `UPDATE passages SET grams = ''; DELETE FROM quarry_meta`); err != nil {
+			t.Fatal(err)
+		}
+		for _, a := range acls {
+			c := a.(connector.SetACL)
+			c.ACL[0] = acl.User(fmt.Sprintf("a%d@x.com", round))
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := e.Apply(ctx, store.Fence{}, testenv.Tenant, src.ID, acls)
+			done <- err
+		}()
+		if n, err := st.IndexSpaceless(ctx); err != nil || n != 800 {
+			t.Errorf("round %d: indexed %d, %v", round, n, err)
+		}
+		if err := <-done; err != nil {
+			t.Errorf("round %d: permission changes: %v", round, err)
+		}
 	}
 }

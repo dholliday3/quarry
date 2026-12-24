@@ -319,9 +319,12 @@ func queryTerms(text string) []string {
 	grams, text := spaceless.Query(text)
 	// Combining marks stay inside words, so decomposed text ("re\u0301sume\u0301",
 	// common from macOS and PDFs) is one word, as FTS5's tokenizer sees it.
-	words := append(grams, strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+	words := strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
 		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && !unicode.IsMark(r)
-	})...)
+	})
+	// Neither kind crowds out the other when there are too many.
+	grams = grams[:min(len(grams), max(maxTerms/2, maxTerms-len(words)))]
+	words = append(grams, words...)
 	seen := map[string]bool{}
 	var terms []string
 	for _, w := range words {

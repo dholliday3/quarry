@@ -349,7 +349,7 @@ func filters(q search.Query, args []any, bm25 bool) (string, []any) {
 }
 
 func (ix *Index) keyword(ctx context.Context, q search.Query, n int) ([]search.Hit, error) {
-	grams := gramTerms(q.Text)
+	grams, plain := gramTerms(q.Text)
 	args := []any{q.Text, q.TenantID, q.Tokens, n}
 	filter, args := filters(q, args, ix.BM25)
 	var sql string
@@ -357,16 +357,23 @@ func (ix *Index) keyword(ctx context.Context, q search.Query, n int) ([]search.H
 		match := "text ||| $1::text"
 		if len(grams) > 0 {
 			args = append(args, strings.Join(grams, " "))
-			match = fmt.Sprintf("(%s OR grams ||| $%d::text)", match, len(args))
+			match += fmt.Sprintf(" OR grams ||| $%d::text", len(args))
+		}
+		if len(plain) > 0 {
+			// Few passages have plain words in grams, which would make "API"
+			// there look rarer, and count for more, than in text. So there it
+			// only counts as found.
+			args = append(args, strings.Join(plain, " "))
+			match += fmt.Sprintf(" OR grams ||| $%d::text::pdb.const(0.01)", len(args))
 		}
 		// A document's first passage starts with its title, so text alone
 		// finds titles; searching the title column too would count them twice.
 		sql = `SELECT id, document_id, pdb.score(id) FROM passages
-			WHERE ` + match + ` AND tenant_id === $2::text AND acl === $3::text[]` + filter + `
+			WHERE (` + match + `) AND tenant_id === $2::text AND acl === $3::text[]` + filter + `
 			ORDER BY pdb.score(id) DESC, id LIMIT $4`
-	} else if len(grams) > 0 {
+	} else if len(grams)+len(plain) > 0 {
 		// The two parts are matched in turn, so each uses its index.
-		args = append(args, tsquery(grams))
+		args = append(args, tsquery(append(grams, plain...)))
 		where := " AND tenant_id = $2 AND acl && $3" + filter
 		sql = fmt.Sprintf(`WITH q AS (SELECT replace(plainto_tsquery('english', $1)::text, '&', '|')::tsquery AS q)
 			SELECT id, document_id, sum(score) FROM (
@@ -441,18 +448,16 @@ func (ix *Index) Similarities(ctx context.Context, q search.Query, ids []int64) 
 // gramsVector is what the full-text fallback indexes of passages.grams.
 const gramsVector = `array_to_tsvector(string_to_array(grams, ' '))`
 
-// gramTerms are the terms a query looks for in passages.grams. Its plain
-// words are among them, for texts like iPhoneの設定.
-func gramTerms(query string) []string {
+// gramTerms are the terms a query looks for in passages.grams, and its plain
+// words, which may be there too, for texts like iPhoneの設定.
+func gramTerms(query string) (grams, plain []string) {
 	grams, rest := spaceless.Query(query)
 	for w := range strings.FieldsFuncSeq(strings.ToLower(rest), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) && !unicode.IsMark(r) }) {
-		if len(w) <= spaceless.MaxWord {
-			grams = append(grams, w)
+		if len(w) <= spaceless.MaxWord && !slices.Contains(plain, w) && !slices.Contains(grams, w) && len(plain) < maxGrams {
+			plain = append(plain, w)
 		}
 	}
-	slices.Sort(grams)
-	grams = slices.Compact(grams)
-	return grams[:min(len(grams), maxGrams)]
+	return grams[:min(len(grams), maxGrams)], plain
 }
 
 // maxGrams keeps a pasted page one quick search.
