@@ -23,7 +23,8 @@ those, whatever else the person could see, so one agent can get the HR wiki
 and another only engineering.
 
 A token works until it is revoked, or until `expires_at` when it was made
-with one: a date, an RFC 3339 time or a number of days (`90d`), given to
+with one: a date (the start of that day, UTC), an RFC 3339 time or a number
+of days (`90d`), given to
 `POST /v1/tokens` or `quarry token create -expires`. After that it gets 401
 with the code `token_expired`. It stays in the list of tokens, with its
 date; make a new one in its place.

@@ -1173,7 +1173,7 @@ func TestTokenExpiry(t *testing.T) {
 			t.Errorf("after it expired: %d %s", r.status, r.body)
 		}
 	}
-	for _, bad := range []string{"2020-01-01", "soon"} {
+	for _, bad := range []string{"2020-01-01", "soon", ""} {
 		if r := en.do("POST", "/v1/tokens", en.admin, nil, map[string]any{"kind": "service", "expires_at": bad}); r.status != 400 {
 			t.Errorf("%q: %d %s", bad, r.status, r.body)
 		}
@@ -1223,6 +1223,25 @@ func TestLiteralCredentials(t *testing.T) {
 		r := en.do("POST", "/v1/sources", en.admin, nil, map[string]any{"kind": c.kind, "name": c.kind + c.key, "config": cfg})
 		if r.status != 400 || !strings.Contains(string(r.body), c.key+" must not be written") || strings.Contains(string(r.body), "very-secret") {
 			t.Errorf("%s %s: %d %s", c.kind, c.key, r.status, r.body)
+		}
+	}
+	// Go reads Token as token, and the last of two; so must the check.
+	for i, cfg := range []string{`{"Token": "xoxb-very-secret"}`, `{"to\u212aen": "xoxb-very-secret"}`, `{"token": "env:QUARRY_SOURCE_TEST_SLACK", "TOKEN": "xoxb-very-secret"}`,
+		`{"token": "[hidden]"}`, `{"token": "xoxb-very-secret", "token": "env:QUARRY_SOURCE_TEST_SLACK"}`} {
+		r := en.do("POST", "/v1/sources", en.admin, nil, fmt.Sprintf(`{"kind": "slack", "name": "case%d", "config": %s}`, i, cfg))
+		if want := map[bool]int{true: 201, false: 400}[i == 4]; r.status != want || strings.Contains(string(r.body), "very-secret") {
+			t.Errorf("%s: %d %s", cfg, r.status, r.body)
+		}
+	}
+	upper, err := en.e.Store.CreateSource(ctx, model.Source{TenantID: testenv.Tenant, Kind: "slack", Name: "upper", Config: json.RawMessage(`{"Token": "xoxb-very-secret"}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"Token", "token"} {
+		r := en.do("PATCH", "/v1/sources/"+upper.ID, en.admin, nil, map[string]any{"config": map[string]any{key: "[hidden]"}})
+		s, err := en.e.Store.GetSource(ctx, testenv.Tenant, upper.ID)
+		if r.status != 200 || err != nil || !strings.Contains(string(s.Config), "xoxb-very-secret") || strings.Contains(string(r.body), "very-secret") {
+			t.Errorf("%s kept: %d %s, stored %s %v", key, r.status, r.body, s.Config, err)
 		}
 	}
 	old, err := en.e.Store.CreateSource(ctx, model.Source{TenantID: testenv.Tenant, Kind: "slack", Name: "old",

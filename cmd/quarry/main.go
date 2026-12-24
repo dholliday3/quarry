@@ -528,13 +528,14 @@ func token(ctx context.Context, args []string) error {
 	source := fs.String("source", "", "the push source, for connector tokens")
 	sources := fs.String("sources", "", "comma-separated source ids or exact names a service or user token is limited to")
 	label := fs.String("label", "", "a note on what the token is for")
-	expires := fs.String("expires", "", "when the token stops working: a number of days (90d), a date or an RFC 3339 time; never without it")
+	var until *time.Time
+	fs.Func("expires", "when the token stops working: a number of days (90d), a date (the start of that day, UTC) or an RFC 3339 time; never without it", func(s string) error {
+		at, err := model.ParseExpiry(s, time.Now())
+		until = &at
+		return err
+	})
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
-	}
-	until, err := model.ParseExpiry(*expires, time.Now())
-	if err != nil {
-		return fmt.Errorf("-expires: %w", err)
 	}
 	k, err := model.ParseTokenKind(*kind)
 	if err != nil {

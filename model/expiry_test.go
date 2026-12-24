@@ -14,10 +14,7 @@ func TestParseExpiry(t *testing.T) {
 			t.Errorf("%q: %v %v, want %s", in, got, err, want)
 		}
 	}
-	if got, err := ParseExpiry("", now); got != nil || err != nil {
-		t.Errorf("empty: %v %v", got, err)
-	}
-	for _, bad := range []string{"2026-12-24", "0d", "-3d", "soon", "2020-01-01", "99999999d"} {
+	for _, bad := range []string{"", "2026-12-24", "0d", "-3d", "soon", "2020-01-01", "99999999d"} {
 		if got, err := ParseExpiry(bad, now); err == nil {
 			t.Errorf("%q: %v", bad, got)
 		}

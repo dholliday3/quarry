@@ -71,6 +71,7 @@ func (db *DB) ImportToken(ctx context.Context, t model.Token, secret string) (mo
 
 func (db *DB) insertToken(ctx context.Context, t model.Token, secret string, replace bool) (model.Token, error) {
 	t.ID = randomID("tok_", 8)
+	forever := t.ExpiresAt == nil
 	t.Principal = strings.ToLower(strings.TrimSpace(t.Principal))
 	var created int64
 	var expires sql.NullInt64
@@ -88,7 +89,7 @@ func (db *DB) insertToken(ctx context.Context, t model.Token, secret string, rep
 			return err
 		}
 		t.ExpiresAt = expiryTime(expires)
-		if err := store.CheckReimport(t, tenant, kind, revoked); err != nil {
+		if err := store.CheckReimport(t, tenant, kind, revoked, forever); err != nil {
 			return err
 		}
 		if !replace || t.Label == "" {

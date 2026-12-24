@@ -47,6 +47,9 @@ func tokensExpire(t *testing.T, e *engine.Engine) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := e.Store.ImportToken(ctx, model.Token{TenantID: Tenant, Kind: model.Service, Label: "lasting"}, "qry_imported_secret_for_a_test"); !errors.Is(err, store.ErrConflict) {
+		t.Errorf("importing the secret of a token that will expire, to last: %v", err)
+	}
 	time.Sleep(time.Until(soon) + 50*time.Millisecond)
 	if got, err := e.Store.LookupToken(ctx, "qry_imported_secret_for_a_test"); !errors.Is(err, store.ErrExpired) || got.ID != "" {
 		t.Errorf("after it expired: %+v %v", got, err)
@@ -81,8 +84,8 @@ func unknownACLEntries(t *testing.T, e *engine.Engine) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(st.Warnings) != 3 || !strings.Contains(st.Warnings[0], `did you mean "public"?`) || !strings.Contains(st.Warnings[1], "user:ana@x.com") ||
-		!strings.Contains(st.Warnings[2], "user:bob@x.com") {
+	if len(st.Warnings) != 3 || !strings.Contains(st.Warnings[0], `did you mean "public"?`) || !strings.Contains(st.Warnings[1], `"ana@x.com" lets nobody in: an email address needs "user:"`) ||
+		!strings.Contains(st.Warnings[2], "lower case") {
 		t.Errorf("warnings: %q", st.Warnings)
 	}
 	q := engine.Request{Query: "garage", Mode: search.Keyword}
@@ -90,6 +93,10 @@ func unknownACLEntries(t *testing.T, e *engine.Engine) {
 		if got := titles(t, e, who, q); len(got) != want {
 			t.Errorf("%q finds %v, want %d", who, got, want)
 		}
+	}
+	// Entries are judged as they are stored, without NULs.
+	if st, err := e.Apply(ctx, store.Fence{}, Tenant, src.ID, []connector.Event{doc("4", "Deck", "roof", "pub\x00lic")}); err != nil || len(st.Warnings) != 0 {
+		t.Errorf("public with a NUL: %+v %v", st, err)
 	}
 	// An ACL change to a misspelt entry takes effect at once: nobody new gets
 	// in, and those who could read no longer can.

@@ -98,10 +98,13 @@ side, and an existing install may notice them:
   `env:QUARRY_SOURCE_NAME`). Sources that already have one keep working, and
   show `"[hidden]"` in its place. To clean one up, store the secret and
   `PATCH` the source with the reference; replace the credential too if
-  admins should not have seen it.
+  admins should not have seen it. A Google `service_account` given as an
+  object counts as a credential even if its private key is a reference: store
+  the whole JSON as one secret.
 - **Pushes warn about ACL entries that let nobody in**, such as `Public` for
   `public`: the answer has a new field, `warnings`. They are applied as
-  before. A new `files` source with such an entry in `acl` is refused.
+  before. A `files` source's config with such an entry in `acl` is refused
+  when it is created or changed.
 - **Tokens can expire** (`expires_at`). Those already made never do. SQLite
   files are marked so that older builds, which would ignore the date, refuse
   them; back up the file first if you may want to go back. On Postgres stop

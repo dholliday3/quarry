@@ -99,11 +99,15 @@ type Stats struct {
 // maxWarnings bounds Stats.Warnings.
 const maxWarnings = 20
 
-// checkACL adds a warning for each entry of a document's normalized ACL that
-// lets nobody in. The ACL is applied as it is: that can hide a document from
+// checkACL adds a warning for each entry of a document's ACL that lets nobody
+// in. The ACL is applied as it is: that can hide a document from
 // people who should see it, never show it to others.
 func (s *Stats) checkACL(externalID string, tokens []string) {
-	for _, t := range tokens {
+	clean := make([]string, len(tokens))
+	for i, t := range tokens {
+		clean[i] = cleanText(t)
+	}
+	for _, t := range acl.Normalize(clean) {
 		problem := acl.Problem(t)
 		if problem == "" || len(s.Warnings) >= maxWarnings {
 			continue
@@ -217,7 +221,7 @@ func (e *Engine) Apply(ctx context.Context, f store.Fence, tenantID, sourceID st
 			if badExternalID(a.ExternalID) != "" {
 				continue // no document is stored under such an id
 			}
-			st.checkACL(a.ExternalID, acl.Normalize(a.ACL))
+			st.checkACL(a.ExternalID, a.ACL)
 			aclQueue[a.ExternalID] = a.ACL
 			continue
 		}
@@ -233,7 +237,7 @@ func (e *Engine) Apply(ctx context.Context, f store.Fence, tenantID, sourceID st
 				}
 			}
 			queued[u.Doc.ExternalID] = true
-			st.checkACL(u.Doc.ExternalID, acl.Normalize(u.Doc.ACL))
+			st.checkACL(u.Doc.ExternalID, u.Doc.ACL)
 			pending = append(pending, u.Doc)
 			passages += aboutPassages(u.Doc)
 			if len(pending) >= embed.Batch && passages >= enough {

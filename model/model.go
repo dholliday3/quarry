@@ -206,24 +206,20 @@ func Version(versionHash string, acl []string) string {
 
 // ParseExpiry reads when a token is to stop working: a number of days from
 // now ("90d"), a date (the start of that day, UTC) or an RFC 3339 time.
-// Empty is never, nil.
-func ParseExpiry(s string, now time.Time) (*time.Time, error) {
+func ParseExpiry(s string, now time.Time) (time.Time, error) {
 	s = strings.TrimSpace(s)
-	if s == "" {
-		return nil, nil
-	}
 	if days, ok := strings.CutSuffix(s, "d"); ok {
 		if n, err := strconv.Atoi(days); err == nil && n > 0 && n <= 36500 {
-			return new(now.AddDate(0, 0, n).UTC()), nil
+			return now.AddDate(0, 0, n).UTC(), nil
 		}
 	}
 	for _, layout := range []string{time.RFC3339Nano, time.DateOnly} {
 		if t, err := time.Parse(layout, s); err == nil {
 			if !t.After(now) {
-				return nil, fmt.Errorf("%s is in the past", s)
+				return time.Time{}, fmt.Errorf("%s is in the past", s)
 			}
-			return new(t.UTC()), nil
+			return t.UTC(), nil
 		}
 	}
-	return nil, fmt.Errorf("%q is not a number of days (90d), a date (2027-03-31) or an RFC 3339 time", s)
+	return time.Time{}, fmt.Errorf("%q is not a number of days (90d), a date (2027-03-31) or an RFC 3339 time", s)
 }

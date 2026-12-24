@@ -9,7 +9,6 @@
 package acl
 
 import (
-	"fmt"
 	"slices"
 	"strings"
 )
@@ -53,23 +52,34 @@ func Normalize(tokens []string) []string {
 // it.
 func Problem(token string) string {
 	kind, rest, _ := strings.Cut(token, ":")
-	switch {
-	case token == Public || IsGroup(token):
-		return ""
-	case kind == "user" && strings.Contains(rest, "@"), kind == "domain" && rest != "" && !strings.Contains(rest, "@"):
-		return ""
-	case kind == "user":
+	switch kind {
+	case Public:
+		if token == Public {
+			return ""
+		}
+	case "user":
+		if strings.Contains(rest, "@") {
+			return ""
+		}
 		return "user: needs an email address"
-	case kind == "domain":
+	case "domain":
+		if rest != "" && !strings.Contains(rest, "@") {
+			return ""
+		}
 		return "domain: needs a domain, such as domain:example.com"
+	case "group":
+		if ns, id, ok := strings.Cut(rest, ":"); ok && ns != "" && id != "" {
+			return ""
+		}
+		return "group: needs a namespace and an id, such as group:hr-wiki:editors"
 	}
 	switch low := strings.ToLower(token); {
 	case low == Public || low == "everyone" || low == "all" || low == "*" || low == "anyone":
 		return `did you mean "public"?`
 	case strings.HasPrefix(low, "user:") || strings.HasPrefix(low, "domain:") || strings.HasPrefix(low, "group:"):
-		return fmt.Sprintf("did you mean %q? The part before the colon is lower case", strings.ToLower(kind)+":"+rest)
+		return "the part before the colon is lower case"
 	case strings.Contains(token, "@") && !strings.Contains(token, ":"):
-		return fmt.Sprintf("did you mean %q?", User(token))
+		return `an email address needs "user:" before it`
 	}
 	return "an entry is public, user:<email>, domain:<domain> or group:<namespace>:<id>"
 }

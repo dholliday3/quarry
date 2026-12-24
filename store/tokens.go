@@ -61,6 +61,7 @@ func (s *Store) ImportToken(ctx context.Context, t model.Token, secret string) (
 
 func (s *Store) insertToken(ctx context.Context, t model.Token, secret string, replace bool) (model.Token, error) {
 	t.ID = randomID("tok_", 8)
+	forever := t.ExpiresAt == nil
 	t.Principal = strings.ToLower(strings.TrimSpace(t.Principal))
 	err := s.Tx(ctx, func(tx pgx.Tx) error {
 		if replace && t.Label != "" {
@@ -83,7 +84,7 @@ func (s *Store) insertToken(ctx context.Context, t model.Token, secret string, r
 		).Scan(&t.ID, &tenant, &kind, &revoked, &t.CreatedAt, &t.Sources, &t.ExpiresAt); err != nil {
 			return err
 		}
-		if err := CheckReimport(t, tenant, kind, revoked); err != nil {
+		if err := CheckReimport(t, tenant, kind, revoked, forever); err != nil {
 			return err
 		}
 		if !replace || t.Label == "" {
@@ -100,8 +101,9 @@ func (s *Store) insertToken(ctx context.Context, t model.Token, secret string, r
 
 // CheckReimport refuses a secret that is already stored for another
 // tenant or kind, or was revoked: importing it must not hand back a token
-// that does something else, or quietly not work.
-func CheckReimport(t model.Token, tenantID, kind string, revoked bool) error {
+// that does something else, or quietly not work. t is the stored token;
+// forever says that it was imported to last.
+func CheckReimport(t model.Token, tenantID, kind string, revoked, forever bool) error {
 	if tenantID != t.TenantID || kind != string(t.Kind) {
 		return fmt.Errorf("token: that secret is already in use by another token; %w", ErrConflict)
 	}
@@ -110,6 +112,9 @@ func CheckReimport(t model.Token, tenantID, kind string, revoked bool) error {
 	}
 	if t.Expired(time.Now()) {
 		return fmt.Errorf("token: that secret belongs to an expired token; choose a new one: %w", ErrConflict)
+	}
+	if forever && t.ExpiresAt != nil {
+		return fmt.Errorf("token: that secret belongs to a token that expires on %s; choose a new one: %w", t.ExpiresAt.Format(time.DateOnly), ErrConflict)
 	}
 	return nil
 }

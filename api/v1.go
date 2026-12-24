@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -440,18 +441,16 @@ func (s *server) checkConfig(ctx context.Context, tenant, kind string, mode mode
 	if len(cfg) == 0 || string(cfg) == "null" {
 		cfg = json.RawMessage("{}")
 	}
-	var tree map[string]any
-	if err := json.Unmarshal(cfg, &tree); err != nil || tree == nil {
+	tree, err := configTree(cfg)
+	if err != nil || tree == nil {
 		return nil, badRequest("config must be a JSON object")
 	}
-	kept, err := s.checkSecrets(kind, tree, stored)
-	if err != nil {
+	if err := s.checkSecrets(kind, tree, stored); err != nil {
 		return nil, err
 	}
-	if kept {
-		if cfg, err = json.Marshal(tree); err != nil {
-			return nil, err
-		}
+	// What was checked is what is stored: of a key given twice, one value.
+	if cfg, err = json.Marshal(tree); err != nil {
+		return nil, err
 	}
 	conn, err := s.validateConfig(ctx, tenant, kind, tree)
 	if err != nil {
@@ -468,56 +467,74 @@ func (s *server) checkConfig(ctx context.Context, tenant, kind string, mode mode
 // means the stored one.
 const hiddenSecret = "[hidden]"
 
+// configTree parses a source's config, numbers as they are written.
+func configTree(config json.RawMessage) (map[string]any, error) {
+	var tree map[string]any
+	dec := json.NewDecoder(bytes.NewReader(config))
+	dec.UseNumber()
+	err := dec.Decode(&tree)
+	return tree, err
+}
+
+// literalSecrets returns the keys of a config that hold a credential as it
+// is, not a reference to one. A connector reads its config with
+// encoding/json, to which Token and TOKEN are token too.
+func (s *server) literalSecrets(kind string, tree map[string]any) []string {
+	var keys []string
+	for key, v := range tree {
+		text, isText := v.(string)
+		if v == nil || isText && (text == "" || isRef(text)) {
+			continue
+		}
+		if slices.ContainsFunc(s.Runner.Registry.Secrets(kind), func(name string) bool { return strings.EqualFold(name, key) }) {
+			keys = append(keys, key)
+		}
+	}
+	slices.Sort(keys)
+	return keys
+}
+
 // checkSecrets refuses credentials given as they are: the config is stored
 // in plain text and shown to admins, so it may only refer to them. One that
-// is already stored may stay; kept reports that tree now holds one in place
-// of hiddenSecret.
-func (s *server) checkSecrets(kind string, tree map[string]any, stored json.RawMessage) (kept bool, err error) {
+// is already stored may stay, and takes the place of hiddenSecret in tree.
+func (s *server) checkSecrets(kind string, tree map[string]any, stored json.RawMessage) error {
+	literal := s.literalSecrets(kind, tree)
+	if len(literal) == 0 {
+		return nil
+	}
 	var old map[string]any
 	if len(stored) > 0 {
-		if err := json.Unmarshal(stored, &old); err != nil {
-			return false, err
+		var err error
+		if old, err = configTree(stored); err != nil {
+			return err
 		}
 	}
-	for _, key := range s.Runner.Registry.Secrets(kind) {
-		v, ok := tree[key]
-		if text, isText := v.(string); !ok || v == nil || isText && (text == "" || isRef(text)) {
-			continue
+	for _, key := range literal {
+		kept := false
+		for _, name := range s.literalSecrets(kind, old) {
+			if strings.EqualFold(name, key) && (tree[key] == hiddenSecret || reflect.DeepEqual(tree[key], old[name])) {
+				tree[key], kept = old[name], true
+				break
+			}
 		}
-		was, had := old[key]
-		if had && v == hiddenSecret {
-			tree[key], kept = was, true
-			continue
+		if !kept {
+			return badRequest(`%s must not be written into the config: store it with PUT /v1/secrets/NAME and give "secret:NAME", or set it on the server as %sNAME and give "env:%[2]sNAME"`, key, secrets.EnvPrefix)
 		}
-		if had && reflect.DeepEqual(v, was) {
-			continue
-		}
-		return false, badRequest(`%s must not be written into the config: store it with PUT /v1/secrets/NAME and give "secret:NAME", or set it on the server as %sNAME and give "env:%[2]sNAME"`, key, secrets.EnvPrefix)
 	}
-	return kept, nil
+	return nil
 }
 
 // hideSecrets returns a source's config as admins see it: references to
 // credentials show, credentials do not.
 func (s *server) hideSecrets(kind string, config json.RawMessage) json.RawMessage {
-	var tree map[string]any
-	if json.Unmarshal(config, &tree) != nil {
-		return config
-	}
-	hidden := false
-	for _, key := range s.Runner.Registry.Secrets(kind) {
-		v, ok := tree[key]
-		if text, isText := v.(string); ok && v != nil && !(isText && (text == "" || isRef(text))) {
-			tree[key], hidden = hiddenSecret, true
-		}
-	}
-	if !hidden {
-		return config
-	}
-	out, err := json.Marshal(tree)
+	tree, err := configTree(config)
 	if err != nil {
-		return nil
+		return nil // nothing in it can be shown to be safe
 	}
+	for _, key := range s.literalSecrets(kind, tree) {
+		tree[key] = hiddenSecret
+	}
+	out, _ := json.Marshal(tree)
 	return out
 }
 
@@ -911,8 +928,9 @@ type tokenBody struct {
 	// exact names, stored as ids).
 	Sources []string `json:"sources"`
 	Label   string   `json:"label"`
-	// ExpiresAt is an RFC 3339 time or a date; empty is never.
-	ExpiresAt string `json:"expires_at"`
+	// ExpiresAt is a number of days, a date or an RFC 3339 time; left out it
+	// is never.
+	ExpiresAt *string `json:"expires_at"`
 }
 
 type createdToken struct {
@@ -931,8 +949,12 @@ func (s *server) createToken(w http.ResponseWriter, r *http.Request, c *caller) 
 		return badRequest("%v", err)
 	}
 	t := model.Token{TenantID: c.tenant, Kind: kind, Label: strings.TrimSpace(body.Label)}
-	if t.ExpiresAt, err = model.ParseExpiry(body.ExpiresAt, time.Now()); err != nil {
-		return badRequest("expires_at: %s", err.Error())
+	if body.ExpiresAt != nil {
+		at, err := model.ParseExpiry(*body.ExpiresAt, time.Now())
+		if err != nil {
+			return badRequest("expires_at: %s", err.Error())
+		}
+		t.ExpiresAt = &at
 	}
 	principal := acl.NormalizeEmail(body.Principal)
 	if hasNUL(t.Label, principal) {
