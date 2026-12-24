@@ -66,6 +66,20 @@ side, and an existing install may notice them:
   the push or sync fails, saying so in the source's last error, with its
   deletes and permission changes applied. The first start after upgrading
   looks for documents stored that way and indexes them again.
+- **Without an embedding model, `hybrid` searches use keywords alone.** They
+  used to mix in the offline hashing embedder, which made results worse:
+  0.695 against 0.891 (nDCG@10) on the synthetic benchmark. This is also
+  what a search that names no mode gets. `"mode": "vector"` still uses it.
+- **Searches with no good match return less.** With an embedding model,
+  such a search leaves out documents no more similar to the query than
+  unrelated text is, so it can come back empty where it used to return the
+  nearest documents however far away. Set `search.min_similarity` to a
+  number (`0` for everything) for the old behaviour; a server that sets it
+  already sees no change. Results have three new fields, `similarity`,
+  `weak` and `missing_words` ([API](api.md#results)).
+- **The newest version of a text comes first**, and the order of results no
+  longer changes with `limit`, so some searches put another document first
+  than before.
 
 A database written by a pre-release build needs no manual steps: the
 server upgrades it on start. It may first rebuild the BM25 index (searches

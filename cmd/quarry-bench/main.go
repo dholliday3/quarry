@@ -82,28 +82,30 @@ func env(name, def string) string {
 }
 
 type runFlags struct {
-	dataset, name, split                   string
-	passages, seed                         string
-	queries, maxDocs                       int
-	backend, pgURL, isolate                string
-	sqlitePath                             string
-	requireBM25, keep, vacuum              bool
-	embedder                               string
-	hashDims                               int
-	embedURL, embedModel, embedKey         string
-	queryDelay                             time.Duration
-	fusion                                 string
-	alpha                                  float64
-	embedConcurrency                       int
-	embedCache                             string
-	queryPrefix, passagePrefix             string
-	contentMode, modes                     string
-	k, concurrency, warmup, workers, batch int
-	permQueries, contentCompare            int
-	fetchDelay                             time.Duration
-	assistURL, assistModel, assistKey      string
-	gates, out, md, label                  string
-	quiet                                  bool
+	dataset, name, split                      string
+	passages, seed                            string
+	queries, maxDocs                          int
+	backend, pgURL, isolate                   string
+	sqlitePath                                string
+	requireBM25, keep, vacuum                 bool
+	embedder                                  string
+	hashDims                                  int
+	embedURL, embedModel, embedKey            string
+	queryDelay                                time.Duration
+	fusion                                    string
+	alpha                                     float64
+	embedConcurrency                          int
+	embedCache                                string
+	queryPrefix, passagePrefix                string
+	contentMode, modes                        string
+	k, concurrency, warmup, workers, batch    int
+	permQueries, limitQueries, contentCompare int
+	superseded                                int
+	recencyBoost                              float64
+	fetchDelay                                time.Duration
+	assistURL, assistModel, assistKey         string
+	gates, out, md, label                     string
+	quiet                                     bool
 }
 
 func parseRun(args []string, stderr io.Writer) (*runFlags, *flag.FlagSet, error) {
@@ -147,6 +149,9 @@ func parseRun(args []string, stderr io.Writer) (*runFlags, *flag.FlagSet, error)
 	fs.IntVar(&f.workers, "index-workers", 4, "concurrent indexing batches")
 	fs.IntVar(&f.batch, "index-batch", 128, "documents per indexing batch")
 	fs.IntVar(&f.permQueries, "perm-queries", 100, "synthetic: queries the permission check samples (0 skips it)")
+	fs.IntVar(&f.limitQueries, "limit-queries", 100, "queries searched again at limits 1 to 50, to check the order does not depend on the limit (0 skips it)")
+	fs.IntVar(&f.superseded, "superseded", 0, "BEIR datasets: add an older copy of this many documents that answer a query, and give all of them dates")
+	fs.Float64Var(&f.recencyBoost, "recency-boost", 0, "the recency_boost each search asks for")
 	fs.IntVar(&f.contentCompare, "content-compare", 500, "documents for the full vs index_only comparison (0 skips it)")
 	fs.DurationVar(&f.fetchDelay, "fetch-delay", 0, "simulated source latency for index-only live reads")
 	fs.StringVar(&f.gates, "gates", "bench/gates.json", "gates file; \"\" for none")
@@ -292,6 +297,11 @@ func runBench(ctx context.Context, args []string, stdout, stderr io.Writer) (int
 	if err != nil {
 		return exitError, err
 	}
+	if f.superseded > 0 {
+		if ds, err = bench.Supersede(ds, f.superseded, time.Now()); err != nil {
+			return exitError, err
+		}
+	}
 	fusion, err := search.ParseFusion(f.fusion)
 	if err != nil {
 		return exitError, err
@@ -304,7 +314,7 @@ func runBench(ctx context.Context, args []string, stdout, stderr io.Writer) (int
 		Backend: f.backend, PGURL: f.pgURL, Isolate: f.isolate, SQLitePath: f.sqlitePath, RequireBM25: f.requireBM25, Keep: f.keep,
 		Embedder: emb, EmbedderKind: kind, Assist: chat, ContentMode: cm, Modes: modes, K: f.k, Fusion: fusion, Alpha: f.alpha,
 		Concurrency: f.concurrency, Warmup: f.warmup, IndexWorkers: f.workers, IndexBatch: f.batch, Vacuum: f.vacuum,
-		PermQueries: f.permQueries, ContentCompare: f.contentCompare, FetchDelay: f.fetchDelay, Gates: gates,
+		PermQueries: f.permQueries, LimitQueries: f.limitQueries, RecencyBoost: f.recencyBoost, ContentCompare: f.contentCompare, FetchDelay: f.fetchDelay, Gates: gates,
 		Log: slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelWarn})),
 	}
 	if !f.quiet {

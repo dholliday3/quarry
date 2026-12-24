@@ -82,6 +82,7 @@ func Run(t *testing.T, f Factory) {
 	}
 	tests = append(tests, changeTests...)
 	tests = append(tests, vectorTests...)
+	tests = append(tests, rankingTests...)
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) { tc.fn(t, f(t)) })
 	}

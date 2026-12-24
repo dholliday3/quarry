@@ -95,7 +95,7 @@ list only sources they can read in.
 
 | Key | Variable | Default | What it does | Security |
 | --- | --- | --- | --- | --- |
-| `embeddings.url` | `QUARRY_EMBEDDINGS_URL` | (none) | Any OpenAI-compatible embeddings endpoint (OpenAI, Text Embeddings Inference, Ollama, vLLM). Set with `embeddings.model`, or neither for the offline hashing embedder, which matches shared words only. A passage the model refuses (400, 413 or 422, such as one over its token limit) is stored without a vector: keyword search finds it, vector search does not, and a warning names the document. | |
+| `embeddings.url` | `QUARRY_EMBEDDINGS_URL` | (none) | Any OpenAI-compatible embeddings endpoint (OpenAI, Text Embeddings Inference, Ollama, vLLM). Set with `embeddings.model`, or neither for keyword search alone: `hybrid` searches then use keywords only, and just a search that asks for `vector` uses the offline hashing embedder, which matches shared words. A passage the model refuses (400, 413 or 422, such as one over its token limit) is stored without a vector: keyword search finds it, vector search does not, and a warning names the document. | |
 | `embeddings.model` | `QUARRY_EMBEDDINGS_MODEL` | (none) | The model name. Changing model rebuilds every passage's vector on the next start, as does the same name giving vectors of another size. While running, a push or sync whose vectors are of another size than the model's query vectors fails. | |
 | `embeddings.key` | `QUARRY_EMBEDDINGS_KEY` | (none) | Secret. The endpoint's API key, if it needs one. | |
 | `embeddings.query_prefix` | `QUARRY_EMBEDDINGS_QUERY_PREFIX` | (none) | Put before each query, for models that expect one. | |
@@ -104,7 +104,7 @@ list only sources they can read in.
 | `embeddings.query_timeout_secs` | `QUARRY_EMBEDDINGS_QUERY_TIMEOUT_SECS` | `5` | How long a hybrid search waits for its query's embedding before it answers with keyword results alone (at least 1). It never waits past half the time its request has left. 5 is half the memory API's 10 second limit. A `vector` search waits as long as its request may. | |
 | `embeddings.query_cache_size` | `QUARRY_QUERY_CACHE_SIZE` | `2000` | Query embeddings kept in memory, so a repeated search skips the model. 0 turns the cache off. | |
 | `embeddings.query_cache_ttl_secs` | `QUARRY_QUERY_CACHE_TTL_SECS` | `3600` | How long a cached query embedding is kept; 0 keeps entries until they are pushed out. | |
-| `embeddings.hash_dims` | `QUARRY_HASH_DIMS` | `256` | Vector size of the offline hashing embedder (1 or more), used when no model is set. | |
+| `embeddings.hash_dims` | `QUARRY_HASH_DIMS` | `256` | Vector size of the offline hashing embedder (1 or more), used for `vector` searches when no model is set. | |
 
 ## search
 
@@ -112,7 +112,7 @@ list only sources they can read in.
 | --- | --- | --- | --- | --- |
 | `search.fusion` | `QUARRY_FUSION` | `score` | How hybrid search merges keyword and vector results: `score` scales each list's scores to 0..1 and adds them, the vector list weighted by `hybrid_alpha` (Onyx's method); `rrf` uses rank positions only. | |
 | `search.hybrid_alpha` | `QUARRY_HYBRID_ALPHA` | `0.5` | The vector list's weight in score fusion, above 0 and at most 1. | |
-| `search.min_similarity` | `QUARRY_MIN_SIMILARITY` | `0` | Drop weaker vector matches (0 up to 1). Left unset with the hashing embedder, 0.15 applies, since unrelated texts share a few hashed words. | |
+| `search.min_similarity` | `QUARRY_MIN_SIMILARITY` | `0` | Drop vector matches less similar than this (0 up to 1). Best left unset: what is noise differs from model to model, so at start Quarry embeds 24 short questions and passages about unrelated things and measures it. A search with no good match then leaves out documents no more similar than unrelated text, unless they hold every word of the query. Set, 0 included, this number replaces that: nothing else is left out, and weak matches are still marked `weak` ([API](api.md)). Unset with the hashing embedder, 0.15 applies. | |
 | `search.require_bm25` | `QUARRY_SEARCH_REQUIRE_BM25` | `false` | Refuse to start without pg_search (Postgres; SQLite always ranks with BM25). | |
 | `search.default_limit` | `QUARRY_SEARCH_DEFAULT_LIMIT` | `10` | Documents a search returns when it does not ask for a number. | |
 | `search.max_limit` | `QUARRY_SEARCH_MAX_LIMIT` | `50` | The most documents one search may return (at most 200). A larger page costs more index work and stored-document checks per search. | |

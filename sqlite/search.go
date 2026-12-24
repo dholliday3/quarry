@@ -141,7 +141,34 @@ func (db *DB) vectorSearch(ctx context.Context, q search.Query, n int) ([]search
 	if len(out) > n {
 		out = out[:n]
 	}
+	for i := range out {
+		out[i].Similarity, out[i].Compared = out[i].Score, true
+	}
 	return out, nil
+}
+
+// Similarities implements search.Comparer.
+func (db *DB) Similarities(ctx context.Context, q search.Query, ids []int64) (map[int64]float64, error) {
+	rows, err := db.r.QueryContext(ctx, `SELECT id, embedding FROM passages
+		WHERE id IN (SELECT value FROM json_each(?)) AND tenant_id = ? AND dims = ? AND model = ?`, list(ids), q.TenantID, len(q.Vector), q.Model)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[int64]float64, len(ids))
+	qn := norm(q.Vector)
+	for rows.Next() {
+		var id int64
+		var b []byte
+		if err := rows.Scan(&id, &b); err != nil {
+			return nil, err
+		}
+		v := decodeVector(b)
+		if vn := norm(v); len(v) == len(q.Vector) && vn > 0 && qn > 0 {
+			out[id] = float64(dot(q.Vector, v) / (qn * vn))
+		}
+	}
+	return out, rows.Err()
 }
 
 // TitleWeight is how much a match in the title counts against one in the

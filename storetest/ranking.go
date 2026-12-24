@@ -1,0 +1,200 @@
+package storetest
+
+import (
+	"context"
+	"fmt"
+	"hash/fnv"
+	"math/rand/v2"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/dholliday3/quarry/acl"
+	"github.com/dholliday3/quarry/connector"
+	"github.com/dholliday3/quarry/embed"
+	"github.com/dholliday3/quarry/engine"
+	"github.com/dholliday3/quarry/search"
+)
+
+// rankingTests check the order of results and what they say of themselves.
+var rankingTests = []test{
+	{"ASmallerLimitIsTheStartOfALargerOne", limitsAgree},
+	{"WithoutAModelHybridIsKeyword", keywordOnly},
+	{"NothingFoundIsTold", nothingFound},
+	{"TheNewestVersionComesFirst", newestVersion},
+}
+
+func limitsAgree(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src := source(t, e, "docs")
+	r := rand.New(rand.NewPCG(1, 2))
+	vocabulary := strings.Fields("deploy rollback release server queue refund invoice policy travel hotel badge laptop onboarding security incident review database replica backup alert metric budget forecast region customer contract renewal support ticket")
+	var evs []connector.Event
+	for i := range 300 {
+		var b strings.Builder
+		for range 20 + r.IntN(400) {
+			b.WriteString(vocabulary[r.IntN(len(vocabulary))] + " ")
+		}
+		evs = append(evs, doc(fmt.Sprint(i), vocabulary[i%len(vocabulary)], b.String(), acl.Public))
+	}
+	apply(t, e, src.ID, evs...)
+	for _, mode := range modes {
+		for _, q := range []string{"how do we roll back a deploy", "refund policy", "hotel budget travel", "replica backup alert", "incident review"} {
+			ids := func(limit int) (out []string) {
+				rs, err := e.Search(ctx, Tenant, acl.Anonymous(), engine.Request{Query: q, Mode: mode, Limit: limit})
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, r := range rs {
+					out = append(out, r.DocumentID)
+				}
+				return out
+			}
+			most := ids(engine.MaxLimit)
+			for _, limit := range []int{1, 2, 5, 10, 25} {
+				if got := ids(limit); !slices.Equal(got, most[:min(limit, len(most))]) {
+					t.Errorf("%s %q: limit %d is not the start of limit %d", mode, q, limit, engine.MaxLimit)
+				}
+			}
+		}
+	}
+}
+
+func keywordOnly(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src := source(t, e, "docs")
+	apply(t, e, src.ID, doc("1", "Parking", "north garage", acl.Public), doc("2", "Lunch", "garage salad bar", acl.Public))
+	e.Embedder = failingQueries{e.Embedder}
+	e.KeywordOnly = true
+	for _, mode := range []search.Mode{"", search.Hybrid, search.Keyword} {
+		rs, err := e.Search(ctx, Tenant, acl.Anonymous(), engine.Request{Query: "north garage", Mode: mode})
+		if err != nil || len(rs) != 2 || rs[0].Title != "Parking" {
+			t.Errorf("mode %q: %v %v", mode, rs, err)
+		}
+	}
+	if _, err := e.Search(ctx, Tenant, acl.Anonymous(), engine.Request{Query: "north garage", Mode: search.Vector}); err == nil {
+		t.Error("a vector search asked for by name should ask the embedder")
+	}
+}
+
+// topics embeds a text about one of its subjects near the others about it,
+// and any other text nowhere near them, though never at right angles, as real
+// models do.
+type topics struct{ embed.Embedder }
+
+func (topics) one(text string) []float32 {
+	v := make([]float32, 64)
+	h := fnv.New64a()
+	h.Write([]byte(text))
+	r := rand.New(rand.NewPCG(h.Sum64(), 1))
+	for i := range v {
+		v[i] = 0.12 * float32(r.NormFloat64())
+	}
+	v[0] = 1 // what all texts share
+	for i, words := range [][]string{{"refund", "money back", "reimburse"}, {"garage", "park the car"}} {
+		for _, w := range words {
+			if strings.Contains(strings.ToLower(text), w) {
+				v[i+1] = 4
+			}
+		}
+	}
+	return v
+}
+
+func (m topics) EmbedPassages(_ context.Context, texts []string) ([][]float32, error) {
+	out := make([][]float32, len(texts))
+	for i, t := range texts {
+		out[i] = m.one(t)
+	}
+	return out, nil
+}
+
+func (m topics) EmbedQuery(_ context.Context, text string) ([]float32, error) {
+	return m.one(text), nil
+}
+
+func nothingFound(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src := source(t, e, "docs")
+	works := e.Embedder
+	e.Embedder = topics{works}
+	apply(t, e, src.ID,
+		doc("1", "Refunds", "Customers get a refund within 30 days.", acl.Public),
+		doc("2", "Garage", "The garage is north of the office.", acl.Public),
+		doc("3", "Data moves", "Database migration steps for the billing service.", acl.Public),
+		doc("4", "Codes", "Error ZX-4471 means the queue is full.", acl.Public),
+		doc("5", "Zebra", "Secret zebra migration patterns.", "user:a@x.com"))
+	e.Calibrate = true
+	if err := e.MeasureUnrelated(ctx); err != nil {
+		t.Fatal(err)
+	}
+	find := func(q string, mode search.Mode) []engine.Result {
+		rs, err := e.Search(ctx, Tenant, acl.Anonymous(), engine.Request{Query: q, Mode: mode})
+		if err != nil {
+			t.Fatalf("%q: %v", q, err)
+		}
+		return rs
+	}
+	for _, mode := range []search.Mode{search.Hybrid, search.Vector} {
+		if rs := find("zebra migration patterns", mode); len(rs) != 0 {
+			t.Errorf("%s: an unrelated question found %v", mode, rs)
+		}
+		if rs := find("can I have my money back", mode); len(rs) == 0 || rs[0].Title != "Refunds" || rs[0].Weak || rs[0].Similarity < 0.5 {
+			t.Errorf("%s: the refund question found %+v", mode, rs)
+		}
+	}
+	// A code the model knows nothing of is found by its words.
+	if rs := find("ZX-4471", search.Hybrid); len(rs) == 0 || rs[0].Title != "Codes" || rs[0].Weak {
+		t.Errorf("the code found %+v", rs)
+	}
+	// Keyword matches are kept, and say what they lack.
+	rs := find("zebra migration patterns", search.Keyword)
+	if len(rs) != 1 || !rs[0].Weak || !slices.Equal(rs[0].MissingWords, []string{"zebra", "patterns"}) {
+		t.Errorf("keyword: %+v", rs)
+	}
+	// A server that sets its own minimum keeps what passes it, marked.
+	e.KeepAll = true
+	if rs := find("zebra migration patterns", search.Hybrid); len(rs) != 4 || !rs[0].Weak {
+		t.Errorf("with KeepAll: %+v", rs)
+	}
+}
+
+func newestVersion(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src := source(t, e, "docs")
+	now := time.Now().Unix()
+	const year = 365 * 24 * 3600
+	private := connector.Upsert{Doc: connector.Document{ExternalID: "private", Title: "Refund policy", ACL: []string{"user:a@x.com"}, UpdatedAt: now,
+		Text: "Annual plans may ask for a refund within 60 days of purchase. Write to support with the invoice number and the reason."}}
+	apply(t, e, src.ID,
+		dated("2020", "Refund policy 2020", "Refund policy. Annual plans may ask for a refund within 14 days of purchase. Write to billing with the invoice number.", "", now-6*year),
+		dated("now", "Refund policy", "Annual plans may ask for a refund within 30 days of purchase. Write to support with the invoice number and the reason.", "", now-year),
+		dated("other", "Travel policy", "Trains are booked by the travel desk. Hotels up to 180 a night, with the refund policy of the hotel.", "", now),
+		private,
+	)
+	for _, mode := range modes {
+		rs, err := e.Search(ctx, Tenant, acl.Anonymous(), engine.Request{Query: "refund policy annual plans purchase", Mode: mode})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for i, r := range rs {
+			got = append(got, r.Title)
+			if i > 0 && r.Score > rs[i-1].Score {
+				t.Errorf("%s: scores rise at %d: %v", mode, i, rs)
+			}
+		}
+		if len(got) < 2 || got[0] != "Refund policy" || got[1] != "Refund policy 2020" {
+			t.Errorf("%s: got %v", mode, got)
+		}
+		// Asked for by its year, the old one stays first.
+		rs, err = e.Search(ctx, Tenant, acl.Anonymous(), engine.Request{Query: "refund policy 2020", Mode: mode})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mode != search.Vector && rs[0].Title != "Refund policy 2020" {
+			t.Errorf("%s: asked for 2020, got %s first", mode, rs[0].Title)
+		}
+	}
+}

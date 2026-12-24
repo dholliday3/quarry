@@ -83,6 +83,11 @@ type Config struct {
 
 	// PermQueries is how many queries the permission check samples.
 	PermQueries int
+	// LimitQueries is how many queries are searched again at several limits,
+	// to check that asking for more only adds results; 0 skips it.
+	LimitQueries int
+	// RecencyBoost is the recency_boost each search asks for.
+	RecencyBoost float64
 	// ContentCompare is how many documents the content-mode comparison
 	// loads into a full and an index-only source; 0 skips it.
 	ContentCompare int
@@ -303,6 +308,12 @@ func Run(ctx context.Context, cfg Config) (*Results, error) {
 		return nil, fmt.Errorf("indexing: %w", err)
 	}
 	r.resources(ctx)
+	if cfg.EmbedderKind == "model" {
+		r.eng.Calibrate = true
+		if err := r.eng.MeasureUnrelated(ctx); err != nil {
+			return nil, fmt.Errorf("measuring the embedding model: %w", err)
+		}
+	}
 	for _, mode := range cfg.Modes {
 		mr, err := r.measure(ctx, mode)
 		if err != nil {
@@ -428,7 +439,7 @@ func (f fetcher) Fetch(ctx context.Context, externalID string) (connector.Docume
 }
 
 func upsert(d Doc) connector.Event {
-	return connector.Upsert{Doc: connector.Document{ExternalID: d.ID, Title: d.Title, Text: d.Text, ACL: d.ACL}}
+	return connector.Upsert{Doc: connector.Document{ExternalID: d.ID, Title: d.Title, Text: d.Text, ACL: d.ACL, UpdatedAt: d.UpdatedAt}}
 }
 
 // load applies documents [0, n) to a source with the configured workers.
@@ -590,6 +601,10 @@ type searchOut struct {
 	dur    time.Duration
 	err    error
 	assist *engine.AssistInfo // Assisted mode only
+	// noMatch is whether the search returned nothing or only weak matches,
+	// and bytes the length of the text it returned.
+	noMatch bool
+	bytes   int
 }
 
 // Assisted is the bench's own mode for LLM-assisted hybrid search.
@@ -601,6 +616,10 @@ const assistMaxK = 20
 // search runs one search as a person, principal expansion included, as the
 // API does for every request.
 func (r *runner) search(ctx context.Context, who, text string, mode search.Mode) searchOut {
+	return r.searchLimit(ctx, who, text, mode, r.cfg.K)
+}
+
+func (r *runner) searchLimit(ctx context.Context, who, text string, mode search.Mode, limit int) searchOut {
 	start := time.Now()
 	p, err := r.eng.Principal(ctx, Tenant, who)
 	if err != nil {
@@ -610,13 +629,18 @@ func (r *runner) search(ctx context.Context, who, text string, mode search.Mode)
 	var info *engine.AssistInfo
 	if mode == Assisted {
 		var ai engine.AssistInfo
-		res, ai, err = r.eng.AssistedSearch(ctx, Tenant, p, engine.Request{Query: text, Limit: r.cfg.K, Mode: search.Hybrid})
+		res, ai, err = r.eng.AssistedSearch(ctx, Tenant, p, engine.Request{Query: text, Limit: limit, Mode: search.Hybrid})
 		info = &ai
 	} else {
-		res, err = r.eng.Search(ctx, Tenant, p, engine.Request{Query: text, Limit: r.cfg.K, Mode: mode})
+		res, err = r.eng.Search(ctx, Tenant, p, engine.Request{Query: text, Limit: limit, Mode: mode, RecencyBoost: r.cfg.RecencyBoost})
 	}
-	out := searchOut{dur: time.Since(start), err: err, assist: info}
+	out := searchOut{dur: time.Since(start), err: err, assist: info, noMatch: true}
 	for _, x := range res {
+		out.noMatch = out.noMatch && x.Weak
+		out.bytes += len(x.Title)
+		for _, p := range x.Passages {
+			out.bytes += len(p.Text)
+		}
 		ext, ok := r.ids[x.DocumentID]
 		if !ok {
 			out.unk++
@@ -672,6 +696,7 @@ func (r *runner) measure(ctx context.Context, mode search.Mode) (ModeResult, err
 	styles := map[string][]float64{}
 	var firstErr error
 	var as assistSums
+	falseNoMatch := 0
 	for i, o := range outs {
 		durs = append(durs, o.dur)
 		if o.err != nil {
@@ -682,6 +707,9 @@ func (r *runner) measure(ctx context.Context, mode search.Mode) (ModeResult, err
 			continue
 		}
 		as.add(o.assist)
+		if o.noMatch {
+			falseNoMatch++
+		}
 		rel := r.judged(qs[i], r.asker(qs[i]))
 		if len(rel) == 0 {
 			continue
@@ -706,6 +734,19 @@ func (r *runner) measure(ctx context.Context, mode search.Mode) (ModeResult, err
 	if mode == Assisted {
 		mr.Assist = as.stats()
 	}
+	if mode != Assisted && r.cfg.LimitQueries > 0 {
+		mr.Limits = r.limits(ctx, mode)
+	}
+	if mode != Assisted {
+		mr.OffTopic = r.offTopic(ctx, mode)
+		mr.OffTopic.FalseNoMatch = round(float64(falseNoMatch) / float64(len(qs)))
+		r.progress("%-7s off topic: %.1f documents, %.0f bytes; no match for %.0f%%, falsely for %.1f%%", mode,
+			mr.OffTopic.Documents, mr.OffTopic.Bytes, 100*mr.OffTopic.NoMatch, 100*mr.OffTopic.FalseNoMatch)
+	}
+	if len(r.ds.superseded) > 0 && mode != Assisted {
+		mr.Superseded = r.supersededStats(ctx, mode)
+		r.progress("%-7s older copy first for %d of %d", mode, mr.Superseded.OldFirst, mr.Superseded.Pairs)
+	}
 	if len(styles) > 0 {
 		mr.ByStyle = map[string]float64{}
 		for s, v := range styles {
@@ -719,6 +760,74 @@ func (r *runner) measure(ctx context.Context, mode search.Mode) (ModeResult, err
 	r.progress("%-7s nDCG@%d %.3f  Recall@%d %.3f  MRR@%d %.3f  p50 %.1fms p95 %.1fms p99 %.1fms",
 		mode, r.cfg.K, mr.NDCG, r.cfg.K, mr.Recall, r.cfg.K, mr.MRR, mr.Latency.P50, mr.Latency.P95, mr.Latency.P99)
 	return mr, nil
+}
+
+// offTopic searches for things the corpus does not hold.
+func (r *runner) offTopic(ctx context.Context, mode search.Mode) *OffTopicStats {
+	s := &OffTopicStats{Queries: len(offTopic)}
+	for _, q := range offTopic {
+		o := r.search(ctx, r.ds.Reader, q, mode)
+		s.Documents += float64(len(o.ranked))
+		s.Bytes += float64(o.bytes)
+		if o.noMatch {
+			s.NoMatch++
+		}
+	}
+	n := float64(len(offTopic))
+	s.Documents, s.Bytes, s.NoMatch = round(s.Documents/n), round(s.Bytes/n), round(s.NoMatch/n)
+	return s
+}
+
+func (r *runner) supersededStats(ctx context.Context, mode search.Mode) *SupersededStats {
+	s := &SupersededStats{Pairs: len(r.ds.superseded)}
+	var found, oldFirst atomic.Int64
+	parallel(s.Pairs, r.cfg.Concurrency, func(i int) {
+		p := r.ds.superseded[i]
+		ranked := r.search(ctx, r.asker(p.query), p.query.Text, mode).ranked
+		cur, old := slices.Index(ranked, p.current), slices.Index(ranked, p.old)
+		if cur >= 0 {
+			found.Add(1)
+		}
+		if old >= 0 && (cur < 0 || old < cur) {
+			oldFirst.Add(1)
+		}
+	})
+	s.Found, s.OldFirst = int(found.Load()), int(oldFirst.Load())
+	return s
+}
+
+// checkedLimits are the limits the limit check compares: from one result to
+// the most a search returns.
+var checkedLimits = []int{1, 3, 10, 30, engine.MaxLimit}
+
+// limits searches sampled queries at each of checkedLimits and counts those
+// whose order depends on the limit.
+func (r *runner) limits(ctx context.Context, mode search.Mode) *LimitStats {
+	n := min(r.cfg.LimitQueries, len(r.ds.Queries))
+	step := max(1, len(r.ds.Queries)/max(1, n))
+	var top, moved atomic.Int64
+	parallel(n, r.cfg.Concurrency, func(i int) {
+		q := r.ds.Queries[i*step]
+		most := r.searchLimit(ctx, r.asker(q), q.Text, mode, engine.MaxLimit).ranked
+		topMoved, anyMoved := false, false
+		for _, l := range checkedLimits {
+			got := r.searchLimit(ctx, r.asker(q), q.Text, mode, l).ranked
+			for j, id := range got {
+				if j >= len(most) || most[j] != id {
+					anyMoved = true
+					topMoved = topMoved || j == 0
+				}
+			}
+		}
+		if topMoved {
+			top.Add(1)
+		}
+		if anyMoved {
+			moved.Add(1)
+		}
+	})
+	r.progress("%-7s limits %v: first result differs for %d of %d queries, any for %d", mode, checkedLimits, top.Load(), n, moved.Load())
+	return &LimitStats{Queries: n, Limits: checkedLimits, TopChanged: int(top.Load()), Reordered: int(moved.Load())}
 }
 
 // permissions searches as several people per sampled query and checks every

@@ -29,7 +29,7 @@ auth:
   # master_key: ""
 
 embeddings:
-  # Unset url and model: the offline hashing embedder (shared words only).
+  # Unset url and model: searches use keywords alone.
   # url: ""
   # model: ""
   # key: ""
@@ -44,7 +44,8 @@ embeddings:
 search:
   # fusion: score
   # hybrid_alpha: 0.5
-  # Unset, the hashing embedder uses 0.15; a 0 set here applies to it too.
+  # Unset, Quarry measures what is noise to the embedding model; a number
+  # set here, 0 included, replaces that.
   # min_similarity: 0
   # require_bm25: false
   # default_limit: 10

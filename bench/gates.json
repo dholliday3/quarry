@@ -41,6 +41,10 @@
     {
       "name": "No failed searches",
       "metric": "hybrid.errors", "op": "<=", "value": 0
+    },
+    {
+      "name": "The limit does not change the first result",
+      "metric": "hybrid.limit_top_changed", "op": "<=", "value": 0
     }
   ]
 }

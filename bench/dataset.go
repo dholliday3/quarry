@@ -11,6 +11,8 @@ type Doc struct {
 	Text  string
 	Kind  string   // slack, drive, ticket, wiki; "" for BEIR
 	ACL   []string // Quarry permission tokens
+	// UpdatedAt is in Unix seconds; 0 when the dataset has no dates.
+	UpdatedAt int64
 }
 
 // Query is a labelled question. Asker, when set, is the person it is asked
@@ -64,4 +66,6 @@ type Dataset struct {
 	// PlannedPassages is the number of passages Quarry will cut, when the
 	// dataset knows it (synthetic); 0 otherwise.
 	PlannedPassages int
+	// superseded are the older copies Supersede added.
+	superseded []superseded
 }

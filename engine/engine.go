@@ -47,6 +47,16 @@ type Engine struct {
 	// equally weighted.
 	Fusion      search.Fusion
 	HybridAlpha float64
+	// KeywordOnly says Embedder is only the stand-in for a missing model, as
+	// embed.Hash is: hybrid searches then use keywords alone, which finds
+	// more than mixing in vectors that know no meaning. A vector search
+	// still runs when asked for by name.
+	KeywordOnly bool
+	// Calibrate measures how similar Embedder finds unrelated texts, so
+	// results can be told apart from noise; see Result.Weak. KeepAll keeps
+	// results that are no nearer than that, for a server that sets its own
+	// minimum similarity.
+	Calibrate, KeepAll bool
 	// LiveFetch reads items of index-only sources from the source itself.
 	LiveFetch func(ctx context.Context, src model.Source) (connector.Fetcher, error)
 	// Limits a server may change (search.* and assist.* settings); zero
@@ -55,6 +65,7 @@ type Engine struct {
 
 	cache liveCache
 	size  vectorSize
+	calib calibration
 }
 
 // dimsEnsurer is implemented by indexes that build a vector index per size.
@@ -803,9 +814,10 @@ type Request struct {
 	// them (exact match).
 	Authors []string `json:"authors,omitempty"`
 	// RecencyBoost ranks newer documents higher: 0 (the default) leaves
-	// ranking to relevance alone; 1 lets a document updated today rank as if
-	// its match were twice as good. Documents with no update time are
-	// treated as one half-life old.
+	// ranking to relevance alone, but for versions of one text, of which the
+	// newest comes first whatever this says; 1 lets a document updated today
+	// rank as if its match were twice as good. Documents with no update time
+	// are treated as one half-life old.
 	RecencyBoost float64 `json:"recency_boost,omitempty"`
 }
 
@@ -838,14 +850,31 @@ type Passage struct {
 
 // Result is one document, with its best passages.
 type Result struct {
-	DocumentID string    `json:"id"`
-	Title      string    `json:"title"`
-	URL        string    `json:"url,omitempty"`
-	SourceID   string    `json:"source_id"`
-	Author     string    `json:"author,omitempty"`
-	UpdatedAt  int64     `json:"updated_at,omitempty"`
-	Score      float64   `json:"score"`
-	Passages   []Passage `json:"passages"`
+	DocumentID string `json:"id"`
+	Title      string `json:"title"`
+	URL        string `json:"url,omitempty"`
+	SourceID   string `json:"source_id"`
+	Author     string `json:"author,omitempty"`
+	UpdatedAt  int64  `json:"updated_at,omitempty"`
+	// Score is higher for better results of the same search. Only a vector
+	// or reranked search's scores say how good a match is; see Similarity
+	// and Weak.
+	Score float64 `json:"score"`
+	// Similarity is the cosine similarity between the query and the best
+	// passage shown, when the search used an embedding model. What is high
+	// depends on the model; Weak already allows for that.
+	Similarity float64 `json:"similarity,omitempty"`
+	// Weak marks a document that probably does not answer the query: no
+	// passage shown is much more similar to it than unrelated text would be,
+	// or, without a model, most of its words are missing.
+	Weak bool `json:"weak,omitempty"`
+	// MissingWords are the query's words that neither the title nor the
+	// passages shown contain.
+	MissingWords []string  `json:"missing_words,omitempty"`
+	Passages     []Passage `json:"passages"`
+
+	// body is what the passages hold, for newestFirst.
+	body terms
 }
 
 // Defaults for Limits.
@@ -856,6 +885,10 @@ const (
 )
 
 const rerankCandidate = 50
+
+// morePassages is how many of a search's best passages can add a second one
+// to a document already found.
+const morePassages = 30
 
 // Limits are the search limits a server may change; zero values mean the
 // defaults.
@@ -905,6 +938,9 @@ func (e *Engine) Search(ctx context.Context, tenantID string, p acl.Principal, r
 	if r.Mode == "" {
 		r.Mode = search.Hybrid
 	}
+	if e.KeywordOnly && r.Mode == search.Hybrid {
+		r.Mode = search.Keyword
+	}
 	if r.Mode != search.Hybrid && r.Mode != search.Keyword && r.Mode != search.Vector {
 		return nil, fmt.Errorf("mode must be hybrid, keyword or vector")
 	}
@@ -937,12 +973,11 @@ func (e *Engine) Search(ctx context.Context, tenantID string, p acl.Principal, r
 	if strings.TrimSpace(r.Query) == "" {
 		return []Result{}, nil
 	}
-	// Enough passages that several per document still fill the page.
+	// Enough passages that several per document still fill the page, and as
+	// many for a small page as for a full one: what follows looks at all of
+	// them, and the best result must not depend on the limit.
 	perDoc := or(e.Limits.PassagesPerDoc, passagesPerDoc)
-	q.Limit = r.Limit * max(perDoc, 3)
-	if e.Reranker != nil {
-		q.Limit = max(q.Limit, rerankCandidate)
-	}
+	q.Limit = max(r.Limit*max(perDoc, 3), MaxLimit*3)
 	halves, split := e.Index.(search.Halves)
 	split = split && q.Mode == search.Hybrid
 	if q.Mode != search.Keyword && !split {
@@ -953,7 +988,6 @@ func (e *Engine) Search(ctx context.Context, tenantID string, p acl.Principal, r
 			return nil, err
 		}
 	}
-	page := q.Limit
 	prev := -1
 	for first := true; ; first = false {
 		var hits []search.Hit
@@ -973,7 +1007,6 @@ func (e *Engine) Search(ctx context.Context, tenantID string, p acl.Principal, r
 		prev = len(hits)
 		hits, docs := bestPerDocument(hits, perDoc)
 		if docs >= r.Limit || exhausted {
-			hits = hits[:min(page, len(hits))]
 			if q.Mode != search.Vector {
 				// BM25 scores depend on every passage in the index, including
 				// ones this caller cannot see, and a hybrid score carries
@@ -982,7 +1015,7 @@ func (e *Engine) Search(ctx context.Context, tenantID string, p acl.Principal, r
 					hits[i].Score = 1 / float64(search.RRFK+i+1)
 				}
 			}
-			return e.results(ctx, q, p, r, hits)
+			return e.results(ctx, q, p, r.Limit, max(perDoc, 3), r.RecencyBoost, hits)
 		}
 		// One long document filled the list; look further for the others.
 		q.Limit = min(q.Limit*4, maxCandidates)
@@ -1080,73 +1113,227 @@ func bestPerDocument(hits []search.Hit, perDoc int) ([]search.Hit, int) {
 	return kept, len(seen)
 }
 
-func (e *Engine) results(ctx context.Context, q search.Query, p acl.Principal, r Request, hits []search.Hit) ([]Result, error) {
-	tenantID := q.TenantID
+// results turns the passages found, best first, into up to limit documents.
+func (e *Engine) results(ctx context.Context, q search.Query, p acl.Principal, limit, perDoc int, boost float64, hits []search.Hit) ([]Result, error) {
+	docs := map[string]model.Document{}
+	// see reads the documents named and keeps in docs those that may be
+	// shown. The stored document is the truth: a delete or an ACL change may
+	// land between the index search and this read, so each is checked
+	// against it, and against the filters for the same reason.
+	see := func(ids []string) error {
+		got, err := e.Store.Documents(ctx, q.TenantID, ids, false)
+		for id, d := range got {
+			if p.CanSee(d.ACL) && q.Admits(d.SourceID, d.UpdatedAt, d.Author) {
+				docs[id] = d
+			}
+		}
+		return err
+	}
+	if e.Reranker != nil || boost > 0 {
+		// These reorder the passages found, so they need all documents now.
+		ids := make([]string, len(hits))
+		for i, h := range hits {
+			ids[i] = h.DocumentID
+		}
+		if err := see(ids); err != nil {
+			return nil, err
+		}
+		hits = slices.DeleteFunc(hits, func(h search.Hit) bool { _, ok := docs[h.DocumentID]; return !ok })
+	}
+	if e.Reranker != nil && len(hits) > 0 {
+		var err error
+		if hits, err = e.rerank(ctx, q.Text, hits[:min(len(hits), max(limit*perDoc, rerankCandidate))], docs); err != nil {
+			return nil, err
+		}
+	}
+	boostRecent(hits[:min(len(hits), search.FusionDepth)], docs, boost, time.Now())
+	// A search with one good match keeps the rest, as leads. One with none
+	// leaves out what is no nearer than unrelated text.
+	noise, measured := e.calibrated()
+	measured = measured && q.Mode != search.Keyword && len(q.Vector) > 0
+	j := judge{noise: noise, measured: measured, drop: measured && !e.KeepAll}
+	for _, h := range hits {
+		if h.Compared && h.Similarity >= noise.above(weakBelow) {
+			j.drop = false
+			break
+		}
+	}
+	// Each document's passages, documents in the order of their best. Past
+	// the first few hits only a document's best passage is worth showing.
+	var order []string
+	byDoc := map[string][]search.Hit{}
+	for i, h := range hits {
+		if byDoc[h.DocumentID] == nil {
+			order = append(order, h.DocumentID)
+		} else if i >= morePassages {
+			continue
+		}
+		byDoc[h.DocumentID] = append(byDoc[h.DocumentID], h)
+	}
+	out := []Result{}
+	want := max(limit, versionDepth)
+	for len(order) > 0 && len(out) < want {
+		n := min(len(order), want-len(out))
+		var unread []string
+		for _, id := range order[:n] {
+			if _, ok := docs[id]; !ok {
+				unread = append(unread, id)
+			}
+		}
+		if len(unread) > 0 {
+			if err := see(unread); err != nil {
+				return nil, err
+			}
+		}
+		page, err := e.page(ctx, q, j, order[:n], byDoc, docs)
+		if err != nil {
+			return nil, err
+		}
+		out, order = append(out, page...), order[n:]
+	}
+	newestFirst(out[:min(len(out), versionDepth)])
+	return out[:min(len(out), limit)], nil
+}
+
+// rerank orders hits by the reranker's scores, leaving out any whose passage
+// is gone. If it fails the order stays.
+func (e *Engine) rerank(ctx context.Context, query string, hits []search.Hit, docs map[string]model.Document) ([]search.Hit, error) {
+	passages, err := e.passageTexts(ctx, hits)
+	if err != nil {
+		return nil, err
+	}
+	kept := hits[:0]
+	var texts []string
+	for _, h := range hits {
+		if pa, ok := passages[h.PassageID]; ok && pa.DocumentID == h.DocumentID {
+			kept = append(kept, h)
+			texts = append(texts, docs[h.DocumentID].Title+"\n"+pa.Text)
+		}
+	}
+	if len(kept) == 0 {
+		return kept, nil
+	}
+	start := time.Now()
+	scores, err := e.Reranker.Rerank(ctx, query, texts)
+	if err != nil {
+		e.Log.Warn("rerank failed; keeping search order", "error", err)
+		return kept, nil
+	}
+	for i := range kept {
+		kept[i].Score = scores[i]
+	}
+	sort.SliceStable(kept, func(i, j int) bool { return kept[i].Score > kept[j].Score })
+	e.Log.Debug("reranked", "passages", len(kept), "took", time.Since(start))
+	return kept, nil
+}
+
+func (e *Engine) passageTexts(ctx context.Context, hits []search.Hit) (map[int64]model.Passage, error) {
 	ids := make([]int64, len(hits))
-	docIDs := make([]string, 0, len(hits))
 	for i, h := range hits {
 		ids[i] = h.PassageID
-		docIDs = append(docIDs, h.DocumentID)
 	}
-	passages, err := e.Store.PassageTexts(ctx, ids)
+	return e.Store.PassageTexts(ctx, ids)
+}
+
+// judge says how near a document must be: see calibrated.
+type judge struct {
+	noise    unrelated
+	measured bool
+	drop     bool
+}
+
+// page reads the passages of the documents named and makes their results,
+// leaving out documents that are no match at all.
+func (e *Engine) page(ctx context.Context, q search.Query, j judge, ids []string, byDoc map[string][]search.Hit, docs map[string]model.Document) ([]Result, error) {
+	ids = slices.DeleteFunc(slices.Clone(ids), func(id string) bool { _, ok := docs[id]; return !ok })
+	var hits []search.Hit
+	for _, id := range ids {
+		hits = append(hits, byDoc[id]...)
+	}
+	passages, err := e.passageTexts(ctx, hits)
 	if err != nil {
 		return nil, err
 	}
-	docs, err := e.Store.Documents(ctx, tenantID, docIDs, false)
-	if err != nil {
-		return nil, err
-	}
-	// The stored document is the truth: a delete or an ACL change may land
-	// between the index search and this read, so every hit is checked
-	// against it.
-	kept := hits[:0]
-	for _, h := range hits {
-		pa, ok := passages[h.PassageID]
-		d, dok := docs[h.DocumentID]
-		// The filters are checked here too, for the same reason.
-		if ok && dok && pa.DocumentID == h.DocumentID && p.CanSee(d.ACL) && q.Admits(d.SourceID, d.UpdatedAt, d.Author) {
-			kept = append(kept, h)
+	if j.measured {
+		if err := e.compare(ctx, q, hits, byDoc); err != nil {
+			return nil, err
 		}
 	}
-	hits = kept
-	if e.Reranker != nil && len(hits) > 0 {
-		texts := make([]string, len(hits))
-		for i, h := range hits {
-			texts[i] = docs[h.DocumentID].Title + "\n" + passages[h.PassageID].Text
-		}
-		start := time.Now()
-		scores, err := e.Reranker.Rerank(ctx, r.Query, texts)
-		if err != nil {
-			e.Log.Warn("rerank failed; keeping search order", "error", err)
-		} else {
-			for i := range hits {
-				hits[i].Score = scores[i]
-			}
-			sort.SliceStable(hits, func(i, j int) bool { return hits[i].Score > hits[j].Score })
-			e.Log.Debug("reranked", "passages", len(hits), "took", time.Since(start))
-		}
-	}
-	boostRecent(hits, docs, r.RecencyBoost, time.Now())
+	query := queryWords(q.Text)
 	var out []Result
-	byDoc := map[string]int{}
-	for _, h := range hits {
-		i, ok := byDoc[h.DocumentID]
-		if !ok {
-			if len(out) == r.Limit {
+	for _, id := range ids {
+		d := docs[id]
+		r := Result{DocumentID: d.ID, Title: d.Title, URL: d.URL, SourceID: d.SourceID, Author: d.Author, UpdatedAt: d.UpdatedAt}
+		var texts []string
+		compared := false
+		for _, h := range byDoc[id] {
+			pa, ok := passages[h.PassageID]
+			if !ok || pa.DocumentID != id {
 				continue
 			}
-			d := docs[h.DocumentID]
-			byDoc[h.DocumentID] = len(out)
-			out = append(out, Result{DocumentID: d.ID, Title: d.Title, URL: d.URL, SourceID: d.SourceID,
-				Author: d.Author, UpdatedAt: d.UpdatedAt, Score: h.Score})
-			i = len(out) - 1
+			if len(r.Passages) == 0 {
+				r.Score = h.Score
+			}
+			r.Passages = append(r.Passages, Passage{Text: pa.Text, Score: h.Score})
+			texts = append(texts, pa.Text)
+			if h.Compared && (!compared || h.Similarity > r.Similarity) {
+				r.Similarity, compared = h.Similarity, true
+			}
 		}
-		out[i].Passages = append(out[i].Passages, Passage{Text: passages[h.PassageID].Text, Score: h.Score})
-	}
-	if out == nil {
-		out = []Result{}
+		if len(r.Passages) == 0 {
+			continue
+		}
+		r.body = termsOf(texts...)
+		r.MissingWords = missingFrom(query, termsOf(d.Title), r.body)
+		// A document with every word of the query is a match, whatever the
+		// model makes of it: it may not know the names and codes people
+		// search for.
+		switch {
+		case len(r.MissingWords) == 0:
+		case j.measured && compared:
+			if j.drop && r.Similarity < j.noise.above(dropBelow) {
+				continue
+			}
+			r.Weak = r.Similarity < j.noise.above(weakBelow)
+		case q.Mode == search.Keyword:
+			r.Weak = 3*len(r.MissingWords) >= 2*len(query)
+		}
+		if e.KeywordOnly {
+			r.Similarity = 0 // it would say nothing
+		}
+		out = append(out, r)
 	}
 	return out, nil
+}
+
+// compare fills in the similarity of hits only the keyword half found.
+func (e *Engine) compare(ctx context.Context, q search.Query, hits []search.Hit, byDoc map[string][]search.Hit) error {
+	c, ok := e.Index.(search.Comparer)
+	if !ok {
+		return nil
+	}
+	var ids []int64
+	for _, h := range hits {
+		if !h.Compared {
+			ids = append(ids, h.PassageID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	found, err := c.Similarities(ctx, q, ids)
+	if err != nil {
+		return err
+	}
+	for _, h := range hits {
+		list := byDoc[h.DocumentID]
+		for i := range list {
+			if s, ok := found[list[i].PassageID]; ok {
+				list[i].Similarity, list[i].Compared = s, true
+			}
+		}
+	}
+	return nil
 }
 
 // boostRecent reorders hits so newer documents rank higher. Scores from

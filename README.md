@@ -104,9 +104,9 @@ agent. Quarry answers on http://localhost:7700 with the admin token
 export QUARRY_ADMIN_TOKEN=qry_local_admin_token_change_me
 ```
 
-Without an embedding model, Quarry uses an offline hashing embedder that
-matches shared words only. For real semantic search, point it at any
-OpenAI-compatible embeddings endpoint:
+Without an embedding model, Quarry searches by keywords (BM25). To find
+documents by meaning too, point it at any OpenAI-compatible embeddings
+endpoint:
 
 ```sh
 QUARRY_EMBEDDINGS_URL=https://api.openai.com/v1 \
