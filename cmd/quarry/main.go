@@ -430,6 +430,7 @@ func serve(ctx context.Context, stop context.CancelFunc, args []string) error {
 	wg.Go(func() { a.upgrade(bg) })
 	wg.Go(func() { a.runner.Run(bg) })
 	errc := make(chan error, 1)
+	a.engine.StartMeasuring()
 	go func() { errc <- srv.Serve(l) }()
 	attrs := []any{"addr", l.Addr().String(), "search", a.engine.Index.Name(), "embedder", a.engine.Embedder.Model(), "version", version}
 	if a.cfg.SQLitePath != "" {

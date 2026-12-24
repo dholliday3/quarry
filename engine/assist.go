@@ -110,7 +110,7 @@ func (e *Engine) AssistedSearch(ctx context.Context, tenantID string, p acl.Prin
 		go func() {
 			defer wg.Done()
 			sub := r
-			sub.Query, sub.Limit = q, max(limit, candidates)
+			sub.Query, sub.Limit, sub.asked = q, max(limit, candidates), r.Query
 			lists[i], errs[i] = e.Search(ctx, tenantID, p, sub)
 		}()
 	}

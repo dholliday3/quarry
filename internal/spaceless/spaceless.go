@@ -11,6 +11,8 @@ package spaceless
 import (
 	"strings"
 	"unicode"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 // ranges are the scripts' characters. PostgresClass has the same ones.
@@ -18,6 +20,7 @@ var ranges = &unicode.RangeTable{
 	R16: []unicode.Range16{
 		{Lo: 0x0E00, Hi: 0x0EFF, Stride: 1}, // Thai, Lao
 		{Lo: 0x1000, Hi: 0x109F, Stride: 1}, // Myanmar
+		{Lo: 0x1100, Hi: 0x11FF, Stride: 1}, // Hangul, decomposed
 		{Lo: 0x1780, Hi: 0x17FF, Stride: 1}, // Khmer
 		{Lo: 0x3005, Hi: 0x3007, Stride: 1}, // 々〆〇
 		{Lo: 0x3040, Hi: 0x30FF, Stride: 1}, // Hiragana, Katakana
@@ -32,7 +35,7 @@ var ranges = &unicode.RangeTable{
 
 // PostgresClass is a regular expression for Postgres that matches any of
 // these characters.
-const PostgresClass = `[\u0E00-\u0EFF\u1000-\u109F\u1780-\u17FF\u3005-\u3007\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF\uFF66-\uFF9F\U00020000-\U000323AF]`
+const PostgresClass = `[\u0E00-\u0EFF\u1000-\u109F\u1100-\u11FF\u1780-\u17FF\u3005-\u3007\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF\uFF66-\uFF9F\U00020000-\U000323AF]`
 
 func in(r rune) bool {
 	// 30FB, the middle dot, is punctuation: ジョン・スミス is two words.
@@ -50,23 +53,48 @@ func Index(s string) string {
 	if !Has(s) {
 		return ""
 	}
-	return strings.Join(pieces(s, true), " ")
+	return strings.Join(pieces(composed(s), true), " ")
 }
 
-// Query returns the terms to look for in what Index gave: those of each run
-// of these scripts, and the other words that touch one. The words that stand
-// alone are rest; they may touch a run in a text.
+// composed gives characters one form, however they were typed: macOS stores
+// ガ as カ and a mark, and Korean syllables as their letters.
+func composed(s string) string { return norm.NFKC.String(s) }
+
+// Query returns the terms to look for in what Index gave, each once, in the
+// order of the query: those of each run of these scripts, and the other words
+// that touch one. Pairs of Hiragana, which are mostly grammar, come last, so
+// they are the ones to go when there are too many. The words that stand alone
+// are rest; they may touch a run in a text.
 func Query(s string) (terms []string, rest string) {
 	if !Has(s) {
 		return nil, s
 	}
+	s = composed(s)
 	var plain []string
 	for _, w := range strings.FieldsFunc(s, notWord) {
 		if !Has(w) {
 			plain = append(plain, w)
 		}
 	}
-	return pieces(s, false), strings.Join(plain, " ")
+	seen := map[string]bool{}
+	var grammar []string
+	for _, p := range pieces(s, false) {
+		if seen[p] {
+			continue
+		}
+		seen[p] = true
+		if IsHiragana(p) {
+			grammar = append(grammar, p)
+		} else {
+			terms = append(terms, p)
+		}
+	}
+	return append(terms, grammar...), strings.Join(plain, " ")
+}
+
+// IsHiragana reports whether s is all Hiragana.
+func IsHiragana(s string) bool {
+	return !strings.ContainsFunc(s, func(r rune) bool { return !unicode.Is(unicode.Hiragana, r) })
 }
 
 // MaxWord is the longest word of another script worth indexing, in bytes.

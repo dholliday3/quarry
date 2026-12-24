@@ -69,6 +69,9 @@ func (e *Engine) calibrated() (unrelated, bool) {
 	return c.value, c.done
 }
 
+// StartMeasuring starts the measurement ahead of the first search.
+func (e *Engine) StartMeasuring() { e.calibrated() }
+
 // MeasureUnrelated measures how similar the embedding model finds unrelated
 // texts, for Calibrate.
 func (e *Engine) MeasureUnrelated(ctx context.Context) error {
@@ -214,7 +217,7 @@ func queryWords(query string) []queryWord {
 		q := queryWord{word: w}
 		if grams, _ := spaceless.Query(w); len(grams) > 0 {
 			// Pairs of Hiragana are mostly grammar: は, いつ, ますか.
-			if said := slices.DeleteFunc(slices.Clone(grams), isHiragana); len(said) > 0 {
+			if said := slices.DeleteFunc(slices.Clone(grams), spaceless.IsHiragana); len(said) > 0 {
 				grams = said
 			}
 			for _, g := range grams {
@@ -238,10 +241,6 @@ func missingFrom(query []queryWord, texts ...terms) []string {
 		}
 	}
 	return missing
-}
-
-func isHiragana(s string) bool {
-	return !strings.ContainsFunc(s, func(r rune) bool { return !unicode.Is(unicode.Hiragana, r) })
 }
 
 func notWord(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) && !unicode.IsMark(r) }

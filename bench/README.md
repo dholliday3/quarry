@@ -257,7 +257,7 @@ date at random (`-superseded 150`).
 | Off topic, nothing or only weak matches | 87% / 97% | 93% / 100% | 100% / 100% |
 | Answerable, wrongly nothing or only weak matches | 0% / 0% | 0% / 0% | 1.3% / 21% (3 of 14) |
 | First result changes with the limit | 0 of 100, was 6 | 0 of 100, was 7 | 0 of 100, was 4 |
-| Older copy first | 0 of 150, was 35 | 0 of 150, was 50 | 0 of 150, was 49 |
+| Older copy first | 1 of 150, was 35 | 2 of 150, was 50 | 2 of 150, was 49 |
 
 How the numbers in `engine/relevance.go` were chosen: in standard
 deviations above the mean similarity of unrelated texts, the best answer to
@@ -271,7 +271,12 @@ above 4; with that no answer was lost there.
 A general preference for newer documents (`recency_boost`) was tried as the
 default and dropped: at 0.05 an older copy still came first for 30 of 150
 (bge), and it cost up to 0.005 nDCG@10 where dates mean nothing. Comparing the
-texts instead costs none.
+texts instead costs none. Two texts count as versions of one when they share
+three quarters of the shorter one's words, leaving out those of the title and
+the query, or half when the titles say so ("Refund policy 2020" and "Refund
+policy"). A looser rule, with no regard to how well each matches the query,
+brought the older copy to 0 of 150 but also put one weekly report above
+another that answered the question.
 
 A fourth model, qwen3-embedding-0.6b, run on the company set alone, returned
 nothing for any off-topic question and wrongly marked none of the 14.
