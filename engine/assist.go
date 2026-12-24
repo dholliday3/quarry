@@ -184,7 +184,8 @@ func failureDetail(err error) string {
 }
 
 // fuseResults merges result lists by reciprocal rank, one entry per
-// document, keeping the first list's copy of a document where it has one.
+// document: the first list's copy, unless it is a weak match there and not in
+// a later one.
 func fuseResults(lists [][]Result) []Result {
 	type entry struct {
 		res   Result
@@ -198,6 +199,9 @@ func fuseResults(lists [][]Result) []Result {
 			s := 1 / float64(search.RRFK+rank+1)
 			if en, ok := byID[res.DocumentID]; ok {
 				en.score += s
+				if en.res.Weak && !res.Weak {
+					en.res = res
+				}
 				continue
 			}
 			byID[res.DocumentID] = &entry{res: res, score: s, first: n}

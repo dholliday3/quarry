@@ -4,9 +4,11 @@ import (
 	"context"
 	"fmt"
 	"hash/fnv"
+	"math"
 	"math/rand/v2"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,6 +18,7 @@ import (
 	"github.com/dholliday3/quarry/connector"
 	"github.com/dholliday3/quarry/embed"
 	"github.com/dholliday3/quarry/engine"
+	"github.com/dholliday3/quarry/model"
 	"github.com/dholliday3/quarry/search"
 	"github.com/dholliday3/quarry/store"
 )
@@ -31,6 +34,7 @@ var rankingTests = []test{
 	{"LongDocumentsDoNotTieTheOrderToTheLimit", longDocuments},
 	{"ALongDocumentIsJudgedByItsNearestPassage", nearestPassage},
 	{"WhatCannotBeComparedIsJudgedByItsWords", notComparable},
+	{"LeavingOutNoiseTakesFewReads", fewReads},
 	{"ADocumentJustMadePrivateDoesNotShowThatSomethingMatched", justMadePrivate},
 }
 
@@ -43,6 +47,7 @@ func mixedCorpus(t *testing.T, e *engine.Engine) {
 		doc("keys", "API keys", "API keys are made in the settings. Rotate API keys every quarter.", acl.Public),
 		doc("ja", "会議メモ", "新しいAPIの話を少しした。昼食はカレーだった。来週の予定も決めた。", acl.Public),
 		doc("nfd", norm.NFD.String("가이드"), norm.NFD.String("설치 가이드는 여기에 있습니다."), acl.Public),
+		doc("sso", "Phones", "How to reset an iPhone and its SSO settings.", acl.Public),
 		doc("refund", "規程集", "この規程は返金規程の詳細を定める。", acl.Public),
 		doc("kana", "ひらがな", "それはそうですがどうしたらよいのでしょうかというはなしです。", acl.Public),
 	}
@@ -59,7 +64,7 @@ func mixedCorpus(t *testing.T, e *engine.Engine) {
 		}
 	}
 	long := kana.String() + "返金規程の詳細"
-	for q, want := range map[string]string{"API keys": "API keys", "가이드": norm.NFD.String("가이드"), long + " zebra rotate quarter": ""} {
+	for q, want := range map[string]string{"API keys": "API keys", "iPhoneの設定": "Phones", "SSOとは": "Phones", "가이드": norm.NFD.String("가이드"), long + " zebra rotate quarter": ""} {
 		rs, err := e.Search(ctx, Tenant, acl.Anonymous(), engine.Request{Query: q, Mode: search.Keyword})
 		if err != nil {
 			t.Fatal(err)
@@ -374,6 +379,22 @@ func longDocuments(t *testing.T, e *engine.Engine) {
 			}
 		}
 	}
+	// Further documents, for a larger limit, come after the same first ones.
+	for _, mode := range modes {
+		few, err := e.Search(ctx, Tenant, acl.Anonymous(), engine.Request{Query: "deploy rollback", Mode: mode, Limit: 5})
+		if err != nil {
+			t.Fatal(err)
+		}
+		most, err := e.Search(ctx, Tenant, acl.Anonymous(), engine.Request{Query: "deploy rollback", Mode: mode, Limit: 50})
+		if err != nil || len(most) < 20 {
+			t.Fatalf("%s: %d results, %v", mode, len(most), err)
+		}
+		for i := range few {
+			if few[i].DocumentID != most[i].DocumentID || few[i].Weak != most[i].Weak || !slices.Equal(few[i].Passages, most[i].Passages) {
+				t.Errorf("%s: result %d at limit 5 is %+v, at 50 %+v", mode, i, few[i], most[i])
+			}
+		}
+	}
 	for _, mode := range modes {
 		check("plain", engine.Request{Mode: mode})
 		check("boost", engine.Request{Mode: mode, RecencyBoost: 1})
@@ -451,6 +472,69 @@ func notComparable(t *testing.T, e *engine.Engine) {
 	rs, err = e.Search(ctx, Tenant, acl.Anonymous(), engine.Request{Query: "who are we and what do we do"})
 	if err != nil || slices.ContainsFunc(rs, func(r engine.Result) bool { return !r.Weak }) {
 		t.Errorf("only small words: %+v %v", rs, err)
+	}
+}
+
+// countReads counts the reads a search makes of the store.
+type countReads struct {
+	store.Backend
+	n *atomic.Int64
+}
+
+func (c countReads) Documents(ctx context.Context, tenantID string, ids []string, content bool) (map[string]model.Document, error) {
+	c.n.Add(1)
+	return c.Backend.Documents(ctx, tenantID, ids, content)
+}
+
+// spread finds unrelated texts 0.05 or 0.15 similar, so what is under 0.25 is
+// noise and under 0.3 weak. Nineteen of the test's documents are between.
+type spread struct{ embed.Embedder }
+
+func (spread) EmbedQuery(context.Context, string) ([]float32, error) {
+	v := make([]float32, 64)
+	v[0] = 1
+	return v, nil
+}
+
+func (spread) EmbedPassages(_ context.Context, texts []string) ([][]float32, error) {
+	out := make([][]float32, len(texts))
+	for i, t := range texts {
+		sim, n := 0.05+0.1*float64(i%2), i
+		if at := strings.LastIndex(t, "alpha "); at >= 0 {
+			fmt.Sscanf(t[at:], "alpha %d", &n)
+			sim = 0.05
+			if n < 19 {
+				sim = 0.27
+			}
+		}
+		out[i] = make([]float32, 64)
+		out[i][0], out[i][1+n%63] = float32(sim), float32(math.Sqrt(1-sim*sim))
+	}
+	return out, nil
+}
+
+func fewReads(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src := source(t, e, "docs")
+	e.Embedder = spread{e.Embedder}
+	measure(t, e)
+	var evs []connector.Event
+	for i := range 300 {
+		evs = append(evs, doc(fmt.Sprint(i), fmt.Sprint("Item ", i), fmt.Sprint("alpha ", i), acl.Public))
+	}
+	apply(t, e, src.ID, evs...)
+	var n atomic.Int64
+	e.Store = countReads{e.Store, &n}
+	rs, err := e.Search(ctx, Tenant, acl.Anonymous(), engine.Request{Query: "alpha beta gamma delta", Limit: 50})
+	if err != nil || len(rs) != 19 {
+		t.Fatalf("%d results, want the 19 above noise, %v", len(rs), err)
+	}
+	n.Store(0)
+	if _, err := e.Search(ctx, Tenant, acl.Anonymous(), engine.Request{Query: "alpha beta gamma delta", Limit: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if n.Load() > 15 {
+		t.Errorf("one search read documents %d times", n.Load())
 	}
 }
 
