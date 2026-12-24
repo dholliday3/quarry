@@ -53,8 +53,6 @@ func IsConflict(err error) bool {
 
 type Store struct {
 	Pool *pgxpool.Pool
-	// mark tells other servers that this one is alive (see mark).
-	mark *mark
 }
 
 // migrationLock serialises schema changes across servers.
@@ -84,13 +82,10 @@ func Open(ctx context.Context, url string, maxConns int32) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Store{Pool: pool, mark: newMark(cfg.ConnConfig)}, nil
+	return &Store{Pool: pool}, nil
 }
 
-func (s *Store) Close() {
-	s.mark.close()
-	s.Pool.Close()
-}
+func (s *Store) Close() { s.Pool.Close() }
 
 // A migration that cannot lock a table within lockWait, or that Postgres
 // ends to break a deadlock with a running server's transaction, is undone,
@@ -156,7 +151,7 @@ func checkFence(ctx context.Context, tx pgx.Tx, f Fence) error {
 		return nil
 	}
 	var ok bool
-	err := tx.QueryRow(ctx, `SELECT COALESCE(lease_run = $2 AND lease_until > now(), false) FROM sources WHERE id = $1 FOR SHARE`, f.SourceID, f.Run).Scan(&ok)
+	err := tx.QueryRow(ctx, `SELECT COALESCE(lease_run = $2 AND lease_until IS NOT NULL, false) FROM sources WHERE id = $1 FOR SHARE`, f.SourceID, f.Run).Scan(&ok)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !ok) {
 		return ErrFenced
 	}
@@ -185,8 +180,6 @@ var columns = []struct{ table, name, def string }{
 	// Failed runs since the last good one, and when the last of them ended.
 	{"sources", "failures", "int NOT NULL DEFAULT 0"},
 	{"sources", "failed_at", "timestamptz"},
-	// The mark of the server that holds the lease (see mark); 0 for none.
-	{"sources", "lease_server", "bigint NOT NULL DEFAULT 0"},
 	// What readers see of a document, digested (model.Document.VersionHash);
 	// empty until a document is next written after this column was added.
 	{"documents", "version_hash", "text NOT NULL DEFAULT ''"},

@@ -377,7 +377,7 @@ func pushAfterKill(t *testing.T, bin, dbURL string) {
 	s = start(t, bin, dbURL, root, env...)
 	began := time.Now()
 	s.call("POST", path, admin, "", upsert("north garage"), 200)
-	if took := time.Since(began); took > 5*time.Second {
+	if took := time.Since(began); took > 14*time.Second {
 		t.Errorf("the push after the crash took %s", took)
 	}
 	if got := titlesOf(s.call("POST", "/v1/search", admin, "", map[string]any{"query": "garage"}, 200)); got != "Parking" {

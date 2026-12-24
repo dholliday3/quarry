@@ -538,7 +538,7 @@ func (e *Engine) upsertExpecting(ctx context.Context, f store.Fence, src model.S
 			return upserted, unchanged, failed, down
 		}
 		var dims int
-		if vectors, dims, err = e.embedPassages(ctx, texts); err != nil {
+		if vectors, dims, err = e.embedPassages(ctx, src.TenantID, texts); err != nil {
 			return upserted, unchanged, failed, notEmbedded{err}
 		}
 		if d, ok := e.Index.(dimsEnsurer); ok {
@@ -589,7 +589,7 @@ func (e *Engine) upsertExpecting(ctx context.Context, f store.Fence, src model.S
 // passages with the wrong vectors, store ones no search is compared with,
 // or panic. A vector with no direction (all zeros) is dropped: it is
 // similar to nothing, and its cosine is not a number.
-func (e *Engine) embedPassages(ctx context.Context, texts []string) ([][]float32, int, error) {
+func (e *Engine) embedPassages(ctx context.Context, tenantID string, texts []string) ([][]float32, int, error) {
 	vectors, err := e.Embedder.EmbedPassages(ctx, texts)
 	if err != nil {
 		return nil, 0, fmt.Errorf("embed: %w", err)
@@ -612,7 +612,7 @@ func (e *Engine) embedPassages(ctx context.Context, texts []string) ([][]float32
 			vectors[i] = nil
 		}
 	}
-	if err := e.checkVectorSize(ctx, dims); err != nil {
+	if err := e.checkVectorSize(ctx, tenantID, dims); err != nil {
 		return nil, 0, err
 	}
 	return vectors, dims, nil

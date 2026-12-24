@@ -283,7 +283,7 @@ data or let a setting undo a protection:
   60 seconds for MCP) and the HTTP server's own timeouts, which are set
   just above them. They interlock; put a proxy in front for anything
   stricter.
-- **Sync leases** (5 minutes, renewed while a run works) and the retry
+- **Sync leases** (30 seconds, 10 for a push, renewed while the run works) and the retry
   back-off after a failure: they keep two servers from syncing one source
   at once.
 - **The search log's shutdown write** (at most 3 seconds) and its queue:

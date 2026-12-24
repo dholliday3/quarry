@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -62,15 +64,35 @@ func (s *Store) OtherModels(ctx context.Context, tenantID, embedModel string) (b
 }
 
 func (s *Store) ForgetWrongSizes(ctx context.Context, tenantID, embedModel string, dims int) ([]string, error) {
-	rows, err := s.Pool.Query(ctx, `WITH forgotten AS (
-			UPDATE documents SET content_hash = '' WHERE tenant_id = $1 AND id IN (
-				SELECT document_id FROM passages WHERE tenant_id = $1 AND model = $2 AND dims NOT IN (0, $3))
-			RETURNING source_id)
-		SELECT DISTINCT source_id FROM forgotten`, tenantID, embedModel, dims)
-	if err != nil {
+	// In batches of short transactions, each locking documents in the order
+	// every write does, so syncs and pushes carry on.
+	var top int64
+	if err := s.Pool.QueryRow(ctx, `SELECT COALESCE(max(id), 0) FROM passages`).Scan(&top); err != nil {
 		return nil, err
 	}
-	return pgx.CollectRows(rows, pgx.RowTo[string])
+	const batch = 5000
+	sources := map[string]bool{}
+	for lo := int64(0); lo < top; lo += batch {
+		rows, err := s.Pool.Query(ctx, `WITH wrong AS (
+				SELECT id FROM documents WHERE id IN (
+					SELECT document_id FROM passages
+					WHERE id > $4 AND id <= $5 AND tenant_id = $1 AND model = $2 AND dims NOT IN (0, $3))
+				ORDER BY `+lockOrder+` FOR UPDATE),
+			forgotten AS (
+				UPDATE documents d SET content_hash = '' FROM wrong WHERE d.id = wrong.id RETURNING d.source_id)
+			SELECT DISTINCT source_id FROM forgotten`, tenantID, embedModel, dims, lo, lo+batch)
+		if err != nil {
+			return nil, err
+		}
+		ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return nil, fmt.Errorf("look for vectors of another size in passages %d-%d: %w", lo, lo+batch, err)
+		}
+		for _, id := range ids {
+			sources[id] = true
+		}
+	}
+	return slices.Sorted(maps.Keys(sources)), nil
 }
 
 const metaPassageMeta = "passages.updated_at_author"

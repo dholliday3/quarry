@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/dholliday3/quarry/store"
 )
@@ -16,7 +17,17 @@ type vectorSize struct {
 	mu     sync.Mutex
 	dims   int
 	probes int
+	// failed is when, and why, the embedder last could not say.
+	failed   error
+	failedAt time.Time
+	// changed holds the tenants already told of a change of size since this
+	// server started; nil means there was none.
+	changed map[string]bool
 }
+
+// probeAgain is how long an embedder that could not say its size is left
+// alone, so passages do not each wait for one that hangs.
+const probeAgain = time.Minute
 
 // querySize returns the size of the embedder's query vectors, asking it for
 // one when it is not known or again is set.
@@ -26,13 +37,24 @@ func (e *Engine) querySize(ctx context.Context, again bool) (int, error) {
 	if e.size.dims > 0 && !again {
 		return e.size.dims, nil
 	}
+	if e.size.failed != nil && time.Since(e.size.failedAt) < probeAgain {
+		return 0, e.size.failed
+	}
+	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, or(e.Limits.EmbedQuery, embedQueryTimeout))
 	defer cancel()
 	// A new text each time: query vectors may be cached.
 	e.size.probes++
 	v, err := e.Embedder.EmbedQuery(ctx, "vector size check "+strconv.Itoa(e.size.probes))
 	if err != nil {
+		if parent.Err() == nil {
+			e.size.failed, e.size.failedAt = err, time.Now()
+		}
 		return 0, err
+	}
+	e.size.failed = nil
+	if e.size.dims > 0 && e.size.dims != len(v) {
+		e.size.changed = map[string]bool{}
 	}
 	e.size.dims = len(v)
 	return e.size.dims, nil
@@ -41,7 +63,7 @@ func (e *Engine) querySize(ctx context.Context, again bool) (int, error) {
 // checkVectorSize refuses passage vectors no query would be compared with.
 // If the embedder cannot say what size queries get, the passages are taken
 // as they are: it is failing, not wrong.
-func (e *Engine) checkVectorSize(ctx context.Context, dims int) error {
+func (e *Engine) checkVectorSize(ctx context.Context, tenantID string, dims int) error {
 	if dims == 0 {
 		return nil // no vectors
 	}
@@ -61,6 +83,23 @@ func (e *Engine) checkVectorSize(ctx context.Context, dims int) error {
 		return fmt.Errorf("embed: %s gave passages vectors of %d dimensions but queries %d, so vector search could never find them; check the embeddings endpoint",
 			e.Embedder.Model(), dims, want)
 	}
+	return e.noteNewSize(ctx, tenantID)
+}
+
+// noteNewSize forgets the size recorded for the tenant once the endpoint has
+// changed it, so the next start looks for passages of the other size.
+func (e *Engine) noteNewSize(ctx context.Context, tenantID string) error {
+	e.size.mu.Lock()
+	defer e.size.mu.Unlock()
+	if e.size.changed == nil || e.size.changed[tenantID] {
+		return nil
+	}
+	if m, ok := e.Store.(store.Meta); ok {
+		if err := m.SetMeta(ctx, metaVectorSize(tenantID), ""); err != nil {
+			return err
+		}
+	}
+	e.size.changed[tenantID] = true
 	return nil
 }
 

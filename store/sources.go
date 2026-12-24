@@ -266,16 +266,16 @@ var RetryAfter = 5 * time.Second
 // DueSources lists sources to sync now: requested, or not synced within
 // interval. A source whose last run failed is due once its wait is over,
 // however recent its last good run: the failed one may have been asked for.
-// So is one whose lease lapsed or whose holder is gone: only a run cut short
-// leaves its lease behind. Push sources are never due; they receive events instead.
+// So is one whose lease lapsed: only a run cut short leaves its lease
+// behind. Push sources are never due; they receive events instead.
 func (s *Store) DueSources(ctx context.Context, interval time.Duration) ([]model.Source, error) {
 	rows, err := s.Pool.Query(ctx, `
 		SELECT `+sourceCols+` FROM sources
 		WHERE kind <> 'push'
-		  AND (lease_until < now() OR (lease_until IS NOT NULL AND `+deadHolder("$3")+`) OR (lease_until IS NULL AND CASE WHEN failures = 0
+		  AND (lease_until < now() OR (lease_until IS NULL AND CASE WHEN failures = 0
 		    THEN sync_requested_at IS NOT NULL OR last_sync_at IS NULL OR last_sync_at < now() - $1::interval
 		    ELSE failed_at < now() - LEAST($1::interval, $2::interval * power(2, LEAST(failures, 30) - 1)) END))
-		ORDER BY sync_requested_at NULLS LAST, last_sync_at NULLS FIRST`, interval.String(), RetryAfter.String(), s.mark.key)
+		ORDER BY sync_requested_at NULLS LAST, last_sync_at NULLS FIRST`, interval.String(), RetryAfter.String())
 	if err != nil {
 		return nil, err
 	}
@@ -292,27 +292,27 @@ func (s *Store) DueSources(ctx context.Context, interval time.Duration) ([]model
 }
 
 // BeginSync takes the source's lease for ttl. It returns the run's fence,
-// or ErrFenced when another run holds the lease. A lease whose holder is
-// gone (see mark) is taken at once, so a crash does not lock a source for
-// the rest of the ttl; what the dead run left unfinished is fenced.
+// or ErrFenced when another run holds the lease.
 func (s *Store) BeginSync(ctx context.Context, sourceID, holder string, ttl time.Duration) (Fence, string, error) {
 	var run int64
 	var cursor string
 	err := s.Pool.QueryRow(ctx, `
 		UPDATE sources SET lease_holder = $2, lease_run = lease_run + 1,
-			lease_until = now() + $3::interval, lease_server = $4, sync_requested_at = NULL
-		WHERE id = $1 AND (lease_until IS NULL OR lease_until < now() OR `+deadHolder("$4")+`)
-		RETURNING lease_run, cursor`, sourceID, holder, ttl.String(), s.mark.server(ctx)).Scan(&run, &cursor)
+			lease_until = now() + $3::interval, sync_requested_at = NULL
+		WHERE id = $1 AND (lease_until IS NULL OR lease_until < now())
+		RETURNING lease_run, cursor`, sourceID, holder, ttl.String()).Scan(&run, &cursor)
 	if err == pgx.ErrNoRows {
 		return Fence{}, "", ErrFenced
 	}
 	return Fence{SourceID: sourceID, Run: run}, cursor, err
 }
 
-// RenewSync extends a run's lease; ErrFenced means it was lost.
+// RenewSync extends a run's lease; ErrFenced means it was lost. It may wait
+// for a write of the same run, so the new end counts from when it is set.
 func (s *Store) RenewSync(ctx context.Context, f Fence, ttl time.Duration) error {
-	tag, err := s.Pool.Exec(ctx, `UPDATE sources SET lease_until = now() + $3::interval
-		WHERE id = $1 AND lease_run = $2 AND lease_until > now()`, f.SourceID, f.Run, ttl.String())
+	tag, err := s.Pool.Exec(ctx, `WITH mine AS MATERIALIZED (
+			SELECT id FROM sources WHERE id = $1 AND lease_run = $2 AND lease_until IS NOT NULL FOR NO KEY UPDATE)
+		UPDATE sources s SET lease_until = clock_timestamp() + $3::interval FROM mine WHERE s.id = mine.id`, f.SourceID, f.Run, ttl.String())
 	if err == nil && tag.RowsAffected() == 0 {
 		return ErrFenced
 	}
@@ -322,7 +322,7 @@ func (s *Store) RenewSync(ctx context.Context, f Fence, ttl time.Duration) error
 // SaveCursor records progress for a run that still holds its lease.
 func (s *Store) SaveCursor(ctx context.Context, f Fence, cursor string) error {
 	tag, err := s.Pool.Exec(ctx, `UPDATE sources SET cursor = $3
-		WHERE id = $1 AND lease_run = $2 AND lease_until > now()`, f.SourceID, f.Run, cursor)
+		WHERE id = $1 AND lease_run = $2 AND lease_until IS NOT NULL`, f.SourceID, f.Run, cursor)
 	if err == nil && tag.RowsAffected() == 0 {
 		return ErrFenced
 	}
