@@ -372,12 +372,14 @@ func (ix *Index) vector(ctx context.Context, q search.Query, n int) ([]search.Hi
 		}
 		args := []any{pgvector.NewVector(q.Vector), q.Model, q.TenantID, q.Tokens, n, q.MinSimilarity}
 		filter, args := filters(q, args, false)
+		// A zero vector's distance is NaN, which Postgres takes to be equal to
+		// itself and above every number, so it is dropped by name.
 		sql := fmt.Sprintf(`SELECT id, document_id, 1 - distance FROM (
 				SELECT id, document_id, embedding::%[2]s(%[1]d) <=> $1::vector::%[2]s(%[1]d) AS distance
 				FROM passages
 				WHERE dims = %[1]d AND model = $2 AND tenant_id = $3 AND acl && $4%[3]s
 				ORDER BY embedding::%[2]s(%[1]d) <=> $1::vector::%[2]s(%[1]d) LIMIT $5
-			) t WHERE 1 - distance >= $6::float8 AND distance = distance ORDER BY distance`, dims, vectorType(dims, ix.halfvec), filter)
+			) t WHERE distance <> 'NaN'::float8 AND 1 - distance >= $6::float8 ORDER BY distance, id`, dims, vectorType(dims, ix.halfvec), filter)
 		var err error
 		hits, err = collect(tx.Query(ctx, sql, args...))
 		return err

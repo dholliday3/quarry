@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"maps"
+	"slices"
 
 	"github.com/dholliday3/quarry/store"
 )
@@ -35,4 +37,26 @@ func (db *DB) OtherModels(ctx context.Context, tenantID, embedModel string) (boo
 	var other bool
 	err := db.r.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM passages WHERE tenant_id = ? AND model <> ?)`, tenantID, embedModel).Scan(&other)
 	return other, err
+}
+
+func (db *DB) ForgetWrongSizes(ctx context.Context, tenantID, embedModel string, dims int) ([]string, error) {
+	seen := map[string]bool{}
+	err := db.write(ctx, func(tx *sql.Tx, _ *change) error {
+		rows, err := tx.QueryContext(ctx, `UPDATE documents SET content_hash = '' WHERE tenant_id = ? AND id IN (
+				SELECT document_id FROM passages WHERE tenant_id = ? AND model = ? AND dims NOT IN (0, ?))
+			RETURNING source_id`, tenantID, tenantID, embedModel, dims)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			seen[id] = true
+		}
+		return rows.Err()
+	})
+	return slices.Sorted(maps.Keys(seen)), err
 }

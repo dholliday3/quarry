@@ -54,6 +54,7 @@ type Engine struct {
 	Limits Limits
 
 	cache liveCache
+	size  vectorSize
 }
 
 // dimsEnsurer is implemented by indexes that build a vector index per size.
@@ -567,7 +568,7 @@ func (e *Engine) upsertExpecting(ctx context.Context, f store.Fence, src model.S
 			next++
 		}
 		if refused > 0 {
-			e.Log.Warn("the embedding model refused part of a document; keyword search alone finds that part",
+			e.Log.Warn("the embedding model gave no usable vector for part of a document; keyword search alone finds that part",
 				"source", sourceID, "external_id", p.doc.ExternalID, "passages", len(passages), "refused", refused)
 		}
 		w := store.DocumentWrite{Doc: p.doc, Passages: passages}
@@ -583,9 +584,11 @@ func (e *Engine) upsertExpecting(ctx context.Context, f store.Fence, src model.S
 
 // embedPassages embeds texts and checks that the embedder kept its side of
 // the bargain: one vector per text (none for a text it refused), all of
-// one size, which is returned with them (0 if it refused every text). A
-// misbehaving endpoint would otherwise pair passages with the wrong
-// vectors, or panic.
+// one size, which is returned with them (0 if it refused every text), and
+// the size queries get. A misbehaving endpoint would otherwise pair
+// passages with the wrong vectors, store ones no search is compared with,
+// or panic. A vector with no direction (all zeros) is dropped: it is
+// similar to nothing, and its cosine is not a number.
 func (e *Engine) embedPassages(ctx context.Context, texts []string) ([][]float32, int, error) {
 	vectors, err := e.Embedder.EmbedPassages(ctx, texts)
 	if err != nil {
@@ -595,7 +598,7 @@ func (e *Engine) embedPassages(ctx context.Context, texts []string) ([][]float32
 		return nil, 0, fmt.Errorf("embed: %d vectors for %d passages", len(vectors), len(texts))
 	}
 	dims := 0
-	for _, v := range vectors {
+	for i, v := range vectors {
 		if len(v) == 0 {
 			continue
 		}
@@ -605,6 +608,12 @@ func (e *Engine) embedPassages(ctx context.Context, texts []string) ([][]float32
 		if len(v) != dims {
 			return nil, 0, fmt.Errorf("embed: vectors of %d and %d dimensions in one batch", dims, len(v))
 		}
+		if !embed.HasDirection(v) {
+			vectors[i] = nil
+		}
+	}
+	if err := e.checkVectorSize(ctx, dims); err != nil {
+		return nil, 0, err
 	}
 	return vectors, dims, nil
 }
@@ -1004,7 +1013,11 @@ func (e *Engine) embedContext(ctx context.Context, mode search.Mode) (context.Co
 func (e *Engine) useVector(ctx context.Context, q *search.Query, v []float32, err error) error {
 	switch {
 	case err == nil:
-		q.Vector = v
+		// A query with nothing the model reads ("???" to the hashing
+		// embedder) may get a zero vector, which is similar to nothing.
+		if embed.HasDirection(v) {
+			q.Vector = v
+		}
 	case q.Mode == search.Hybrid && ctx.Err() == nil:
 		e.Log.Warn("query embedding failed; using keyword results only", "error", err)
 		q.Mode = search.Keyword

@@ -21,6 +21,11 @@ type Meta interface {
 	// OtherModels reports whether any of the tenant's passages were
 	// embedded by a model other than embedModel.
 	OtherModels(ctx context.Context, tenantID, embedModel string) (bool, error)
+	// ForgetWrongSizes clears the content hash of the tenant's documents
+	// that have a passage embedded by embedModel into a vector of another
+	// size than dims, so each is indexed anew when next written, and returns
+	// their sources.
+	ForgetWrongSizes(ctx context.Context, tenantID, embedModel string, dims int) ([]string, error)
 }
 
 var _ Meta = (*Store)(nil)
@@ -54,6 +59,18 @@ func (s *Store) OtherModels(ctx context.Context, tenantID, embedModel string) (b
 	var other bool
 	err := s.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM passages WHERE tenant_id = $1 AND model <> $2)`, tenantID, embedModel).Scan(&other)
 	return other, err
+}
+
+func (s *Store) ForgetWrongSizes(ctx context.Context, tenantID, embedModel string, dims int) ([]string, error) {
+	rows, err := s.Pool.Query(ctx, `WITH forgotten AS (
+			UPDATE documents SET content_hash = '' WHERE tenant_id = $1 AND id IN (
+				SELECT document_id FROM passages WHERE tenant_id = $1 AND model = $2 AND dims NOT IN (0, $3))
+			RETURNING source_id)
+		SELECT DISTINCT source_id FROM forgotten`, tenantID, embedModel, dims)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
 
 const metaPassageMeta = "passages.updated_at_author"

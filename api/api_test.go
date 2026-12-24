@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -1122,4 +1123,32 @@ func TestPruneStatus(t *testing.T) {
 	var serviceSources struct{ Sources []view }
 	en.must(en.do("GET", "/v1/sources", en.service, nil, nil), 200, &serviceSources)
 	check("service sources", serviceSources.Sources, false)
+}
+
+// With the hashing embedder a document or query of symbols alone has a
+// zero vector; both are found nowhere rather than breaking the answer.
+func TestVectorSearchForSymbolsAnswers(t *testing.T) {
+	en := newEnv(t)
+	en.must(en.do("POST", "/v1/sources/"+en.wiki+"/documents", en.connector, nil, map[string]any{"upsert": []map[string]any{
+		{"external_id": "symbols", "title": "???", "text": "!!! ???", "acl": []string{"public"}}}}), http.StatusOK, nil)
+	for _, q := range []string{"???", "🙂", "payroll"} {
+		var out struct{ Results []engine.Result }
+		en.must(en.do("POST", "/v1/search", en.service, nil, map[string]any{"query": q, "mode": "vector"}), http.StatusOK, &out)
+		if (q == "payroll") != (len(out.Results) > 0) {
+			t.Errorf("%q found %+v", q, out.Results)
+		}
+	}
+}
+
+// A value JSON cannot hold is a logged error, never an empty 200.
+func TestAnUnencodableAnswerIsAnError(t *testing.T) {
+	logs := &logBuffer{}
+	s := &server{Deps: Deps{Log: slogTo(logs)}}
+	w := httptest.NewRecorder()
+	s.recoverer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]float64{"score": math.NaN()})
+	})).ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
+	if w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), `"internal"`) || !strings.Contains(logs.String(), "unsupported value: NaN") {
+		t.Errorf("status %d, body %q, logs %s", w.Code, w.Body, logs)
+	}
 }

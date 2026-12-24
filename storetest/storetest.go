@@ -35,12 +35,14 @@ const Tenant = "default"
 // returns.
 type Factory func(t testing.TB) *engine.Engine
 
+type test struct {
+	name string
+	fn   func(*testing.T, *engine.Engine)
+}
+
 // Run runs every check against the backend f builds.
 func Run(t *testing.T, f Factory) {
-	tests := []struct {
-		name string
-		fn   func(*testing.T, *engine.Engine)
-	}{
+	tests := []test{
 		{"PermissionsInEveryMode", permissionsInEveryMode},
 		{"NoTokensSeeNothing", noTokensSeeNothing},
 		{"UnchangedSkippedAndACLChangesApply", unchangedSkippedAndACLChangesApply},
@@ -78,6 +80,7 @@ func Run(t *testing.T, f Factory) {
 		{"UnstorableIDsAreSkipped", unstorableIDs},
 	}
 	tests = append(tests, changeTests...)
+	tests = append(tests, vectorTests...)
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) { tc.fn(t, f(t)) })
 	}

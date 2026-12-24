@@ -17,10 +17,7 @@ import (
 )
 
 // changeTests are the change log's and lookup's checks, run by Run.
-var changeTests = []struct {
-	name string
-	fn   func(*testing.T, *engine.Engine)
-}{
+var changeTests = []test{
 	{"ChangeLogRecordsEveryWritePath", changeLogWritePaths},
 	{"ChangeLogPagesAndScopes", changeLogPaging},
 	{"ChangeLogKeepsTenantsApart", changeLogTenants},

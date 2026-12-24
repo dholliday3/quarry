@@ -79,6 +79,19 @@ func Normalize(v []float32) {
 	}
 }
 
+// HasDirection reports whether v can be compared by cosine similarity: it
+// has a component that is not zero, and none that is not a finite number.
+func HasDirection(v []float32) bool {
+	some := false
+	for _, x := range v {
+		if f := float64(x); math.IsNaN(f) || math.IsInf(f, 0) {
+			return false
+		}
+		some = some || x != 0
+	}
+	return some
+}
+
 // Hash is a model-free embedder: feature hashing of words and word pairs.
 // It finds shared words, not meaning; use it for tests and demos.
 type Hash struct {
