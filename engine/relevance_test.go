@@ -47,6 +47,9 @@ func TestNewestFirstKeepsDifferentDocuments(t *testing.T) {
 		"a series by date": {
 			notes(1, "Weekly report 2025-03-07", "Status for the platform team. Highlights: Postgres ran out of disk on Tuesday and all writes failed. Risks: none. Next week: resize volumes."),
 			notes(9, "Weekly report 2025-03-21", "Status for the platform team. Highlights: hired a designer. Risks: none. Next week: onboarding.")},
+		"a series called update": {
+			notes(1, "Weekly update 2025-03-07", "Status for the platform team. Highlights: Postgres ran out of disk on Tuesday and all writes failed. Risks: none. Next week: resize volumes."),
+			notes(9, "Weekly update 2025-03-21", "Status for the platform team. Highlights: hired a designer. Risks: none. Next week: onboarding.")},
 		"two products": {
 			notes(1, "Refund rules: plan 1", "Starter customers can get their money back within 14 days if they write to support."),
 			notes(9, "Refund rules: plan 2", "Enterprise customers cannot get their money back; write to support about credits.")},

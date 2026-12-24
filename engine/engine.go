@@ -996,7 +996,9 @@ func (e *Engine) Search(ctx context.Context, tenantID string, p acl.Principal, r
 			return nil, err
 		}
 	}
-	prev, head := -1, 0
+	prev := -1
+	var head []search.Hit // what the first documents found hold
+	var nearest map[string]search.Hit
 	for first := true; ; first = false {
 		var hits []search.Hit
 		var err error
@@ -1013,12 +1015,24 @@ func (e *Engine) Search(ctx context.Context, tenantID string, p acl.Principal, r
 		// to find.
 		exhausted := len(hits) == prev || len(hits) < q.Limit*3/4 || q.Limit >= maxCandidates
 		prev = len(hits)
-		nearest := nearestPassages(hits)
+		near := nearestPassages(hits)
 		hits, docs := bestPerDocument(hits, perDoc)
 		// The head is what a reranker, a boost and the search for newer
-		// versions reorder: the same hits whatever the limit.
-		if head == 0 && (docs >= versionDepth || exhausted) {
-			head = len(hits)
+		// versions reorder: the same hits whatever the limit. Looking
+		// further, for a larger limit, only adds other documents below.
+		if head == nil && (docs >= versionDepth || exhausted) {
+			head, nearest = slices.Clone(hits), near
+		} else if head != nil {
+			found := map[string]bool{}
+			for _, h := range head {
+				found[h.DocumentID] = true
+			}
+			hits = append(slices.Clone(head), slices.DeleteFunc(hits, func(h search.Hit) bool { return found[h.DocumentID] })...)
+			for id, h := range near {
+				if !found[id] {
+					nearest[id] = h
+				}
+			}
 		}
 		if docs >= max(r.Limit, versionDepth) || exhausted {
 			if q.Mode != search.Vector {
@@ -1029,7 +1043,7 @@ func (e *Engine) Search(ctx context.Context, tenantID string, p acl.Principal, r
 					hits[i].Score = 1 / float64(search.RRFK+i+1)
 				}
 			}
-			return e.results(ctx, q, p, r, perDoc, hits, head, nearest)
+			return e.results(ctx, q, p, r, perDoc, hits, len(head), nearest)
 		}
 		// One long document filled the list; look further for the others.
 		q.Limit = min(q.Limit*4, maxCandidates)
@@ -1243,7 +1257,9 @@ func (e *Engine) results(ctx context.Context, q search.Query, p acl.Principal, r
 	out := []Result{}
 	want := max(limit, versionDepth)
 	for len(order) > 0 && len(out) < want {
-		n := min(len(order), want-len(out))
+		// Always as many, however few are missing: when most are left out as
+		// noise, a few at a time would take a read for each.
+		n := min(len(order), want)
 		var unread []string
 		for _, id := range order[:n] {
 			if _, ok := docs[id]; !ok {
