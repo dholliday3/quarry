@@ -64,6 +64,13 @@ search returns every document that shares a word, so there `weak` and
 `missing_words` are the only signs. Neither can tell that a document on the
 right subject lacks the answer.
 
+**Languages.** Keyword search brings together the forms of English words
+(refund, refunds). Words of other languages match as they are written.
+Japanese, Chinese, Thai, Lao, Khmer, Burmese and Korean text is matched by
+pairs of characters, so words are found inside a sentence; there is no
+dictionary, so a pair that spans two words can match too. For meaning across
+languages, use a multilingual embedding model.
+
 **Order.** The order does not depend on `limit`: a smaller limit returns the
 start of what a larger one does, unless a reranker is set, which reads more
 passages for limits above 16. Of several versions of one text (nearly the

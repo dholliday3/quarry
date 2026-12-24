@@ -10,6 +10,7 @@ import (
 	"math"
 	"slices"
 
+	"github.com/dholliday3/quarry/internal/spaceless"
 	"github.com/dholliday3/quarry/model"
 	"github.com/dholliday3/quarry/store"
 )
@@ -126,7 +127,7 @@ func (db *DB) PutDocuments(ctx context.Context, f store.Fence, docs []store.Docu
 				if err := ins.QueryRowContext(ctx, d.TenantID, d.ID, d.SourceID, i, p.Text, embedModel, len(p.Embedding), encodeVector(p.Embedding)).Scan(&id); err != nil {
 					return fmt.Errorf("write passage: %w", err)
 				}
-				if _, err := fts.ExecContext(ctx, id, d.Title, p.Text); err != nil {
+				if _, err := fts.ExecContext(ctx, id, ftsText(d.Title), ftsText(p.Text)); err != nil {
 					return fmt.Errorf("index passage: %w", err)
 				}
 				put.passages = append(put.passages, vecPassage{id: id, vec: p.Embedding})
@@ -136,6 +137,15 @@ func (db *DB) PutDocuments(ctx context.Context, f store.Fence, docs []store.Docu
 		return nil
 	})
 	return dataError(err)
+}
+
+// ftsText is what the keyword index reads for s: s itself, and the words of
+// any part of it written without spaces, such as Japanese.
+func ftsText(s string) string {
+	if grams := spaceless.Index(s); grams != "" {
+		return s + "\n" + grams
+	}
+	return s
 }
 
 // SetACLs changes who can see documents, leaving their text alone, in one

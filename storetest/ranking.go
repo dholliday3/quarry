@@ -15,6 +15,7 @@ import (
 	"github.com/dholliday3/quarry/embed"
 	"github.com/dholliday3/quarry/engine"
 	"github.com/dholliday3/quarry/search"
+	"github.com/dholliday3/quarry/store"
 )
 
 // rankingTests check the order of results and what they say of themselves.
@@ -23,6 +24,7 @@ var rankingTests = []test{
 	{"WithoutAModelHybridIsKeyword", keywordOnly},
 	{"NothingFoundIsTold", nothingFound},
 	{"TheNewestVersionComesFirst", newestVersion},
+	{"ScriptsWithoutSpacesAreFound", spacelessScripts},
 }
 
 func limitsAgree(t *testing.T, e *engine.Engine) {
@@ -197,4 +199,62 @@ func newestVersion(t *testing.T, e *engine.Engine) {
 			t.Errorf("%s: asked for 2020, got %s first", mode, rs[0].Title)
 		}
 	}
+}
+
+// Text written without spaces is found by the words in it.
+func spacelessScripts(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src := source(t, e, "docs")
+	apply(t, e, src.ID,
+		doc("ja", "返金ポリシー", "年間プランの返金は購入から三十日以内に申請してください。", acl.Public),
+		doc("ja2", "出張規程", "ホテルは一泊二万円まで。領収書を提出してください。", acl.Public),
+		doc("zh", "报销政策", "员工应在三十天内提交差旅报销申请。", acl.Public),
+		doc("th", "นโยบายการลา", "พนักงานลาพักร้อนได้ปีละสิบวัน", acl.Public),
+		doc("ko", "환불 정책", "연간 요금제는 삼십일 이내에 환불받을 수 있습니다.", acl.Public),
+		doc("mixed", "端末", "iPhoneの設定はIT部に依頼する。", acl.Public),
+		doc("long", "長い", "長い"+strings.Repeat("a", 5000)+"文字列", acl.Public),
+		doc("en", "Refund policy", "Annual plans may ask for a refund within 30 days.", acl.Public),
+		doc("secret", "返金の例外", "返金の例外は役員だけが読む。", "user:a@x.com"),
+	)
+	check := func(when string) {
+		t.Helper()
+		for q, want := range map[string]string{
+			"返金ポリシー":          "返金ポリシー",
+			"返金はいつまでに申請できますか": "返金ポリシー",
+			"ホテル 領収書":         "出張規程",
+			"差旅报销":            "报销政策",
+			"ลาพักร้อน":       "นโยบายการลา",
+			"환불":              "환불 정책",
+			"iPhone 設定":       "端末",
+			"iphone":          "端末",
+			"refund annual":   "Refund policy",
+		} {
+			rs, err := e.Search(ctx, Tenant, acl.Anonymous(), engine.Request{Query: q, Mode: search.Keyword})
+			if err != nil {
+				t.Fatalf("%s: %q: %v", when, q, err)
+			}
+			if len(rs) == 0 || rs[0].Title != want || rs[0].Weak {
+				t.Errorf("%s: %q found %+v, want %s first", when, q, rs, want)
+			}
+			for _, r := range rs {
+				if r.Title == "返金の例外" {
+					t.Errorf("%s: %q leaked %s", when, q, r.Title)
+				}
+			}
+		}
+		for _, q := range []string{strings.Repeat("a", 4096), "長い" + strings.Repeat("a", 4000), strings.Repeat("返金の", 400)} {
+			if _, err := e.Search(ctx, Tenant, acl.Anonymous(), engine.Request{Query: q, Mode: search.Keyword}); err != nil {
+				t.Errorf("%s: a query of %d bytes: %v", when, len(q), err)
+			}
+		}
+		// A quote or a backslash is text, not syntax.
+		if _, err := e.Search(ctx, Tenant, acl.Anonymous(), engine.Request{Query: `返金' | \ "ポリシー" ) OR *`, Mode: search.Keyword}); err != nil {
+			t.Errorf("%s: punctuation: %v", when, err)
+		}
+	}
+	check("as written")
+	if n, err := e.Store.(store.Meta).IndexSpaceless(ctx); err != nil {
+		t.Fatalf("indexing older passages: %d %v", n, err)
+	}
+	check("after the upgrade")
 }

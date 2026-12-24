@@ -83,6 +83,13 @@ side, and an existing install may notice them:
   `POST /v1/search` and `GET /v1/documents/{id}` instead, whose answers are
   as before with some new fields. MCP `fetch` now returns a document over
   40,000 bytes in parts and says how to read on.
+- **Japanese, Chinese, Thai, Lao, Khmer, Burmese and Korean text is found by
+  keyword.** A sentence without spaces used to be indexed as one word. On
+  Postgres with pg_search the first start rebuilds the BM25 index once, and
+  searches wait while it does. Passages already stored are then indexed in
+  the background; nothing is embedded again. Stop older servers first:
+  passages they write are not indexed this way until their document next
+  changes.
 - **The newest version of a text comes first**, and the order of results no
   longer changes with `limit`, so some searches put another document first
   than before.

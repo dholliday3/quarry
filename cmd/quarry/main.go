@@ -336,6 +336,14 @@ func (a *app) upgrade(ctx context.Context) {
 			a.log.Info("upgrade: filled passage dates and authors", "passages", n, "took", time.Since(start))
 		}
 	}
+	if m, ok := a.store.(store.Meta); ok {
+		start := time.Now()
+		if n, err := m.IndexSpaceless(ctx); err != nil && ctx.Err() == nil {
+			a.log.Error("upgrade: indexing text written without spaces, such as Japanese, failed; it is retried on the next start", "error", err)
+		} else if n > 0 {
+			a.log.Info("upgrade: indexed text written without spaces, such as Japanese, for keyword search", "passages", n, "took", time.Since(start))
+		}
+	}
 	if err := a.engine.Upgrade(ctx, a.cfg.Server.Tenant); err != nil && ctx.Err() == nil {
 		a.log.Error("upgrade: rebuilding passages failed; it is retried on the next start", "error", err)
 	}

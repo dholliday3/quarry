@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/pgvector/pgvector-go"
 
+	"github.com/dholliday3/quarry/internal/spaceless"
 	"github.com/dholliday3/quarry/model"
 )
 
@@ -152,7 +153,7 @@ func (s *Store) PutDocuments(ctx context.Context, f Fence, docs []DocumentWrite,
 					emb = pgvector.NewVector(p.Embedding)
 					dims = len(p.Embedding)
 				}
-				rows = append(rows, []any{d.TenantID, d.ID, d.SourceID, j, d.Title, p.Text, d.ACL, embedModel, dims, emb, d.UpdatedAt, d.Author})
+				rows = append(rows, []any{d.TenantID, d.ID, d.SourceID, j, d.Title, p.Text, d.ACL, embedModel, dims, emb, d.UpdatedAt, d.Author, spaceless.Index(p.Text)})
 			}
 		}
 		batch.Queue(`DELETE FROM passages WHERE document_id = ANY($1)`, ids)
@@ -160,7 +161,7 @@ func (s *Store) PutDocuments(ctx context.Context, f Fence, docs []DocumentWrite,
 			return err
 		}
 		if _, err := tx.CopyFrom(ctx, pgx.Identifier{"passages"},
-			[]string{"tenant_id", "document_id", "source_id", "ordinal", "title", "text", "acl", "model", "dims", "embedding", "updated_at", "author"},
+			[]string{"tenant_id", "document_id", "source_id", "ordinal", "title", "text", "acl", "model", "dims", "embedding", "updated_at", "author", "grams"},
 			pgx.CopyFromRows(rows)); err != nil {
 			return fmt.Errorf("write passages: %w", err)
 		}
