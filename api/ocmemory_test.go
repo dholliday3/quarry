@@ -178,6 +178,21 @@ func TestMemoryTools(t *testing.T) {
 	if !strings.HasPrefix(r.json(t)["result"].(map[string]any)["text"].(string), "Quokka habitat") {
 		t.Errorf("long fetch text: %.100s", r.body)
 	}
+	// The rest is read from next_offset on.
+	got, offset := "", 0.0
+	for range 10 {
+		_, body := en.memory(en.service, map[string]any{"version": 1, "operation": "tool", "partition": "p", "access": "read",
+			"tool": "fetch", "arguments": map[string]any{"id": model.DocumentID(en.wiki, "long"), "offset": offset}})
+		part := body["result"].(map[string]any)
+		got += part["text"].(string)
+		if part["next_offset"] == nil {
+			break
+		}
+		offset = part["next_offset"].(float64)
+	}
+	if got != strings.TrimSpace(long) {
+		t.Errorf("the parts of a long fetch make %d bytes, want %d", len(got), len(strings.TrimSpace(long)))
+	}
 }
 
 func TestMemoryRequestRules(t *testing.T) {

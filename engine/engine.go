@@ -854,6 +854,10 @@ type Result struct {
 	Title      string `json:"title"`
 	URL        string `json:"url,omitempty"`
 	SourceID   string `json:"source_id"`
+	// Source and SourceKind are the source's name and kind, such as
+	// "Handbook" and "google_drive".
+	Source     string `json:"source"`
+	SourceKind string `json:"source_kind"`
 	Author     string `json:"author,omitempty"`
 	UpdatedAt  int64  `json:"updated_at,omitempty"`
 	// Score is higher for better results of the same search. Only a vector
@@ -1192,7 +1196,29 @@ func (e *Engine) results(ctx context.Context, q search.Query, p acl.Principal, l
 		out, order = append(out, page...), order[n:]
 	}
 	newestFirst(out[:min(len(out), versionDepth)])
-	return out[:min(len(out), limit)], nil
+	out = out[:min(len(out), limit)]
+	return out, e.nameSources(ctx, q.TenantID, out)
+}
+
+// nameSources fills in the names of the results' sources. Whoever may read a
+// document may know its source's name, as the list of sources shows it.
+func (e *Engine) nameSources(ctx context.Context, tenantID string, rs []Result) error {
+	if len(rs) == 0 {
+		return nil
+	}
+	srcs, err := e.Store.ListSources(ctx, tenantID)
+	if err != nil {
+		return err
+	}
+	for i := range rs {
+		for _, src := range srcs {
+			if src.ID == rs[i].SourceID {
+				rs[i].Source, rs[i].SourceKind = src.Name, src.Kind
+				break
+			}
+		}
+	}
+	return nil
 }
 
 // rerank orders hits by the reranker's scores, leaving out any whose passage

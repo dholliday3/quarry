@@ -224,16 +224,17 @@ func (s *server) ocTool(ctx context.Context, w http.ResponseWriter, c *caller, r
 	case "fetch":
 		var a fetchArgs
 		if err := json.Unmarshal(args, &a); err != nil {
-			return newError(http.StatusBadRequest, "invalid_arguments", "fetch takes {id}")
+			return newError(http.StatusBadRequest, "invalid_arguments", "fetch takes {id, offset?, limit?}")
 		}
 		doc, err := s.toolFetch(ctx, c, a)
 		if err != nil {
 			return toolFailed(ctx, err)
 		}
-		// A long document is cut to fit the platform's limit.
-		over := jsonSize(doc) - ocResponseBudget
-		if over > 0 {
+		// A long document is cut to fit the platform's limit; next_offset
+		// says where to read on.
+		if over := jsonSize(doc) - ocResponseBudget; over > 0 {
 			doc.Text = truncateBytes(doc.Text, max(0, len(doc.Text)-over-1024))
+			doc.NextOffset = doc.Offset + len(doc.Text)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"result": doc})
 		return nil

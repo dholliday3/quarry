@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"os"
 	"reflect"
@@ -11,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dholliday3/quarry/acl"
 	"github.com/dholliday3/quarry/connector"
@@ -235,29 +237,93 @@ func (s *server) search(w http.ResponseWriter, r *http.Request, c *caller) error
 type documentView struct {
 	ID         string `json:"id"`
 	SourceID   string `json:"source_id"`
+	Source     string `json:"source"`
+	SourceKind string `json:"source_kind"`
 	ExternalID string `json:"external_id"`
 	Title      string `json:"title"`
 	URL        string `json:"url,omitempty"`
 	Author     string `json:"author,omitempty"`
 	UpdatedAt  int64  `json:"updated_at,omitempty"`
 	Text       string `json:"text"`
+	// Size is the length of the whole text in bytes. Text starts at Offset,
+	// and NextOffset is where the rest starts, 0 when there is none.
+	Size       int `json:"size"`
+	Offset     int `json:"offset,omitempty"`
+	NextOffset int `json:"next_offset,omitempty"`
 }
 
-func viewDocument(d model.Document) documentView {
-	return documentView{ID: d.ID, SourceID: d.SourceID, ExternalID: d.ExternalID, Title: d.Title,
-		URL: d.URL, Author: d.Author, UpdatedAt: d.UpdatedAt, Text: d.Body}
+// readDocument fetches the part of a document that starts at offset and is
+// at most limit bytes long; limit 0 is all of it.
+func (s *server) readDocument(ctx context.Context, c *caller, id string, offset, limit int) (documentView, error) {
+	d, err := s.Engine.Fetch(ctx, c.tenant, c.principal, id)
+	if err != nil {
+		return documentView{}, err
+	}
+	src, err := s.Engine.Store.GetSource(ctx, c.tenant, d.SourceID)
+	if err != nil {
+		return documentView{}, err
+	}
+	v := documentView{ID: d.ID, SourceID: d.SourceID, Source: src.Name, SourceKind: src.Kind, ExternalID: d.ExternalID, Title: d.Title,
+		URL: d.URL, Author: d.Author, UpdatedAt: d.UpdatedAt, Text: d.Body, Size: len(d.Body)}
+	if offset < 0 || limit < 0 {
+		return documentView{}, badRequest("offset and limit must not be negative")
+	}
+	if offset > 0 && offset >= v.Size {
+		return documentView{}, badRequest("offset %d is past the end: the text is %d bytes long", offset, v.Size)
+	}
+	v.cut(offset, limit)
+	return v, nil
+}
+
+// cut keeps the part of the text that starts at offset, or at the start of
+// the character there, and is at most limit bytes long. It ends the part at
+// a line or word where one ends near enough.
+func (v *documentView) cut(offset, limit int) {
+	for offset > 0 && !utf8.RuneStart(v.Text[offset]) {
+		offset--
+	}
+	v.Offset, v.NextOffset, v.Text = offset, 0, v.Text[offset:]
+	if limit == 0 || len(v.Text) <= limit {
+		return
+	}
+	part := truncateBytes(v.Text, limit)
+	if part == "" { // limit is less than the first character
+		_, n := utf8.DecodeRuneInString(v.Text)
+		part = v.Text[:n]
+	}
+	for _, end := range []string{"\n", " "} {
+		if i := strings.LastIndex(part, end); i > 0 && i >= len(part)*4/5 {
+			part = part[:i+1]
+			break
+		}
+	}
+	v.Text = part
+	if offset+len(part) < v.Size {
+		v.NextOffset = offset + len(part)
+	}
 }
 
 func (s *server) getDocument(w http.ResponseWriter, r *http.Request, c *caller) error {
+	offset := 0
+	if r.URL.Query().Get("offset") != "0" {
+		var err error
+		if offset, err = queryInt(r, "offset", 0, math.MaxInt); err != nil {
+			return err
+		}
+	}
+	limit, err := queryInt(r, "limit", 0, math.MaxInt)
+	if err != nil {
+		return err
+	}
 	// Not found and not permitted look the same.
-	d, err := s.Engine.Fetch(r.Context(), c.tenant, c.principal, r.PathValue("id"))
+	d, err := s.readDocument(r.Context(), c, r.PathValue("id"), offset, limit)
 	if errors.Is(err, store.ErrNotFound) {
 		return notFound("document")
 	}
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, viewDocument(d))
+	writeJSON(w, http.StatusOK, d)
 	return nil
 }
 
