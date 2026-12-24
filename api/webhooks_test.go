@@ -2,12 +2,14 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"strconv"
 	"testing"
 	"time"
 
 	"github.com/dholliday3/quarry/internal/testenv"
+	"github.com/dholliday3/quarry/model"
 )
 
 func TestSlackSignature(t *testing.T) {
@@ -38,7 +40,7 @@ func TestSlackWebhook(t *testing.T) {
 	en.must(en.do("PUT", "/v1/secrets/slack_signing", en.admin, nil, map[string]any{"value": "signing-secret"}), 204, nil)
 	var src struct{ ID string }
 	en.must(en.do("POST", "/v1/sources", en.admin, nil, map[string]any{"kind": "slack", "name": "slack",
-		"config": map[string]any{"token": "xoxb-1", "signing_secret": "secret:slack_signing"}}), 201, &src)
+		"config": map[string]any{"token": "env:QUARRY_SOURCE_TEST_SLACK", "signing_secret": "secret:slack_signing"}}), 201, &src)
 	// Clear the request made at creation, as a finished run would.
 	f, _, err := en.e.Store.BeginSync(ctx, src.ID, "test", time.Minute)
 	if err != nil {
@@ -92,7 +94,7 @@ func TestSlackWebhook(t *testing.T) {
 	// which source ids exist.
 	refused := send("wrong", path, time.Now(), `{}`)
 	var bare struct{ ID string }
-	en.must(en.do("POST", "/v1/sources", en.admin, nil, map[string]any{"kind": "slack", "name": "bare", "config": map[string]any{"token": "xoxb-1"}}), 201, &bare)
+	en.must(en.do("POST", "/v1/sources", en.admin, nil, map[string]any{"kind": "slack", "name": "bare", "config": map[string]any{"token": "env:QUARRY_SOURCE_TEST_SLACK"}}), 201, &bare)
 	for name, p := range map[string]string{
 		"push source":       "/v1/webhooks/slack/" + en.wiki,
 		"missing source":    "/v1/webhooks/slack/src_nope",
@@ -105,9 +107,12 @@ func TestSlackWebhook(t *testing.T) {
 	if refused.status != http.StatusUnauthorized {
 		t.Errorf("bad signature: %d", refused.status)
 	}
-	// A literal signing secret in the config works too.
-	var literal struct{ ID string }
-	en.must(en.do("POST", "/v1/sources", en.admin, nil, map[string]any{"kind": "slack", "name": "literal", "config": map[string]any{"token": "xoxb-1", "signing_secret": "plain"}}), 201, &literal)
+	// A literal signing secret stored by an older build works too.
+	literal, err := en.e.Store.CreateSource(ctx, model.Source{TenantID: testenv.Tenant, Kind: "slack", Name: "literal",
+		Config: json.RawMessage(`{"token": "xoxb-1", "signing_secret": "plain"}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if r := send("plain", "/v1/webhooks/slack/"+literal.ID, time.Now(), `{"type":"url_verification","challenge":"c"}`); r.status != 200 {
 		t.Errorf("literal secret: %d %s", r.status, r.body)
 	}

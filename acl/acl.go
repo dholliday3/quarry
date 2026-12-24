@@ -9,6 +9,7 @@
 package acl
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 )
@@ -44,6 +45,33 @@ func Normalize(tokens []string) []string {
 		}
 	}
 	return out
+}
+
+// Problem says why a normalized token lets nobody in, or "" when it is one
+// of the four kinds. A token of another kind is kept, since dropping it
+// could leave an ACL empty or make it look right, but no person ever holds
+// it.
+func Problem(token string) string {
+	kind, rest, _ := strings.Cut(token, ":")
+	switch {
+	case token == Public || IsGroup(token):
+		return ""
+	case kind == "user" && strings.Contains(rest, "@"), kind == "domain" && rest != "" && !strings.Contains(rest, "@"):
+		return ""
+	case kind == "user":
+		return "user: needs an email address"
+	case kind == "domain":
+		return "domain: needs a domain, such as domain:example.com"
+	}
+	switch low := strings.ToLower(token); {
+	case low == Public || low == "everyone" || low == "all" || low == "*" || low == "anyone":
+		return `did you mean "public"?`
+	case strings.HasPrefix(low, "user:") || strings.HasPrefix(low, "domain:") || strings.HasPrefix(low, "group:"):
+		return fmt.Sprintf("did you mean %q? The part before the colon is lower case", strings.ToLower(kind)+":"+rest)
+	case strings.Contains(token, "@") && !strings.Contains(token, ":"):
+		return fmt.Sprintf("did you mean %q?", User(token))
+	}
+	return "an entry is public, user:<email>, domain:<domain> or group:<namespace>:<id>"
 }
 
 // Narrow returns an ACL that only lets in people both lists do, as far as

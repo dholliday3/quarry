@@ -14,9 +14,9 @@ import (
 // google_groups, github and intercom. push is registered by connector.NewRegistry.
 func Register(r *connector.Registry) {
 	r.Register(files.Kind, files.New)
-	r.Register(slack.Kind, slack.New)
-	r.Register(google.DriveKind, google.NewDrive)
-	r.Register(google.GroupsKind, google.NewGroups)
-	r.Register(github.Kind, github.New)
-	r.Register(intercom.Kind, intercom.New)
+	r.Register(slack.Kind, slack.New, "token", "signing_secret")
+	r.Register(google.DriveKind, google.NewDrive, "service_account", "access_token")
+	r.Register(google.GroupsKind, google.NewGroups, "service_account", "access_token")
+	r.Register(github.Kind, github.New, "token")
+	r.Register(intercom.Kind, intercom.New, "token")
 }

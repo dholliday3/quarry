@@ -151,18 +151,29 @@ type Factory func(config json.RawMessage, env Env) (Connector, error)
 type Registry struct {
 	mu        sync.RWMutex
 	factories map[string]Factory
+	secrets   map[string][]string
 }
 
 func NewRegistry() *Registry {
-	r := &Registry{factories: map[string]Factory{}}
+	r := &Registry{factories: map[string]Factory{}, secrets: map[string][]string{}}
 	r.Register("push", func(json.RawMessage, Env) (Connector, error) { return push{}, nil })
 	return r
 }
 
-func (r *Registry) Register(kind string, f Factory) {
+// Register adds a kind of source. secrets are the top-level keys of its
+// config that hold credentials: the API takes them only as references and
+// never shows them.
+func (r *Registry) Register(kind string, f Factory, secrets ...string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.factories[kind] = f
+	r.factories[kind], r.secrets[kind] = f, secrets
+}
+
+// Secrets returns the keys of a kind's config that hold credentials.
+func (r *Registry) Secrets(kind string) []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.secrets[kind]
 }
 
 func (r *Registry) Build(kind string, config json.RawMessage, env Env) (Connector, error) {

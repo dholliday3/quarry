@@ -91,6 +91,28 @@ type Stats struct {
 	// Failed counts documents that could not be written; any older copy
 	// was removed so stale text or permissions do not linger.
 	Failed int `json:"failed,omitempty"`
+	// Warnings name ACL entries that let nobody in, such as "Public" for
+	// "public": the first few, one for each entry.
+	Warnings []string `json:"warnings,omitempty"`
+}
+
+// maxWarnings bounds Stats.Warnings.
+const maxWarnings = 20
+
+// checkACL adds a warning for each entry of a document's normalized ACL that
+// lets nobody in. The ACL is applied as it is: that can hide a document from
+// people who should see it, never show it to others.
+func (s *Stats) checkACL(externalID string, tokens []string) {
+	for _, t := range tokens {
+		problem := acl.Problem(t)
+		if problem == "" || len(s.Warnings) >= maxWarnings {
+			continue
+		}
+		named := fmt.Sprintf("ACL entry %q lets nobody in", truncateUTF8(t, 100))
+		if !slices.ContainsFunc(s.Warnings, func(w string) bool { return strings.HasPrefix(w, named) }) {
+			s.Warnings = append(s.Warnings, fmt.Sprintf("%s: %s (first in document %q)", named, problem, truncateUTF8(externalID, 100)))
+		}
+	}
 }
 
 func (s *Stats) Add(o Stats) {
@@ -100,6 +122,8 @@ func (s *Stats) Add(o Stats) {
 	s.Groups += o.Groups
 	s.People += o.People
 	s.Failed += o.Failed
+	s.Warnings = append(s.Warnings, o.Warnings...)
+	s.Warnings = s.Warnings[:min(len(s.Warnings), maxWarnings)]
 }
 
 // Apply applies events in order for one source. If text cannot be embedded,
@@ -111,6 +135,9 @@ func (e *Engine) Apply(ctx context.Context, f store.Fence, tenantID, sourceID st
 	defer func() {
 		if err == nil {
 			err = down
+		}
+		if len(st.Warnings) > 0 {
+			e.Log.Warn("some ACL entries let nobody in, so documents may be hidden from people who should see them", "source", sourceID, "entries", st.Warnings)
 		}
 	}()
 	src, err := e.Store.GetSource(ctx, tenantID, sourceID)
@@ -190,6 +217,7 @@ func (e *Engine) Apply(ctx context.Context, f store.Fence, tenantID, sourceID st
 			if badExternalID(a.ExternalID) != "" {
 				continue // no document is stored under such an id
 			}
+			st.checkACL(a.ExternalID, acl.Normalize(a.ACL))
 			aclQueue[a.ExternalID] = a.ACL
 			continue
 		}
@@ -205,6 +233,7 @@ func (e *Engine) Apply(ctx context.Context, f store.Fence, tenantID, sourceID st
 				}
 			}
 			queued[u.Doc.ExternalID] = true
+			st.checkACL(u.Doc.ExternalID, acl.Normalize(u.Doc.ACL))
 			pending = append(pending, u.Doc)
 			passages += aboutPassages(u.Doc)
 			if len(pending) >= embed.Batch && passages >= enough {

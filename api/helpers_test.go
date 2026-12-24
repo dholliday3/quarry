@@ -134,6 +134,7 @@ func newEnv(t *testing.T, opts ...func(*Deps)) *env {
 	en := &env{t: t, e: e, runner: runner, url: srv.URL, log: logs, api: h}
 	en.admin = en.token(testenv.Tenant, model.Token{Kind: model.Admin})
 	en.service = en.token(testenv.Tenant, model.Token{Kind: model.Service})
+	t.Setenv("QUARRY_SOURCE_TEST_SLACK", "xoxb-1")
 	en.user = en.token(testenv.Tenant, model.Token{Kind: model.User, Principal: "dev@acme.com"})
 
 	var src struct{ ID string }

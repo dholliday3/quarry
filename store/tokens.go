@@ -6,8 +6,10 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -73,12 +75,12 @@ func (s *Store) insertToken(ctx context.Context, t model.Token, secret string, r
 		var tenant, kind string
 		var revoked bool
 		if err := tx.QueryRow(ctx, `
-			INSERT INTO tokens (id, tenant_id, hash, kind, principal, source_id, label, sources)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+			INSERT INTO tokens (id, tenant_id, hash, kind, principal, source_id, label, sources, expires_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 			ON CONFLICT (hash) DO UPDATE SET hash = EXCLUDED.hash
-			RETURNING id, tenant_id, kind, revoked_at IS NOT NULL, created_at, sources`,
-			t.ID, t.TenantID, hashToken(secret), string(t.Kind), t.Principal, t.SourceID, t.Label, nonNil(t.Sources),
-		).Scan(&t.ID, &tenant, &kind, &revoked, &t.CreatedAt, &t.Sources); err != nil {
+			RETURNING id, tenant_id, kind, revoked_at IS NOT NULL, created_at, sources, expires_at`,
+			t.ID, t.TenantID, hashToken(secret), string(t.Kind), t.Principal, t.SourceID, t.Label, nonNil(t.Sources), t.ExpiresAt,
+		).Scan(&t.ID, &tenant, &kind, &revoked, &t.CreatedAt, &t.Sources, &t.ExpiresAt); err != nil {
 			return err
 		}
 		if err := CheckReimport(t, tenant, kind, revoked); err != nil {
@@ -106,24 +108,34 @@ func CheckReimport(t model.Token, tenantID, kind string, revoked bool) error {
 	if revoked {
 		return fmt.Errorf("token: that secret belongs to a revoked token; choose a new one: %w", ErrConflict)
 	}
+	if t.Expired(time.Now()) {
+		return fmt.Errorf("token: that secret belongs to an expired token; choose a new one: %w", ErrConflict)
+	}
 	return nil
 }
 
-// LookupToken finds an unrevoked token by its secret.
+// ErrExpired is returned for a token whose time is over.
+var ErrExpired = errors.New("the token has expired")
+
+// LookupToken finds an unrevoked token by its secret; one that is over is
+// ErrExpired.
 func (s *Store) LookupToken(ctx context.Context, secret string) (model.Token, error) {
 	var t model.Token
 	var kind string
 	err := s.Pool.QueryRow(ctx, `
-		SELECT id, tenant_id, kind, principal, source_id, label, created_at, sources
+		SELECT id, tenant_id, kind, principal, source_id, label, created_at, sources, expires_at
 		FROM tokens WHERE hash = $1 AND revoked_at IS NULL`, hashToken(secret),
-	).Scan(&t.ID, &t.TenantID, &kind, &t.Principal, &t.SourceID, &t.Label, &t.CreatedAt, &t.Sources)
+	).Scan(&t.ID, &t.TenantID, &kind, &t.Principal, &t.SourceID, &t.Label, &t.CreatedAt, &t.Sources, &t.ExpiresAt)
 	t.Kind = model.TokenKind(kind)
+	if err == nil && t.Expired(time.Now()) {
+		return model.Token{}, ErrExpired
+	}
 	return t, notFound(err)
 }
 
 func (s *Store) ListTokens(ctx context.Context, tenantID string) ([]model.Token, error) {
 	rows, err := s.Pool.Query(ctx, `
-		SELECT id, kind, principal, source_id, label, created_at, sources FROM tokens
+		SELECT id, kind, principal, source_id, label, created_at, sources, expires_at FROM tokens
 		WHERE tenant_id = $1 AND revoked_at IS NULL ORDER BY created_at`, tenantID)
 	if err != nil {
 		return nil, err
@@ -133,7 +145,7 @@ func (s *Store) ListTokens(ctx context.Context, tenantID string) ([]model.Token,
 	for rows.Next() {
 		var t model.Token
 		var kind string
-		if err := rows.Scan(&t.ID, &kind, &t.Principal, &t.SourceID, &t.Label, &t.CreatedAt, &t.Sources); err != nil {
+		if err := rows.Scan(&t.ID, &kind, &t.Principal, &t.SourceID, &t.Label, &t.CreatedAt, &t.Sources, &t.ExpiresAt); err != nil {
 			return nil, err
 		}
 		t.Kind = model.TokenKind(kind)

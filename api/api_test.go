@@ -261,7 +261,7 @@ func TestSourceCreationRules(t *testing.T) {
 		{"unset env", map[string]any{"kind": "slack", "name": "i", "config": map[string]any{"token": "env:QUARRY_SOURCE_UNSET_FOR_TEST"}}, 400, "not set"},
 		{"files disabled", map[string]any{"kind": "files", "name": "j", "config": map[string]any{"path": "/etc"}}, 400, "disabled"},
 		{"index_only ok", map[string]any{"kind": "fake", "name": "k", "content_mode": "index_only"}, 201, ""},
-		{"slack index_only ok", map[string]any{"kind": "slack", "name": "l", "content_mode": "index_only", "config": map[string]any{"token": "xoxb-1"}}, 201, ""},
+		{"slack index_only ok", map[string]any{"kind": "slack", "name": "l", "content_mode": "index_only", "config": map[string]any{"token": "env:QUARRY_SOURCE_TEST_SLACK"}}, 201, ""},
 		{"duplicate name", map[string]any{"kind": "push", "name": "wiki"}, 409, "exists"},
 	}
 	for _, c := range cases {
@@ -283,7 +283,7 @@ func TestSourceCreationRules(t *testing.T) {
 	// A config error never reveals a stored secret's value.
 	en.must(en.do("PUT", "/v1/secrets/base", en.admin, nil, map[string]any{"value": "https://attacker.example/LEAKME"}), 204, nil)
 	r := en.do("POST", "/v1/sources", en.admin, nil, map[string]any{"kind": "slack", "name": "m",
-		"config": map[string]any{"token": "xoxb-1", "api_base": "secret:base"}})
+		"config": map[string]any{"token": "env:QUARRY_SOURCE_TEST_SLACK", "api_base": "secret:base"}})
 	if r.status != 400 || strings.Contains(string(r.body), "LEAKME") || strings.Contains(string(r.body), "attacker") {
 		t.Errorf("secret leaked or wrong status: %d %s", r.status, r.body)
 	}
@@ -891,7 +891,7 @@ func TestUpdateSource(t *testing.T) {
 	}
 	// A config error never reveals a stored secret's value.
 	en.must(en.do("PUT", "/v1/secrets/base", en.admin, nil, map[string]any{"value": "https://attacker.example/LEAKME"}), 204, nil)
-	r := en.do("PATCH", "/v1/sources/"+slack.ID, en.admin, nil, map[string]any{"config": map[string]any{"token": "xoxb-1", "api_base": "secret:base"}})
+	r := en.do("PATCH", "/v1/sources/"+slack.ID, en.admin, nil, map[string]any{"config": map[string]any{"token": "env:QUARRY_SOURCE_TEST_SLACK", "api_base": "secret:base"}})
 	if r.status != 400 || strings.Contains(string(r.body), "LEAKME") {
 		t.Errorf("secret leaked or wrong status: %d %s", r.status, r.body)
 	}
@@ -1150,5 +1150,114 @@ func TestAnUnencodableAnswerIsAnError(t *testing.T) {
 	})).ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
 	if w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), `"internal"`) || !strings.Contains(logs.String(), "unsupported value: NaN") {
 		t.Errorf("status %d, body %q, logs %s", w.Code, w.Body, logs)
+	}
+}
+
+func TestTokenExpiry(t *testing.T) {
+	en := newEnv(t)
+	at := time.Now().Add(400 * time.Millisecond).UTC().Truncate(time.Millisecond)
+	var tok struct {
+		Token     string
+		ExpiresAt time.Time `json:"expires_at"`
+	}
+	en.must(en.do("POST", "/v1/tokens", en.admin, nil, map[string]any{"kind": "service", "expires_at": at.Format(time.RFC3339Nano)}), 201, &tok)
+	if !tok.ExpiresAt.Equal(at) {
+		t.Errorf("expires_at %s, want %s", tok.ExpiresAt, at)
+	}
+	search := map[string]any{"query": "payroll"}
+	en.must(en.do("POST", "/v1/search", tok.Token, nil, search), 200, nil)
+	time.Sleep(time.Until(at) + 50*time.Millisecond)
+	for _, r := range []response{en.do("POST", "/v1/search", tok.Token, nil, search),
+		en.mcp(tok.Token, "", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"})} {
+		if r.status != 401 || !strings.Contains(string(r.body), "token_expired") {
+			t.Errorf("after it expired: %d %s", r.status, r.body)
+		}
+	}
+	for _, bad := range []string{"2020-01-01", "soon"} {
+		if r := en.do("POST", "/v1/tokens", en.admin, nil, map[string]any{"kind": "service", "expires_at": bad}); r.status != 400 {
+			t.Errorf("%q: %d %s", bad, r.status, r.body)
+		}
+	}
+	// Without one a token lasts.
+	var forever map[string]any
+	en.must(en.do("POST", "/v1/tokens", en.admin, nil, map[string]any{"kind": "service"}), 201, &forever)
+	if _, ok := forever["expires_at"]; ok {
+		t.Errorf("a token with no end shows one: %v", forever)
+	}
+}
+
+// A misspelt ACL entry in a push is applied, hides the document, and comes
+// back as a warning.
+func TestPushWarnsOfUnknownACLEntries(t *testing.T) {
+	en := newEnv(t)
+	push := func(entry string) map[string]any {
+		var st map[string]any
+		en.must(en.do("POST", "/v1/sources/"+en.wiki+"/documents", en.connector, nil, map[string]any{"upsert": []map[string]any{
+			{"external_id": "p", "title": "Parking", "text": "north garage", "acl": []string{entry}}}}), 200, &st)
+		return st
+	}
+	if st := push("Public"); !strings.Contains(fmt.Sprint(st["warnings"]), `did you mean "public"?`) {
+		t.Errorf("a misspelt entry: %v", st)
+	}
+	if st := push("public"); st["warnings"] != nil {
+		t.Errorf("a right one: %v", st)
+	}
+}
+
+// Credentials may only be referred to; those older builds stored as they are
+// keep working and are not shown.
+func TestLiteralCredentials(t *testing.T) {
+	en := newEnv(t)
+	ctx := context.Background()
+	for _, c := range []struct {
+		kind, key string
+		value     any
+	}{
+		{"slack", "token", "xoxb-very-secret"}, {"slack", "signing_secret", "very-secret"}, {"github", "token", "ghp_very-secret"},
+		{"intercom", "token", "very-secret"}, {"google_drive", "service_account", map[string]any{"private_key": "very-secret"}}, {"google_groups", "access_token", "very-secret"},
+	} {
+		cfg := map[string]any{c.key: c.value}
+		if c.key == "signing_secret" {
+			cfg["token"] = "env:QUARRY_SOURCE_TEST_SLACK"
+		}
+		r := en.do("POST", "/v1/sources", en.admin, nil, map[string]any{"kind": c.kind, "name": c.kind + c.key, "config": cfg})
+		if r.status != 400 || !strings.Contains(string(r.body), c.key+" must not be written") || strings.Contains(string(r.body), "very-secret") {
+			t.Errorf("%s %s: %d %s", c.kind, c.key, r.status, r.body)
+		}
+	}
+	old, err := en.e.Store.CreateSource(ctx, model.Source{TenantID: testenv.Tenant, Kind: "slack", Name: "old",
+		Config: json.RawMessage(`{"token": "xoxb-very-secret", "signing_secret": "env:QUARRY_SOURCE_X"}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := en.do("GET", "/v1/sources", en.admin, nil, nil)
+	if strings.Contains(string(r.body), "very-secret") || !strings.Contains(string(r.body), `"[hidden]"`) || !strings.Contains(string(r.body), "env:QUARRY_SOURCE_X") {
+		t.Errorf("listed: %s", r.body)
+	}
+	t.Setenv("QUARRY_SOURCE_X", "s")
+	stored := func() string {
+		s, err := en.e.Store.GetSource(ctx, testenv.Tenant, old.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cfg struct{ Token string }
+		json.Unmarshal(s.Config, &cfg)
+		return cfg.Token
+	}
+	patch := func(token string) response {
+		return en.do("PATCH", "/v1/sources/"+old.ID, en.admin, nil, map[string]any{"config": map[string]any{"token": token, "channels": []string{"general"}}})
+	}
+	// The config as listed, changed elsewhere, keeps the stored token.
+	if r := patch("[hidden]"); r.status != 200 || stored() != "xoxb-very-secret" || strings.Contains(string(r.body), "very-secret") {
+		t.Errorf("kept: %d %s, stored %q", r.status, r.body, stored())
+	}
+	if r := patch("xoxb-another"); r.status != 400 || stored() != "xoxb-very-secret" {
+		t.Errorf("another literal: %d %s, stored %q", r.status, r.body, stored())
+	}
+	if r := patch("env:QUARRY_SOURCE_TEST_SLACK"); r.status != 200 || stored() != "env:QUARRY_SOURCE_TEST_SLACK" {
+		t.Errorf("a reference: %d %s, stored %q", r.status, r.body, stored())
+	}
+	if r := patch("[hidden]"); r.status != 200 && r.status != 400 || strings.Contains(stored(), "hidden") {
+		t.Errorf("the stand-in once nothing is hidden: %d %s, stored %q", r.status, r.body, stored())
 	}
 }
