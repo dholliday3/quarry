@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"math"
 	"slices"
 	"testing"
 )
@@ -43,9 +44,15 @@ func TestNewestFirstKeepsDifferentDocuments(t *testing.T) {
 		"no date on one": {
 			notes(0, "Refund policy", "Refunds for annual plans are paid within thirty days to the original card."),
 			notes(9, "Refund policy", "Refunds for annual plans are paid within thirty days to the original card.")},
+		"a series by date": {
+			notes(1, "Weekly report 2025-03-07", "Status for the platform team. Highlights: Postgres ran out of disk on Tuesday and all writes failed. Risks: none. Next week: resize volumes."),
+			notes(9, "Weekly report 2025-03-21", "Status for the platform team. Highlights: hired a designer. Risks: none. Next week: onboarding.")},
+		"two products": {
+			notes(1, "Refund rules: plan 1", "Starter customers can get their money back within 14 days if they write to support."),
+			notes(9, "Refund rules: plan 2", "Enterprise customers cannot get their money back; write to support about credits.")},
 	} {
 		first := rs[0].Passages[0].Text
-		if newestFirst(rs); rs[0].Passages[0].Text != first {
+		if newestFirst(rs, termsOf("refund"), math.Inf(1)); rs[0].Passages[0].Text != first {
 			t.Errorf("%s: reordered", name)
 		}
 	}

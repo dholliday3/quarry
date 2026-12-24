@@ -51,9 +51,13 @@ Each result has the document's `id`, `title`, `url`, `source_id`, `author`,
 | Field | |
 | --- | --- |
 | `score` | Only orders the results of one search. In `hybrid` and `keyword` mode it is a rank, so the best result of a hopeless search scores as high as that of a good one. |
-| `similarity` | Cosine similarity of the query and the best passage shown, when the server has an embedding model and the search used it. What counts as high differs between models. |
+| `similarity` | Cosine similarity of the query and the nearest passage shown, when the server has an embedding model and the search used it. What counts as high differs between models. |
 | `weak` | `true` when the document probably does not answer the query: no passage is much more similar to it than unrelated text is, or, in a keyword search, two thirds of its words are missing. Left out otherwise. |
 | `missing_words` | The query's words found neither in the title nor in the passages shown. The rest of the document may have them. |
+
+In an assisted search, `similarity` and `weak` are about the wording that
+found the document, which may be a rewrite; `missing_words` are always about
+the question as asked.
 
 **Nothing found.** When every result is `weak`, or there is none, treat the
 question as unanswered. With an embedding model, a search with no good match
@@ -66,9 +70,10 @@ right subject lacks the answer.
 **Order.** The order does not depend on `limit`: a smaller limit returns the
 start of what a larger one does, unless a reranker is set, which reads more
 passages for limits above 16. Of several versions of one text (nearly the
-same passages, or the same title and much the same passages), the one
-updated last comes first, unless an older one matches a word of the query
-that it lacks, such as the year.
+same passages, or much the same ones under titles like "Refund policy 2020"
+and "Refund policy"), the one updated last comes first, unless an older one
+is the better match: more similar to the query, or with a word of it that the
+newer one lacks, such as the year.
 
 ## Content modes
 

@@ -68,6 +68,9 @@ func (e *Engine) calibrated() (unrelated, bool) {
 	return c.value, c.done
 }
 
+// StartMeasuring starts the measurement ahead of the first search.
+func (e *Engine) StartMeasuring() { e.calibrated() }
+
 // MeasureUnrelated measures how similar the embedding model finds unrelated
 // texts, for Calibrate.
 func (e *Engine) MeasureUnrelated(ctx context.Context) error {
