@@ -74,8 +74,47 @@ type ModeResult struct {
 	QPS     float64            `json:"qps"`
 	Errors  int                `json:"errors"`
 	ByStyle map[string]float64 `json:"ndcg_by_style,omitempty"`
+	// Limits says whether a search's limit changes its results' order.
+	Limits *LimitStats `json:"limits,omitempty"`
+	// OffTopic is what searches for things the corpus does not hold return.
+	OffTopic *OffTopicStats `json:"off_topic,omitempty"`
+	// Superseded says how older copies of documents rank (Supersede).
+	Superseded *SupersededStats `json:"superseded,omitempty"`
 	// Assist is what the assisted mode's model calls cost, per search.
 	Assist *AssistStats `json:"assist,omitempty"`
+}
+
+// LimitStats compare each sampled query's results at several limits. A
+// smaller limit should return the start of what a larger one does.
+type LimitStats struct {
+	Queries int   `json:"queries"`
+	Limits  []int `json:"limits"`
+	// TopChanged counts queries whose first result differs between limits,
+	// Reordered those where any shared position does.
+	TopChanged int `json:"top_changed"`
+	Reordered  int `json:"reordered"`
+}
+
+// OffTopicStats say how well a search tells that it found nothing.
+type OffTopicStats struct {
+	Queries int `json:"queries"`
+	// Documents and Bytes are what one such search returns on average.
+	Documents float64 `json:"documents"`
+	Bytes     float64 `json:"bytes"`
+	// NoMatch is the share of these searches that return nothing or only
+	// weak matches; FalseNoMatch the same share of the dataset's own
+	// queries, which do have an answer.
+	NoMatch      float64 `json:"no_match"`
+	FalseNoMatch float64 `json:"false_no_match"`
+}
+
+// SupersededStats count pairs of a document and its older copy.
+type SupersededStats struct {
+	Pairs int `json:"pairs"`
+	// Found is the pairs with the current version in the results, and
+	// OldFirst those with the older copy above it, or alone.
+	Found    int `json:"found"`
+	OldFirst int `json:"old_first"`
 }
 
 // AssistStats are what assisted searches did and cost, over the searches
@@ -187,6 +226,18 @@ func (r *Results) Metrics() map[string]float64 {
 		m[p+"mean_ms"] = mr.Latency.Mean
 		m[p+"qps"] = mr.QPS
 		m[p+"errors"] = float64(mr.Errors)
+		if l := mr.Limits; l != nil {
+			m[p+"limit_top_changed"] = float64(l.TopChanged)
+			m[p+"limit_reordered"] = float64(l.Reordered)
+		}
+		if o := mr.OffTopic; o != nil {
+			m[p+"off_topic_documents"] = o.Documents
+			m[p+"off_topic_no_match"] = o.NoMatch
+			m[p+"false_no_match"] = o.FalseNoMatch
+		}
+		if s := mr.Superseded; s != nil {
+			m[p+"old_first"] = float64(s.OldFirst)
+		}
 		if a := mr.Assist; a != nil {
 			m[p+"prompt_tokens"] = a.PromptTokens
 			m[p+"completion_tokens"] = a.CompletionTokens
@@ -270,6 +321,16 @@ func (r *Results) Markdown() string {
 			ms(m.Latency.P50), ms(m.Latency.P95), ms(m.Latency.P99), m.QPS, m.Errors)
 	}
 	for _, m := range r.Modes {
+		if o := m.OffTopic; o != nil {
+			fmt.Fprintf(&b, "\n%s, %d questions the corpus does not answer: %.1f documents and %.0f characters each; no match or only weak ones for %.0f%% of them, and for %.1f%% of the questions it does answer.\n",
+				m.Mode, o.Queries, o.Documents, o.Bytes, 100*o.NoMatch, 100*o.FalseNoMatch)
+		}
+		if l := m.Limits; l != nil {
+			fmt.Fprintf(&b, "\n%s at limits %v: the first result differs for %d of %d queries, any for %d.\n", m.Mode, l.Limits, l.TopChanged, l.Queries, l.Reordered)
+		}
+		if s := m.Superseded; s != nil {
+			fmt.Fprintf(&b, "\n%s, %d documents with an older copy: the older one came first for %d.\n", m.Mode, s.Pairs, s.OldFirst)
+		}
 		if a := m.Assist; a != nil {
 			fmt.Fprintf(&b, "\n%s (model %s): %.0f prompt and %.0f completion tokens, %.1f model calls and %.1f documents picked per search; of %d searches, %d fell back to unpicked results and %d searched without rewrites.\n",
 				m.Mode, r.Setup.AssistModel, a.PromptTokens, a.CompletionTokens, a.ModelCalls, a.Picked, a.Searches, a.Fallbacks, a.RewriteFailures)

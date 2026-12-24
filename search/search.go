@@ -4,10 +4,11 @@
 package search
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -113,6 +114,17 @@ type Hit struct {
 	PassageID  int64
 	DocumentID string
 	Score      float64
+	// Similarity is the passage's cosine similarity to the query, when
+	// Compared says the vector half found it.
+	Similarity float64
+	Compared   bool
+}
+
+// Comparer is an index that can say how similar given passages are to a
+// query's vector, whether or not they are among its nearest. Passages with
+// no vector of the query's model and size are left out.
+type Comparer interface {
+	Similarities(ctx context.Context, q Query, passageIDs []int64) (map[int64]float64, error)
 }
 
 type Index interface {
@@ -151,45 +163,31 @@ func Combine(q Query, kw, vec []Hit) []Hit {
 // RRFK is the usual reciprocal rank fusion constant.
 const RRFK = 60
 
+// FusionDepth is how many of each list's best hits count when lists are
+// fused; the rest only follow them. It is one number whatever a search's
+// limit, because the scaling and the sums both depend on how much of a list
+// they see: with a depth that grew with the limit, asking for more results
+// could change which came first. 120 is what a search with the default limit
+// of 10 always used.
+const FusionDepth = 120
+
 // Fuse merges ranked lists by reciprocal rank fusion.
 func Fuse(lists ...[]Hit) []Hit {
-	scores := map[int64]*Hit{}
+	var f fused
 	for _, list := range lists {
-		for rank, h := range list {
-			s := 1 / float64(RRFK+rank+1)
-			if cur, ok := scores[h.PassageID]; ok {
-				cur.Score += s
-			} else {
-				h := h
-				h.Score = s
-				scores[h.PassageID] = &h
-			}
-		}
+		f.add(list, func(rank int, _ Hit) float64 { return 1 / float64(RRFK+rank+1) })
 	}
-	out := make([]Hit, 0, len(scores))
-	for _, h := range scores {
-		out = append(out, *h)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Score != out[j].Score {
-			return out[i].Score > out[j].Score
-		}
-		return out[i].PassageID < out[j].PassageID
-	})
-	return out
+	return f.ranked()
 }
 
 // FuseScores merges a keyword list and a vector list by their scores, each
-// scaled to 0..1 within its own list (min-max), the vector list weighted by
-// alpha and the keyword list by 1-alpha. Scores within a list need only be
-// higher for better matches; BM25 and cosine similarity are not otherwise
-// comparable, which is what the scaling is for.
+// scaled to 0..1 within the best FusionDepth of its own list (min-max), the
+// vector list weighted by alpha and the keyword list by 1-alpha. Scores
+// within a list need only be higher for better matches; BM25 and cosine
+// similarity are not otherwise comparable, which is what the scaling is for.
 func FuseScores(kw, vec []Hit, alpha float64) []Hit {
-	scores := map[int64]*Hit{}
+	var f fused
 	add := func(list []Hit, weight float64) {
-		if len(list) == 0 {
-			return
-		}
 		// A non-finite score (pgvector's NaN for a zero vector) would make
 		// every scaled score NaN; such hits are left out.
 		finite := list[:0:0]
@@ -202,37 +200,74 @@ func FuseScores(kw, vec []Hit, alpha float64) []Hit {
 			return
 		}
 		lo, hi := finite[0].Score, finite[0].Score
-		for _, h := range finite {
+		for _, h := range finite[:min(len(finite), FusionDepth)] {
 			lo, hi = min(lo, h.Score), max(hi, h.Score)
 		}
-		for _, h := range finite {
-			norm := 1.0
-			if hi > lo {
-				norm = (h.Score - lo) / (hi - lo)
+		f.add(finite, func(_ int, h Hit) float64 {
+			if hi <= lo {
+				return weight
 			}
-			if cur, ok := scores[h.PassageID]; ok {
-				cur.Score += weight * norm
-			} else {
-				h := h
-				h.Score = weight * norm
-				scores[h.PassageID] = &h
-			}
-		}
+			return weight * (h.Score - lo) / (hi - lo)
+		})
 	}
 	add(kw, 1-alpha)
 	add(vec, alpha)
-	out := make([]Hit, 0, len(scores))
-	for _, h := range scores {
-		out = append(out, *h)
+	return f.ranked()
+}
+
+// fused adds up what each list gives a passage.
+type fused struct {
+	hits map[int64]*fusedHit
+}
+
+type fusedHit struct {
+	Hit
+	// best is the passage's best rank in any list.
+	best int
+}
+
+// add gives each of a list's best FusionDepth hits what score says, and
+// the rest nothing.
+func (f *fused) add(list []Hit, score func(rank int, h Hit) float64) {
+	if f.hits == nil {
+		f.hits = make(map[int64]*fusedHit, 2*len(list))
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Score != out[j].Score {
-			return out[i].Score > out[j].Score
+	for rank, h := range list {
+		s := 0.0
+		if rank < FusionDepth {
+			s = score(rank, h)
 		}
-		return out[i].PassageID < out[j].PassageID
+		cur, ok := f.hits[h.PassageID]
+		if !ok {
+			cur = &fusedHit{Hit: h, best: rank}
+			cur.Score = 0
+			f.hits[h.PassageID] = cur
+		}
+		cur.Score += s
+		if h.Compared {
+			cur.Similarity, cur.Compared = h.Similarity, true
+		}
+		cur.best = min(cur.best, rank)
+	}
+}
+
+// ranked is the passages found, best first. Equal scores, as all those past
+// FusionDepth have, go by their best rank, so a longer list only ever adds
+// to the end.
+func (f *fused) ranked() []Hit {
+	all := make([]*fusedHit, 0, len(f.hits))
+	for _, h := range f.hits {
+		all = append(all, h)
+	}
+	slices.SortFunc(all, func(a, b *fusedHit) int {
+		return cmp.Or(cmp.Compare(b.Score, a.Score), cmp.Compare(a.best, b.best), cmp.Compare(a.PassageID, b.PassageID))
 	})
+	out := make([]Hit, len(all))
+	for i, h := range all {
+		out[i] = h.Hit
+	}
 	return out
 }
 
 // Candidates is how many results each list contributes before fusion.
-func Candidates(limit int) int { return max(limit*4, 50) }
+func Candidates(limit int) int { return max(limit, FusionDepth) }

@@ -3,6 +3,7 @@ package bench
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/dholliday3/quarry/embed"
 	"github.com/dholliday3/quarry/internal/testdb"
@@ -80,5 +81,42 @@ func TestRunBEIRFixture(t *testing.T) {
 	// Each query shares words with its answer, so keyword search finds it.
 	if kw := res.Modes[0]; kw.Mode != "keyword" || kw.Recall < 0.6 {
 		t.Fatalf("keyword: %+v", kw)
+	}
+}
+
+func TestSupersededCopies(t *testing.T) {
+	plain, err := LoadBEIR(tiny, BEIROptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_800_000_000, 0)
+	ds, err := Supersede(plain, 3, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ds.N != plain.N+3 || len(ds.superseded) != 3 {
+		t.Fatalf("%d documents and %d pairs, want %d and 3", ds.N, len(ds.superseded), plain.N+3)
+	}
+	for i := range ds.N {
+		d := ds.Doc(i)
+		if at, ok := ds.Lookup(d.ID); !ok || at != i || ds.ID(i) != d.ID || d.UpdatedAt == 0 || d.UpdatedAt > now.Unix() {
+			t.Errorf("document %d: %+v found at %d %v", i, d, at, ok)
+		}
+	}
+	for _, p := range ds.superseded {
+		cur, _ := ds.Lookup(p.current)
+		old, _ := ds.Lookup(p.old)
+		if a, b := ds.Doc(cur), ds.Doc(old); a.UpdatedAt <= b.UpdatedAt || a.Title != b.Title {
+			t.Errorf("%s from %d has a copy from %d", a.ID, a.UpdatedAt, b.UpdatedAt)
+		}
+	}
+	res, err := Run(context.Background(), Config{Dataset: ds, Backend: "sqlite", Embedder: embed.Hash{Dims: 64}, Concurrency: 2, LimitQueries: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range res.Modes {
+		if m.Superseded == nil || m.Superseded.Pairs != 3 || m.OffTopic == nil || m.OffTopic.Queries != len(offTopic) || m.Limits == nil || m.Limits.TopChanged != 0 {
+			t.Errorf("%s: %+v %+v %+v", m.Mode, m.Superseded, m.OffTopic, m.Limits)
+		}
 	}
 }

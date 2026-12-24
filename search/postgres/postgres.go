@@ -346,7 +346,7 @@ func (ix *Index) keyword(ctx context.Context, q search.Query, n int) ([]search.H
 		// finds titles; searching the title column too would count them twice.
 		sql = `SELECT id, document_id, pdb.score(id) FROM passages
 			WHERE text ||| $1::text AND tenant_id === $2::text AND acl === $3::text[]` + filter + `
-			ORDER BY pdb.score(id) DESC LIMIT $4`
+			ORDER BY pdb.score(id) DESC, id LIMIT $4`
 	} else {
 		sql = `WITH q AS (SELECT replace(plainto_tsquery('english', $1)::text, '&', '|')::tsquery AS q)
 			SELECT id, document_id, ts_rank_cd(to_tsvector('english', title || ' ' || text), q.q)
@@ -384,7 +384,29 @@ func (ix *Index) vector(ctx context.Context, q search.Query, n int) ([]search.Hi
 		hits, err = collect(tx.Query(ctx, sql, args...))
 		return err
 	})
+	for i := range hits {
+		hits[i].Similarity, hits[i].Compared = hits[i].Score, true
+	}
 	return hits, err
+}
+
+// Similarities implements search.Comparer.
+func (ix *Index) Similarities(ctx context.Context, q search.Query, ids []int64) (map[int64]float64, error) {
+	rows, err := ix.pool.Query(ctx, `SELECT id, similarity FROM (
+			SELECT id, 1 - (embedding <=> $1::vector) AS similarity FROM passages
+			WHERE id = ANY($2) AND tenant_id = $3 AND dims = $4 AND model = $5) t
+		WHERE similarity <> 'NaN'::float8`, pgvector.NewVector(q.Vector), ids, q.TenantID, len(q.Vector), q.Model)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[int64]float64, len(ids))
+	var id int64
+	var s float64
+	_, err = pgx.ForEachRow(rows, []any{&id, &s}, func() error {
+		out[id] = s
+		return nil
+	})
+	return out, err
 }
 
 func collect(rows pgx.Rows, err error) ([]search.Hit, error) {

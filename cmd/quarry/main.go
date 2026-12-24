@@ -225,7 +225,7 @@ func open(ctx context.Context, path string, serving bool) (*app, error) {
 		// A repeated search skips the model's round trip.
 		emb = embed.CacheQueries(emb, e.QueryCacheSize, secs(e.QueryCacheTTLSecs))
 	} else {
-		log.Warn("no embedding model set; using the offline hashing embedder, which finds shared words, not meaning")
+		log.Warn("no embedding model set; searches use keywords alone, and mode \"vector\" the offline hashing embedder, which finds shared words, not meaning")
 	}
 	var rr rerank.Reranker
 	if r := cfg.Rerank; r.Provider != "" {
@@ -244,6 +244,7 @@ func open(ctx context.Context, path string, serving bool) (*app, error) {
 		return nil, fmt.Errorf("QUARRY_FUSION (search.fusion): %w", err)
 	}
 	a.engine = &engine.Engine{Store: st, Index: index, Embedder: emb, Reranker: rr, Log: log, Fusion: fusion, HybridAlpha: cfg.Search.HybridAlpha,
+		KeywordOnly: cfg.Embeddings.URL == "", Calibrate: cfg.Embeddings.URL != "", KeepAll: cfg.IsSet("search.min_similarity"),
 		Limits: engine.Limits{DefaultLimit: cfg.Search.DefaultLimit, MaxLimit: cfg.Search.MaxLimit, PassagesPerDoc: cfg.Search.PassagesPerDocument,
 			EmbedQuery:       secs(cfg.Embeddings.QueryTimeoutSecs),
 			AssistCandidates: cfg.Assist.MaxCandidates, AssistRewrite: secs(cfg.Assist.RewriteTimeoutSecs), AssistPick: secs(cfg.Assist.PickTimeoutSecs)}}
@@ -421,6 +422,7 @@ func serve(ctx context.Context, stop context.CancelFunc, args []string) error {
 	wg.Go(func() { a.upgrade(bg) })
 	wg.Go(func() { a.runner.Run(bg) })
 	errc := make(chan error, 1)
+	a.engine.StartMeasuring()
 	go func() { errc <- srv.Serve(l) }()
 	attrs := []any{"addr", l.Addr().String(), "search", a.engine.Index.Name(), "embedder", a.engine.Embedder.Model(), "version", version}
 	if a.cfg.SQLitePath != "" {

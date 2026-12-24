@@ -175,6 +175,7 @@ Without an embedding model, use the default `-embedder hash`. It hashes
 words and word pairs, so its "vector" search is a weak second keyword
 matcher: vector and hybrid numbers with it test the plumbing (filters,
 fusion, latency), not semantic quality, and the hybrid-gain gate is skipped.
+A server without a model does not do this: its hybrid searches use keywords.
 With a model, point `-embedder openai` at any OpenAI-compatible endpoint:
 
 ```sh
@@ -236,6 +237,53 @@ measured, is reported as skipped; only failures change the exit status.
 | Hybrid and keyword p95 under 150 ms at 100k passages | p95 latency <= 150 ms, corpora of 100k passages or more | The interactive budget for an agent's search call at a realistic company size, at `-concurrency` (4) concurrent searches. |
 | No permission leaks | 0 | Any leak is a security bug; the check is independent of Quarry's ACL code. |
 | No failed searches | 0 hybrid errors | A run with errors is not a measurement. |
+| The limit does not change the first result | 0 of the queries checked | Asking for more results should only add some (`-limit-queries`, limits 1 to 50). |
+
+## Telling a good match from none (December 2026)
+
+Measured on the 1,400 Cranfield abstracts (225 questions on aerodynamics)
+and the 36 company documents of `examples/eval/sample` (14 questions), with
+three embedding models, SQLite, hybrid mode. "Off topic" is 30 questions
+neither set answers, such as "sourdough starter feeding schedule"
+(`offTopic` in `superseded.go`). "Older first" adds an older copy of 150
+Cranfield documents, a word in fifteen changed, and gives every document a
+date at random (`-superseded 150`).
+
+| | bge-small-en-v1.5 | all-MiniLM-L6-v2 | arctic-embed-xs |
+| --- | --- | --- | --- |
+| nDCG@10, Cranfield | 0.424, was 0.424 | 0.417, was 0.417 | 0.410, was 0.412 |
+| nDCG@10, company documents | 1.000, was 1.000 | 1.000, was 1.000 | 1.000, was 1.000 |
+| Off topic, documents returned: Cranfield / company | 2.2 / 0.4, was 10 / 10 | 0.9 / 0.0, was 10 / 10 | 0.0 / 0.1, was 10 / 10 |
+| Off topic, nothing or only weak matches | 87% / 97% | 93% / 100% | 100% / 100% |
+| Answerable, wrongly nothing or only weak matches | 0% / 0% | 0% / 0% | 1.3% / 21% (3 of 14) |
+| First result changes with the limit | 0 of 100, was 6 | 0 of 100, was 7 | 0 of 100, was 4 |
+| Older copy first | 1 of 150, was 35 | 2 of 150, was 50 | 2 of 150, was 49 |
+
+How the numbers in `engine/relevance.go` were chosen: in standard
+deviations above the mean similarity of unrelated texts, the best answer to
+a question was at 4.2 or more in the company set for bge and MiniLM, while
+the nearest document to an off-topic question was at 2.6 or less for half of
+them and at 4.3 or less for 95%. So a match below 4 is called weak, and below
+3 it is left out. Leaving out matches below 3 in every search cost up to 0.07
+of recall on the company set, so it only happens in a search with no match
+above 4; with that no answer was lost there.
+
+A general preference for newer documents (`recency_boost`) was tried as the
+default and dropped: at 0.05 an older copy still came first for 30 of 150
+(bge), and it cost up to 0.005 nDCG@10 where dates mean nothing. Comparing the
+texts instead costs none. Two texts count as versions of one when they share
+three quarters of the shorter one's words, leaving out those of the title and
+the query, or half when the titles say so ("Refund policy 2020" and "Refund
+policy"). A looser rule, with no regard to how well each matches the query,
+brought the older copy to 0 of 150 but also put one weekly report above
+another that answered the question.
+
+A fourth model, qwen3-embedding-0.6b, run on the company set alone, returned
+nothing for any off-topic question and wrongly marked none of the 14.
+
+In keyword mode with no model (synthetic corpus, 10k passages), 93% of
+off-topic searches return only weak matches, and so do 8% of the answerable
+ones with BM25 (16% with Postgres full-text ranking).
 
 ## Results on the development machine (13 December 2026)
 

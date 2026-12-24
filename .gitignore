@@ -2,6 +2,7 @@
 /data
 __pycache__/
 target/
+*.test
 bench/data/
 bench/embed-cache/
 bench/results/
