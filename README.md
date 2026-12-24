@@ -163,7 +163,7 @@ curl -s localhost:7700/v1/search -H "Authorization: Bearer $SERVICE_TOKEN" \
 Put secrets in a source config as references: `env:QUARRY_SOURCE_*` for
 an environment variable on the server, or `secret:NAME` for a secret stored
 encrypted in Quarry (`PUT /v1/secrets/NAME`, with `QUARRY_MASTER_KEY` set).
-A literal value is stored as written and shown to admins.
+A credential written into the config itself is refused.
 
 ## Connecting an agent
 
@@ -339,7 +339,7 @@ leave a wider default in force.
 - **Upgrading.** The server migrates its database on start. Read
   [docs/upgrading.md](docs/upgrading.md) for defaults that changed.
 
-Commands: `quarry serve`, `quarry token create -kind ...`, `quarry
+Commands: `quarry serve`, `quarry token create -kind ... [-expires 90d]`, `quarry
 settings` (also `quarry config show`), `quarry healthcheck` (exit 0 if the
 server on `server.addr` is ready), `quarry version` (also `--version`,
 `-v`). `serve`, `token create` and `settings` take `--config <file>`.

@@ -29,6 +29,11 @@ Every built-in connector passes the same conformance suite
 | `domain:<example.com>` | Everyone whose email is at that domain. |
 | `group:<namespace>:<id>` | The members the source reports for that group. |
 
+Any other entry, such as `Public` or a bare email address, lets nobody in. It
+is kept, so a typo can hide a document but never open it, and the answer to
+the push names it in `warnings` (up to 20) with what was probably meant. A
+sync writes the same to the server's log.
+
 A source may only report members of groups in namespaces it owns: built-in
 kinds own theirs (`slack`, `google`), every source owns the namespace named
 like the source, and an admin can grant more in the source's config
@@ -92,7 +97,8 @@ error, or leave that set or slice as it is (see
    reads one item live with its current permissions. Sources of a kind that
    can fetch may run in `index_only` content mode, keeping passages but no
    full text in Quarry.
-4. Register the kind in `connectors/all`.
+4. Register the kind in `connectors/all`, naming the config keys that hold
+   credentials: the API takes those only as references and never shows them.
 5. Run `conformance.Run` from your package's tests (below).
 
 ## Content modes
