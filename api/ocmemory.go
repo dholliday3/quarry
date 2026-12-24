@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -162,7 +163,11 @@ func (s *server) ocRecall(ctx context.Context, w http.ResponseWriter, c *caller,
 	sources := []ocSource{}
 	for _, h := range results {
 		var b strings.Builder
-		b.WriteString("## " + h.Title + "\n")
+		b.WriteString("## " + h.Title)
+		if h.Weak {
+			b.WriteString(" (weak match)")
+		}
+		b.WriteString("\n")
 		for _, p := range h.Passages {
 			b.WriteString(strings.TrimSpace(p.Text) + "\n")
 		}
@@ -232,10 +237,7 @@ func (s *server) ocTool(ctx context.Context, w http.ResponseWriter, c *caller, r
 		}
 		// A long document is cut to fit the platform's limit; next_offset
 		// says where to read on.
-		if over := jsonSize(doc) - ocResponseBudget; over > 0 {
-			doc.Text = truncateBytes(doc.Text, max(0, len(doc.Text)-over-1024))
-			doc.NextOffset = doc.Offset + len(doc.Text)
-		}
+		fitDocument(&doc, ocResponseBudget)
 		writeJSON(w, http.StatusOK, map[string]any{"result": doc})
 		return nil
 	}
@@ -253,9 +255,32 @@ func toolFailed(ctx context.Context, err error) error {
 	return newError(http.StatusBadRequest, "tool_failed", err.Error())
 }
 
+// fitDocument shortens a document's text until it takes at most budget bytes
+// as JSON, where a quote or a line break takes more than in the text. It
+// always leaves some text, so reading on from NextOffset gets further.
+func fitDocument(doc *documentView, budget int) {
+	cut := func(n int) {
+		if text := truncateBytes(doc.Text, max(n, utf8.UTFMax)); len(text) < len(doc.Text) {
+			doc.Text, doc.NextOffset = text, doc.Offset+len(text)
+		}
+	}
+	cut(budget)
+	for len(doc.Text) > utf8.UTFMax {
+		size := jsonSize(doc)
+		if size <= budget {
+			return
+		}
+		cut(min(len(doc.Text)-1, len(doc.Text)*budget/size))
+	}
+}
+
+// jsonSize is how many bytes writeJSON writes for v, about.
 func jsonSize(v any) int {
-	b, _ := json.Marshal(v)
-	return len(b)
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
+	return b.Len()
 }
 
 // truncateBytes cuts s to at most n bytes without splitting a character.

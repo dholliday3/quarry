@@ -23,6 +23,10 @@ var rankingTests = []test{
 	{"WithoutAModelHybridIsKeyword", keywordOnly},
 	{"NothingFoundIsTold", nothingFound},
 	{"TheNewestVersionComesFirst", newestVersion},
+	{"LongDocumentsDoNotTieTheOrderToTheLimit", longDocuments},
+	{"ALongDocumentIsJudgedByItsNearestPassage", nearestPassage},
+	{"WhatCannotBeComparedIsJudgedByItsWords", notComparable},
+	{"ADocumentJustMadePrivateDoesNotShowThatSomethingMatched", justMadePrivate},
 }
 
 func limitsAgree(t *testing.T, e *engine.Engine) {
@@ -196,5 +200,169 @@ func newestVersion(t *testing.T, e *engine.Engine) {
 		if mode != search.Vector && rs[0].Title != "Refund policy 2020" {
 			t.Errorf("%s: asked for 2020, got %s first", mode, rs[0].Title)
 		}
+	}
+}
+
+type rerankWord string
+
+func (rerankWord) Model() string { return "word" }
+func (w rerankWord) Rerank(_ context.Context, _ string, texts []string) ([]float64, error) {
+	out := make([]float64, len(texts))
+	for i, t := range texts {
+		if strings.Contains(t, string(w)) {
+			out[i] = 1
+		}
+	}
+	return out, nil
+}
+
+// A few long documents can hold all of the best passages. A search for one
+// result then looks as far as one for ten.
+func longDocuments(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src := source(t, e, "docs")
+	now := time.Now().Unix()
+	const year = 365 * 24 * 3600
+	var evs []connector.Event
+	for i := range 4 {
+		var b strings.Builder
+		for n := range 3000 {
+			fmt.Fprintf(&b, "deploy rollback guide step%d_%d deploy rollback notes ", i, n)
+		}
+		evs = append(evs, dated(fmt.Sprint("long", i), fmt.Sprintf("Manual %c", 'a'+i), b.String(), "", now-5*year))
+	}
+	for i := range 20 {
+		evs = append(evs, dated(fmt.Sprint("note", i), fmt.Sprintf("Note %c", 'a'+i), fmt.Sprintf("deploy %s", strings.Repeat(fmt.Sprintf("word%c other%c ", 'a'+i, 'a'+i), 30)), "", now))
+	}
+	evs = append(evs, dated("canary", "Canary", "deploy with canaries "+strings.Repeat("many other words about something ", 20), "", now))
+	apply(t, e, src.ID, evs...)
+	check := func(what string, r engine.Request) {
+		var most []string
+		for _, limit := range []int{16, 1, 3, 10} {
+			r.Query, r.Limit = "deploy rollback", limit
+			rs, err := e.Search(ctx, Tenant, acl.Anonymous(), r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for i, res := range rs {
+				got = append(got, res.Title)
+				if i > 0 && res.Score > rs[i-1].Score+1e-6 {
+					t.Errorf("%s %s: scores rise at %d: %v after %v", what, r.Mode, i, res.Score, rs[i-1].Score)
+				}
+			}
+			if most == nil {
+				most = got
+			}
+			if len(got) != limit || !slices.Equal(got, most[:limit]) {
+				t.Errorf("%s %s: limit %d gives %v, limit 16 %v", what, r.Mode, limit, got, most)
+			}
+		}
+	}
+	for _, mode := range modes {
+		check("plain", engine.Request{Mode: mode})
+		check("boost", engine.Request{Mode: mode, RecencyBoost: 1})
+		e.Reranker = rerankWord("canaries")
+		check("reranked", engine.Request{Mode: mode})
+		e.Reranker = nil
+	}
+	e.Limits.PassagesPerDoc = 5
+	rs, err := e.Search(ctx, Tenant, acl.Anonymous(), engine.Request{Query: "deploy rollback", Mode: search.Keyword})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 4 {
+		if len(rs[i].Passages) != 5 {
+			t.Errorf("result %d shows %d passages, want the 5 set", i, len(rs[i].Passages))
+		}
+	}
+}
+
+func measure(t *testing.T, e *engine.Engine) {
+	t.Helper()
+	e.Calibrate = true
+	if err := e.MeasureUnrelated(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func nearestPassage(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src := source(t, e, "docs")
+	e.Embedder = topics{e.Embedder}
+	apply(t, e, src.ID,
+		doc("1", "Handbook", strings.Repeat("The customer lobby is cleaned daily, customer mugs too. ", 150)+strings.Repeat("If a buyer is unhappy we reimburse what they paid. ", 60), acl.Public),
+		doc("2", "Lunch", "The salad bar opens at noon.", acl.Public))
+	measure(t, e)
+	for _, mode := range []search.Mode{search.Hybrid, search.Vector} {
+		rs, err := e.Search(ctx, Tenant, acl.Anonymous(), engine.Request{Query: "customer lobby money back", Mode: mode})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rs) == 0 || rs[0].Title != "Handbook" || rs[0].Weak || rs[0].Similarity < 0.5 ||
+			!slices.ContainsFunc(rs[0].Passages, func(p engine.Passage) bool { return strings.Contains(p.Text, "reimburse") }) {
+			t.Errorf("%s: the passage that answers is lost: %+v", mode, rs)
+		}
+	}
+}
+
+// refusing gives no vector for texts that hold a word.
+type refusing struct {
+	embed.Embedder
+	word string
+}
+
+func (r refusing) EmbedPassages(ctx context.Context, texts []string) ([][]float32, error) {
+	out, err := r.Embedder.EmbedPassages(ctx, texts)
+	for i, t := range texts {
+		if strings.Contains(t, r.word) {
+			out[i] = nil
+		}
+	}
+	return out, err
+}
+
+func notComparable(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src := source(t, e, "docs")
+	e.Embedder = refusing{topics{e.Embedder}, "unreadable"}
+	apply(t, e, src.ID, doc("1", "Data moves", "Database migration steps, unreadable.", acl.Public), doc("2", "Lunch", "The salad bar opens at noon.", acl.Public))
+	measure(t, e)
+	rs, err := e.Search(ctx, Tenant, acl.Anonymous(), engine.Request{Query: "zebra migration patterns"})
+	if err != nil || len(rs) != 1 || rs[0].Title != "Data moves" || !rs[0].Weak {
+		t.Errorf("a passage with no embedding: %+v %v", rs, err)
+	}
+	// A question of nothing but small words has none to miss.
+	rs, err = e.Search(ctx, Tenant, acl.Anonymous(), engine.Request{Query: "who are we and what do we do"})
+	if err != nil || slices.ContainsFunc(rs, func(r engine.Result) bool { return !r.Weak }) {
+		t.Errorf("only small words: %+v %v", rs, err)
+	}
+}
+
+// afterSearch runs a function between the index search and the reads that
+// follow it.
+type afterSearch struct {
+	search.Index
+	do func()
+}
+
+func (a afterSearch) Search(ctx context.Context, q search.Query) ([]search.Hit, error) {
+	hits, err := a.Index.Search(ctx, q)
+	a.do()
+	return hits, err
+}
+
+func justMadePrivate(t *testing.T, e *engine.Engine) {
+	ctx := context.Background()
+	src := source(t, e, "docs")
+	e.Embedder = topics{e.Embedder}
+	apply(t, e, src.ID, doc("1", "Lunch", "The salad bar opens at noon.", acl.Public), doc("2", "Codes", "Error codes of the queue.", acl.Public),
+		doc("3", "Refunds", "Customers get a refund within 30 days.", acl.Public))
+	measure(t, e)
+	index := e.Index
+	e.Index = afterSearch{index, func() { apply(t, e, src.ID, connector.SetACL{ExternalID: "3", ACL: []string{"user:a@x.com"}}) }}
+	rs, err := e.Search(ctx, Tenant, acl.Anonymous(), engine.Request{Query: "money back"})
+	if err != nil || len(rs) != 0 {
+		t.Errorf("found %+v %v, want nothing, as if the document had never been there", rs, err)
 	}
 }

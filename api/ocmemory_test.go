@@ -195,6 +195,44 @@ func TestMemoryTools(t *testing.T) {
 	}
 }
 
+// Text that takes more room as JSON is cut shorter, never to nothing, and
+// its parts make up the whole.
+func TestMemoryFetchOfTextWithEscapes(t *testing.T) {
+	en := newEnv(t)
+	for name, text := range map[string]string{
+		"html":     strings.Repeat("<a href=\"x\">&amp;</a>\n", 12000),
+		"code":     strings.Repeat("\tif a < b && c > d {\n\t\treturn \"\\\\\"\n\t}\n", 5000),
+		"controls": "start " + strings.Repeat("\x01\x02\t\"", 40000) + " end",
+		"japanese": strings.Repeat("返金は三十日以内です。\n", 30000),
+		"plain":    strings.Repeat("Quokka habitat survey results. ", 100000),
+	} {
+		en.must(en.do("POST", "/v1/sources/"+en.wiki+"/documents", en.connector, nil, map[string]any{"upsert": []any{doc(name, name, text)}}), 200, nil)
+		whole := en.do("GET", "/v1/documents/"+model.DocumentID(en.wiki, name), en.service, nil, nil).json(t)["text"].(string)
+		var got strings.Builder
+		offset, parts := 0.0, 0
+		for ; parts < 200; parts++ {
+			r := en.do("POST", "/oc/memory", en.service, nil, map[string]any{"version": 1, "operation": "tool", "partition": "p",
+				"tool": "fetch", "arguments": map[string]any{"id": model.DocumentID(en.wiki, name), "offset": offset, "limit": 200000}})
+			if r.status != 200 || len(r.body) > 64<<10 {
+				t.Fatalf("%s: %d, %d bytes", name, r.status, len(r.body))
+			}
+			part := r.json(t)["result"].(map[string]any)
+			got.WriteString(part["text"].(string))
+			if part["next_offset"] == nil {
+				break
+			}
+			if next := part["next_offset"].(float64); next <= offset {
+				t.Fatalf("%s: next_offset %v after %v", name, next, offset)
+			} else {
+				offset = next
+			}
+		}
+		if got.String() != whole || len(whole) < 100000 {
+			t.Errorf("%s: %d parts make %d bytes, want %d", name, parts, got.Len(), len(whole))
+		}
+	}
+}
+
 func TestMemoryRequestRules(t *testing.T) {
 	en := newEnv(t)
 	code := func(body map[string]any) (int, string) {
