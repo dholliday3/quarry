@@ -3,9 +3,12 @@ on:
   push:
     branches: [main]
   pull_request:
-# A newer push replaces a run still in progress on the same branch.
+  # release.yml runs these same checks before a release.
+  workflow_call:
+# A newer push replaces a run still in progress on the same branch. Called from
+# release.yml, github.workflow is "release", so a push never cancels a release.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: checks-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   test:

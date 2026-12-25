@@ -1,0 +1,105 @@
+name: release
+run-name: ${{ inputs.trial && 'trial' || 'release' }} ${{ inputs.version }}
+
+# Tags a version on main and publishes its GitHub release, with generated notes.
+# Started by hand only (Actions > release > Run workflow). A trial, the default,
+# does everything except create the tag and the release.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to release, such as v1.2.3
+        required: true
+        type: string
+      trial:
+        description: Trial run (check everything, create nothing)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+# One at a time, and never cancelled halfway.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash # adds pipefail
+
+env:
+  GH_REPO: ${{ github.repository }}
+  VERSION: ${{ inputs.version }}
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Only main is released
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Run this from main, not $GITHUB_REF_NAME."
+          exit 1
+      - name: The version is well formed and new
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          number='(0|[1-9][0-9]*)'
+          if ! [[ $VERSION =~ ^v$number\.$number\.$number$ ]]; then
+            echo "::error::The version must look like v1.2.3."
+            exit 1
+          fi
+          tags=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$VERSION" --jq '.[].ref')
+          if grep -qxF "refs/tags/$VERSION" <<<"$tags"; then
+            echo "::error::$VERSION already has a tag."
+            exit 1
+          fi
+
+  checks:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: checks
+    runs-on: ubuntu-latest
+    # The only job that can write. It checks out and runs no code from the repo.
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      # Needs the write permission but saves nothing, so a trial also proves that
+      # the token has it.
+      - name: Write the notes
+        run: |
+          gh api "repos/$GH_REPO/releases/generate-notes" \
+            -f tag_name="$VERSION" -f target_commitish="$GITHUB_SHA" --jq .body >notes.md
+          { echo "# $VERSION on $GITHUB_SHA"; echo; cat notes.md; } | tee -a "$GITHUB_STEP_SUMMARY"
+      # GitHub refuses to tag a commit that changes a workflow file unless a branch
+      # still points at it, and an old run started again shouldn't release old code.
+      - name: main hasn't moved and the version is still new
+        run: |
+          main=$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)
+          if [[ $main != "$GITHUB_SHA" ]]; then
+            echo "::error::main moved to $main after this run started. Start a new run."
+            exit 1
+          fi
+          tags=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$VERSION" --jq '.[].ref')
+          if grep -qxF "refs/tags/$VERSION" <<<"$tags"; then
+            echo "::error::$VERSION got a tag after this run started."
+            exit 1
+          fi
+      - name: Trial, so nothing was created
+        if: inputs.trial
+        run: echo "Trial run. No tag or release was created." | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Create the tag and the release
+        if: ${{ !inputs.trial }}
+        run: |
+          gh release create "$VERSION" --target "$GITHUB_SHA" --title "$VERSION" --notes-file notes.md
+          tagged=$(gh api "repos/$GH_REPO/git/ref/tags/$VERSION" --jq .object.sha)
+          if [[ $tagged != "$GITHUB_SHA" ]]; then
+            echo "::error::$VERSION is on $tagged, not on the commit this run checked."
+            exit 1
+          fi
+          echo "Released $VERSION." | tee -a "$GITHUB_STEP_SUMMARY"

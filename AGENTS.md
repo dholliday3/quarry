@@ -25,4 +25,5 @@ Quarry is a service, not a library. It is deployed once, next to the agents, and
 - **Never log, print or return to a model** a token, connector secret or document a caller can't see.
 - **Fail closed.** An unknown principal sees public documents only; a missing ACL hides the document.
 - **New connectors** pass the conformance suite (`connector/conformance`) and refuse config keys they don't read.
+- **Releases need Daniel's yes for that version.** Merging to `main` isn't one. The `release` workflow makes the tag and the GitHub release; run it as a trial first (README, Releasing).
 - **Writing:** docs, errors, commit messages and pull requests lead with the result, in plain words and short sentences.
