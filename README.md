@@ -377,6 +377,22 @@ The GitHub connector follows the shape of Onyx's MIT-licensed connector
 Quarry's own. A first version in Rust is kept under `reference/rust` for
 comparison, with a review of it in `reference/review-2026-12-13.md`.
 
+### Releasing
+
+A release is a version tag on `main` plus a GitHub release with generated
+notes. Start it by hand: Actions > release > Run workflow, or
+
+```sh
+gh workflow run release.yml -R dholliday3/quarry -f version=v1.2.3              # trial
+gh workflow run release.yml -R dholliday3/quarry -f version=v1.2.3 -f trial=false
+```
+
+It refuses a version that isn't `vX.Y.Z` or already has a tag, runs every CI
+check, and writes the notes to the run's summary. A trial stops there, and is
+the default. With `trial=false` it then creates the tag and the release on the
+commit it checked. If `main` moves during the run it creates nothing: start it
+again. A release needs Daniel's yes for that version; a trial doesn't.
+
 ## License
 
 Not chosen yet.
