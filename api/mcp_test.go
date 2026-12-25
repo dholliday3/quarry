@@ -1,9 +1,16 @@
 package api
 
 import (
+	"encoding/json"
+	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"testing"
+	"unicode/utf8"
+
+	"github.com/dholliday3/quarry/engine"
+	"github.com/dholliday3/quarry/model"
 )
 
 // mcp posts one JSON-RPC message the way a streamable HTTP client does.
@@ -70,15 +77,18 @@ func TestMCP(t *testing.T) {
 		}
 	}
 
-	// Search as the CFO finds the plan, with text and structured content.
+	// Search as the CFO finds the plan. The text is all there is: structured
+	// content would send every passage twice.
 	res := en.call(en.service, "cfo@acme.com", "search", map[string]any{"query": "restructuring"})
 	if res["isError"] == true || !strings.Contains(text(res), "Restructuring plan") {
 		t.Fatalf("search: %v", res)
 	}
-	results := res["structuredContent"].(map[string]any)["results"].([]any)
-	id := results[0].(map[string]any)["id"].(string)
-	if id != en.secret {
-		t.Errorf("first result %s", id)
+	if res["structuredContent"] != nil {
+		t.Errorf("the results are sent twice: %v", res)
+	}
+	id := en.secret
+	if first := strings.SplitN(text(res), "\n", 3)[1]; !strings.Contains(first, id) || !strings.Contains(first, "source: wiki (push)") {
+		t.Errorf("first result: %s", first)
 	}
 	// As nobody, it is not there.
 	res = en.call(en.service, "", "search", map[string]any{"query": "restructuring", "mode": "keyword", "limit": 5})
@@ -96,11 +106,10 @@ func TestMCP(t *testing.T) {
 	if res["isError"] == true || !strings.Contains(text(res), "Do not share") {
 		t.Fatalf("fetch: %v", res)
 	}
-	sc := res["structuredContent"].(map[string]any)
-	if !strings.Contains(sc["text"].(string), "Do not share") {
-		t.Errorf("structured fetch: %v", sc)
+	if res["structuredContent"] != nil || !strings.Contains(text(res), "source: wiki (push)") {
+		t.Errorf("fetch: %v", res)
 	}
-	if strings.Contains(text(res), "group:wiki:execs") || sc["acl"] != nil {
+	if strings.Contains(text(res), "group:wiki:execs") {
 		t.Errorf("fetch leaks the ACL: %v", res)
 	}
 	// The same fetch for someone else is a tool error, not a leak.
@@ -125,5 +134,108 @@ func TestMCP(t *testing.T) {
 	}
 	if r := en.do("GET", "/mcp", en.service, map[string]string{"Accept": "text/event-stream"}, nil); r.status != http.StatusMethodNotAllowed {
 		t.Errorf("GET /mcp: %d", r.status)
+	}
+}
+
+// A long document comes in parts that add up to the whole, over MCP, REST and
+// the memory API.
+func TestLongDocumentsComeInParts(t *testing.T) {
+	en := newEnv(t)
+	var b strings.Builder
+	for i := range 6000 {
+		fmt.Fprintf(&b, "Zeile %d über Rückerstattung 返金ポリシー.\n", i)
+	}
+	whole := strings.TrimSpace(b.String())
+	en.must(en.do("POST", "/v1/sources/"+en.wiki+"/documents", en.admin, nil, map[string]any{
+		"upsert": []map[string]any{{"external_id": "long", "title": "Long", "text": whole, "acl": []string{"public"}}}}), 200, nil)
+	id := model.DocumentID(en.wiki, "long")
+
+	next := regexp.MustCompile(`\n\n\[(\d+) more bytes\. To read on, fetch (\S+) with offset (\d+)\.\]$`)
+	var got strings.Builder
+	args := map[string]any{"id": id}
+	for parts := 1; ; parts++ {
+		res := en.call(en.service, "", "fetch", args)
+		part := text(res)
+		if res["isError"] == true || len(part) > fetchPart+500 || parts > 12 {
+			t.Fatalf("part %d: %d bytes, %.200s", parts, len(part), part)
+		}
+		_, body, _ := strings.Cut(part, "\n\n")
+		m := next.FindStringSubmatch(part)
+		if m == nil {
+			got.WriteString(body)
+			break
+		}
+		if m[2] != id {
+			t.Fatalf("told to fetch %s", m[2])
+		}
+		got.WriteString(strings.TrimSuffix(body, m[0]))
+		args = map[string]any{"id": id, "offset": json.Number(m[3])}
+	}
+	if got.String() != whole {
+		t.Errorf("the parts make %d bytes, want %d", got.Len(), len(whole))
+	}
+
+	get := func(query string, status int) (d map[string]any) {
+		en.must(en.do("GET", "/v1/documents/"+id+query, en.service, nil, nil), status, &d)
+		return d
+	}
+	if d := get("", 200); d["text"] != whole || d["size"] != float64(len(whole)) || d["next_offset"] != nil || d["source"] != "wiki" || d["source_kind"] != "push" {
+		t.Errorf("without a limit the whole text comes: %v %v %v", d["size"], d["next_offset"], d["source"])
+	}
+	var rest strings.Builder
+	for offset := 0.0; ; {
+		d := get(fmt.Sprintf("?offset=%.0f&limit=70001", offset), 200)
+		rest.WriteString(d["text"].(string))
+		if d["next_offset"] == nil {
+			break
+		}
+		offset = d["next_offset"].(float64)
+	}
+	if rest.String() != whole {
+		t.Error("the parts read over REST do not make the whole")
+	}
+	for _, bad := range []string{"?offset=-1", "?limit=0", "?limit=x", fmt.Sprintf("?offset=%d", len(whole))} {
+		get(bad, 400)
+	}
+	if res := en.call(en.service, "", "fetch", map[string]any{"id": id, "offset": len(whole) + 5}); res["isError"] != true || !strings.Contains(text(res), "past the end") {
+		t.Errorf("an offset past the end: %v", res)
+	}
+}
+
+func TestCutKeepsCharactersWhole(t *testing.T) {
+	const whole = "ab 返金 c"
+	for limit := 1; limit <= len(whole)+1; limit++ {
+		var got strings.Builder
+		for offset := 0; ; {
+			v := documentView{Text: whole, Size: len(whole)}
+			v.cut(offset, limit)
+			if !utf8.ValidString(v.Text) || v.Text == "" {
+				t.Fatalf("limit %d, offset %d: %q", limit, offset, v.Text)
+			}
+			got.WriteString(v.Text)
+			if v.NextOffset == 0 {
+				break
+			}
+			offset = v.NextOffset
+		}
+		if got.String() != whole {
+			t.Errorf("limit %d: %q", limit, got.String())
+		}
+	}
+}
+
+func TestSearchTextTellsWeakMatches(t *testing.T) {
+	long := strings.Repeat("word ", 400)
+	weak := engine.Result{Title: "Handbook", DocumentID: "doc_1", Source: "Handbook", SourceKind: "google_drive", Weak: true,
+		MissingWords: []string{"zebra"}, Passages: []engine.Passage{{Text: long}, {Text: "second"}}}
+	good := engine.Result{Title: "Zebras", DocumentID: "doc_2", SourceID: "src_1", Passages: []engine.Passage{{Text: long}, {Text: "second"}}}
+	got := searchText([]engine.Result{weak})
+	if !strings.HasPrefix(got, "No good match.") || !strings.Contains(got, "source: Handbook (google_drive) | weak match, lacks: zebra") ||
+		len(got) > 700 || strings.Contains(got, "second") {
+		t.Errorf("only a weak match:\n%s", got)
+	}
+	got = searchText([]engine.Result{good, weak})
+	if strings.Contains(got, "No good match") || !strings.Contains(got, strings.TrimSpace(long)) || !strings.Contains(got, "second") {
+		t.Errorf("a good match and a weak one:\n%s", got)
 	}
 }

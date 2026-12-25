@@ -77,6 +77,12 @@ side, and an existing install may notice them:
   number (`0` for everything) for the old behaviour; a server that sets it
   already sees no change. Results have three new fields, `similarity`,
   `weak` and `missing_words` ([API](api.md#results)).
+- **The MCP tools answer in text alone.** `search` and `fetch` used to send
+  the same content a second time as `structuredContent`, which doubled their
+  size. A program (not a model) that reads that field should call
+  `POST /v1/search` and `GET /v1/documents/{id}` instead, whose answers are
+  as before with some new fields. MCP `fetch` now returns a document over
+  40,000 bytes in parts and says how to read on.
 - **The newest version of a text comes first**, and the order of results no
   longer changes with `limit`, so some searches put another document first
   than before.
