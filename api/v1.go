@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -345,11 +346,10 @@ type sourceView struct {
 	LastPruneError *string    `json:"last_prune_error,omitempty"`
 }
 
-func viewSource(src model.Source, admin bool, count int64) sourceView {
+func (s *server) viewSource(src model.Source, admin bool, count int64) sourceView {
 	v := sourceView{ID: src.ID, Kind: src.Kind, Name: src.Name, ContentMode: src.ContentMode, LastSyncAt: src.LastSyncAt}
 	if admin {
-		// The stored config holds references (secret:NAME), never values.
-		v.Config = src.Config
+		v.Config = s.hideSecrets(src.Kind, src.Config)
 		v.Documents = &count
 		v.LastError = &src.LastError
 		v.Syncing = &src.Syncing
@@ -375,7 +375,7 @@ func (s *server) listSources(w http.ResponseWriter, r *http.Request, c *caller) 
 	}
 	out := make([]sourceView, 0, len(srcs))
 	for _, src := range srcs {
-		out = append(out, viewSource(src, admin, counts[src.ID]))
+		out = append(out, s.viewSource(src, admin, counts[src.ID]))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"sources": out})
 	return nil
@@ -412,7 +412,7 @@ func (s *server) createSource(w http.ResponseWriter, r *http.Request, c *caller)
 	if mode == model.IndexOnly && body.Kind == "push" {
 		return badRequest("push sources cannot be index_only: Quarry cannot read their items back")
 	}
-	cfg, err := s.checkConfig(r.Context(), c.tenant, body.Kind, mode, body.Config)
+	cfg, err := s.checkConfig(r.Context(), c.tenant, body.Kind, mode, body.Config, nil)
 	if err != nil {
 		return err
 	}
@@ -423,7 +423,7 @@ func (s *server) createSource(w http.ResponseWriter, r *http.Request, c *caller)
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusCreated, viewSource(src, true, 0))
+	writeJSON(w, http.StatusCreated, s.viewSource(src, true, 0))
 	return nil
 }
 
@@ -435,14 +435,22 @@ func checkSourceName(name string) error {
 }
 
 // checkConfig checks a source config given over the API, as strictly for
-// a change as for a new source, and returns it ({} for none).
-func (s *server) checkConfig(ctx context.Context, tenant, kind string, mode model.ContentMode, cfg json.RawMessage) (json.RawMessage, error) {
+// a change as for a new source, and returns it ({} for none). stored is the
+// config it replaces, if any.
+func (s *server) checkConfig(ctx context.Context, tenant, kind string, mode model.ContentMode, cfg, stored json.RawMessage) (json.RawMessage, error) {
 	if len(cfg) == 0 || string(cfg) == "null" {
 		cfg = json.RawMessage("{}")
 	}
-	var tree map[string]any
-	if err := json.Unmarshal(cfg, &tree); err != nil || tree == nil {
+	tree, err := configTree(cfg)
+	if err != nil || tree == nil {
 		return nil, badRequest("config must be a JSON object")
+	}
+	if err := s.checkSecrets(kind, tree, stored); err != nil {
+		return nil, err
+	}
+	// What was checked is what is stored: of a key given twice, one value.
+	if cfg, err = json.Marshal(tree); err != nil {
+		return nil, err
 	}
 	conn, err := s.validateConfig(ctx, tenant, kind, tree)
 	if err != nil {
@@ -452,6 +460,82 @@ func (s *server) checkConfig(ctx context.Context, tenant, kind string, mode mode
 		return nil, badRequest("%s sources cannot be index_only: they cannot read an item back from the source", kind)
 	}
 	return cfg, nil
+}
+
+// hiddenSecret stands in for a credential stored in a source's config as
+// written, which builds before this one allowed. Sent back in a change, it
+// means the stored one.
+const hiddenSecret = "[hidden]"
+
+// configTree parses a source's config, numbers as they are written.
+func configTree(config json.RawMessage) (map[string]any, error) {
+	var tree map[string]any
+	dec := json.NewDecoder(bytes.NewReader(config))
+	dec.UseNumber()
+	err := dec.Decode(&tree)
+	return tree, err
+}
+
+// literalSecrets returns the keys of a config that hold a credential as it
+// is, not a reference to one. A connector reads its config with
+// encoding/json, to which Token and TOKEN are token too.
+func (s *server) literalSecrets(kind string, tree map[string]any) []string {
+	var keys []string
+	for key, v := range tree {
+		text, isText := v.(string)
+		if v == nil || isText && (text == "" || isRef(text)) {
+			continue
+		}
+		if slices.ContainsFunc(s.Runner.Registry.Secrets(kind), func(name string) bool { return strings.EqualFold(name, key) }) {
+			keys = append(keys, key)
+		}
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+// checkSecrets refuses credentials given as they are: the config is stored
+// in plain text and shown to admins, so it may only refer to them. One that
+// is already stored may stay, and takes the place of hiddenSecret in tree.
+func (s *server) checkSecrets(kind string, tree map[string]any, stored json.RawMessage) error {
+	literal := s.literalSecrets(kind, tree)
+	if len(literal) == 0 {
+		return nil
+	}
+	var old map[string]any
+	if len(stored) > 0 {
+		var err error
+		if old, err = configTree(stored); err != nil {
+			return err
+		}
+	}
+	for _, key := range literal {
+		kept := false
+		for _, name := range s.literalSecrets(kind, old) {
+			if strings.EqualFold(name, key) && (tree[key] == hiddenSecret || reflect.DeepEqual(tree[key], old[name])) {
+				tree[key], kept = old[name], true
+				break
+			}
+		}
+		if !kept {
+			return badRequest(`%s must not be written into the config: store it with PUT /v1/secrets/NAME and give "secret:NAME", or set it on the server as %sNAME and give "env:%[2]sNAME"`, key, secrets.EnvPrefix)
+		}
+	}
+	return nil
+}
+
+// hideSecrets returns a source's config as admins see it: references to
+// credentials show, credentials do not.
+func (s *server) hideSecrets(kind string, config json.RawMessage) json.RawMessage {
+	tree, err := configTree(config)
+	if err != nil {
+		return nil // nothing in it can be shown to be safe
+	}
+	for _, key := range s.literalSecrets(kind, tree) {
+		tree[key] = hiddenSecret
+	}
+	out, _ := json.Marshal(tree)
+	return out
 }
 
 type updateSourceBody struct {
@@ -485,7 +569,7 @@ func (s *server) updateSource(w http.ResponseWriter, r *http.Request, c *caller)
 	}
 	cfg := src.Config
 	if body.Config != nil {
-		if cfg, err = s.checkConfig(r.Context(), c.tenant, src.Kind, src.ContentMode, body.Config); err != nil {
+		if cfg, err = s.checkConfig(r.Context(), c.tenant, src.Kind, src.ContentMode, body.Config, src.Config); err != nil {
 			return err
 		}
 	}
@@ -530,7 +614,7 @@ func (s *server) updateSource(w http.ResponseWriter, r *http.Request, c *caller)
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, viewSource(updated, true, counts[updated.ID]))
+	writeJSON(w, http.StatusOK, s.viewSource(updated, true, counts[updated.ID]))
 	return nil
 }
 
@@ -844,6 +928,9 @@ type tokenBody struct {
 	// exact names, stored as ids).
 	Sources []string `json:"sources"`
 	Label   string   `json:"label"`
+	// ExpiresAt is a number of days, a date or an RFC 3339 time; left out it
+	// is never.
+	ExpiresAt *string `json:"expires_at"`
 }
 
 type createdToken struct {
@@ -862,6 +949,13 @@ func (s *server) createToken(w http.ResponseWriter, r *http.Request, c *caller) 
 		return badRequest("%v", err)
 	}
 	t := model.Token{TenantID: c.tenant, Kind: kind, Label: strings.TrimSpace(body.Label)}
+	if body.ExpiresAt != nil {
+		at, err := model.ParseExpiry(*body.ExpiresAt, time.Now())
+		if err != nil {
+			return badRequest("expires_at: %s", err.Error())
+		}
+		t.ExpiresAt = &at
+	}
 	principal := acl.NormalizeEmail(body.Principal)
 	if hasNUL(t.Label, principal) {
 		return badRequest("label and principal may not contain NUL bytes")

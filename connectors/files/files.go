@@ -135,6 +135,12 @@ func New(config json.RawMessage, env connector.Env) (connector.Connector, error)
 	if len(def) == 0 {
 		return nil, errors.New("files source config: acl is empty, so nobody could read the files")
 	}
+	for _, t := range def {
+		// A source already stored keeps running, with nobody let in by it.
+		if problem := acl.Problem(t); problem != "" && !env.StoredConfig {
+			return nil, fmt.Errorf("files source config: acl entry %q lets nobody in: %s", t, problem)
+		}
+	}
 	log := env.Log
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)

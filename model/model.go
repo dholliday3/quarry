@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -51,7 +52,12 @@ type Token struct {
 	Sources   []string  `json:"sources,omitempty"`
 	Label     string    `json:"label,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
+	// ExpiresAt is when the token stops working; nil is never.
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 }
+
+// Expired reports whether the token no longer works at now.
+func (t Token) Expired(now time.Time) bool { return t.ExpiresAt != nil && !now.Before(*t.ExpiresAt) }
 
 type Source struct {
 	ID         string          `json:"id"`
@@ -196,4 +202,24 @@ func Version(versionHash string, acl []string) string {
 	slices.Sort(sorted)
 	sum := sha256.Sum256([]byte(versionHash + "\x1f" + strings.Join(sorted, "\x1f")))
 	return hex.EncodeToString(sum[:])[:32]
+}
+
+// ParseExpiry reads when a token is to stop working: a number of days from
+// now ("90d"), a date (the start of that day, UTC) or an RFC 3339 time.
+func ParseExpiry(s string, now time.Time) (time.Time, error) {
+	s = strings.TrimSpace(s)
+	if days, ok := strings.CutSuffix(s, "d"); ok {
+		if n, err := strconv.Atoi(days); err == nil && n > 0 && n <= 36500 {
+			return now.AddDate(0, 0, n).UTC(), nil
+		}
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.DateOnly} {
+		if t, err := time.Parse(layout, s); err == nil {
+			if !t.After(now) {
+				return time.Time{}, fmt.Errorf("%s is in the past", s)
+			}
+			return t.UTC(), nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("%q is not a number of days (90d), a date (2027-03-31) or an RFC 3339 time", s)
 }

@@ -130,6 +130,19 @@ func Open(ctx context.Context, path string, opt Options) (*DB, error) {
 			}
 		}
 	}
+	if version == 1 || version == 2 {
+		// 3: tokens may expire. A build that does not know it would take an
+		// expired token, so it must not open the file.
+		var has bool
+		if err := db.w.QueryRowContext(ctx, `SELECT count(*) > 0 FROM pragma_table_info('tokens') WHERE name = 'expires_at'`).Scan(&has); err != nil {
+			return fail(err)
+		}
+		if !has {
+			if _, err := db.w.ExecContext(ctx, `ALTER TABLE tokens ADD COLUMN expires_at INTEGER`); err != nil {
+				return fail(fmt.Errorf("sqlite: migrate to schema 3: %w", err))
+			}
+		}
+	}
 	// documents.version_hash came after schema 2; added in place, so an
 	// older build can still open the file. A new file gains it with the
 	// table, below.
@@ -305,7 +318,7 @@ func affected(res sql.Result, err error) error {
 }
 
 // schemaVersion is stored in PRAGMA user_version, for future migrations.
-const schemaVersion = 2
+const schemaVersion = 3
 
 const schema = `
 CREATE TABLE IF NOT EXISTS tenants (
@@ -323,7 +336,8 @@ CREATE TABLE IF NOT EXISTS tokens (
 	label      TEXT NOT NULL DEFAULT '',
 	created_at INTEGER NOT NULL,
 	revoked_at INTEGER,
-	sources    TEXT NOT NULL DEFAULT '[]'
+	sources    TEXT NOT NULL DEFAULT '[]',
+	expires_at INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS sources (

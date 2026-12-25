@@ -519,7 +519,7 @@ func readyURL(addr string) (string, error) {
 
 func token(ctx context.Context, args []string) error {
 	if len(args) == 0 || args[0] != "create" {
-		return errors.New("usage: quarry token create [--config file] -kind admin|service|user|connector [-principal email] [-source id] [-sources ids or names] [-label text]")
+		return errors.New("usage: quarry token create [--config file] -kind admin|service|user|connector [-principal email] [-source id] [-sources ids or names] [-expires 90d or 2027-03-31] [-label text]")
 	}
 	fs := flag.NewFlagSet("token create", flag.ContinueOnError)
 	cfgPath := fs.String("config", os.Getenv(config.FileEnv), "the settings file")
@@ -528,6 +528,12 @@ func token(ctx context.Context, args []string) error {
 	source := fs.String("source", "", "the push source, for connector tokens")
 	sources := fs.String("sources", "", "comma-separated source ids or exact names a service or user token is limited to")
 	label := fs.String("label", "", "a note on what the token is for")
+	var until *time.Time
+	fs.Func("expires", "when the token stops working: a number of days (90d), a date (the start of that day, UTC) or an RFC 3339 time; never without it", func(s string) error {
+		at, err := model.ParseExpiry(s, time.Now())
+		until = &at
+		return err
+	})
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -569,7 +575,7 @@ func token(ctx context.Context, args []string) error {
 			return fmt.Errorf("no source with the id or exact name %q", unmatched)
 		}
 	}
-	_, secret, err := a.store.CreateToken(ctx, model.Token{TenantID: a.cfg.Server.Tenant, Kind: k, Principal: *principal, SourceID: *source, Sources: scope, Label: *label})
+	_, secret, err := a.store.CreateToken(ctx, model.Token{TenantID: a.cfg.Server.Tenant, Kind: k, Principal: *principal, SourceID: *source, Sources: scope, Label: *label, ExpiresAt: until})
 	if err != nil {
 		return err
 	}

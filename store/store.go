@@ -176,6 +176,7 @@ func now() time.Time { return time.Now().UTC() }
 var columns = []struct{ table, name, def string }{
 	// Source ids a service or user token is limited to; empty means all.
 	{"tokens", "sources", "text[] NOT NULL DEFAULT '{}'"},
+	{"tokens", "expires_at", "timestamptz"},
 	{"sources", "content_mode", "text NOT NULL DEFAULT 'full'"},
 	// Failed runs since the last good one, and when the last of them ended.
 	{"sources", "failures", "int NOT NULL DEFAULT 0"},

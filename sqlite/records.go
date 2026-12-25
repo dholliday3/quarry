@@ -71,22 +71,25 @@ func (db *DB) ImportToken(ctx context.Context, t model.Token, secret string) (mo
 
 func (db *DB) insertToken(ctx context.Context, t model.Token, secret string, replace bool) (model.Token, error) {
 	t.ID = randomID("tok_", 8)
+	forever := t.ExpiresAt == nil
 	t.Principal = strings.ToLower(strings.TrimSpace(t.Principal))
 	var created int64
+	var expires sql.NullInt64
 	var sources string
 	err := db.write(ctx, func(tx *sql.Tx, _ *change) error {
 		var tenant, kind string
 		var revoked bool
 		if err := tx.QueryRowContext(ctx, `
-			INSERT INTO tokens (id, tenant_id, hash, kind, principal, source_id, label, created_at, sources)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			INSERT INTO tokens (id, tenant_id, hash, kind, principal, source_id, label, created_at, sources, expires_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT (hash) DO UPDATE SET hash = excluded.hash
-			RETURNING id, tenant_id, kind, revoked_at IS NOT NULL, created_at, sources`,
-			t.ID, t.TenantID, hashToken(secret), string(t.Kind), t.Principal, t.SourceID, t.Label, nowMS(), list(t.Sources),
-		).Scan(&t.ID, &tenant, &kind, &revoked, &created, &sources); err != nil {
+			RETURNING id, tenant_id, kind, revoked_at IS NOT NULL, created_at, sources, expires_at`,
+			t.ID, t.TenantID, hashToken(secret), string(t.Kind), t.Principal, t.SourceID, t.Label, nowMS(), list(t.Sources), expiryMS(t.ExpiresAt),
+		).Scan(&t.ID, &tenant, &kind, &revoked, &created, &sources, &expires); err != nil {
 			return err
 		}
-		if err := store.CheckReimport(t, tenant, kind, revoked); err != nil {
+		t.ExpiresAt = expiryTime(expires)
+		if err := store.CheckReimport(t, tenant, kind, revoked, forever); err != nil {
 			return err
 		}
 		if !replace || t.Label == "" {
@@ -105,6 +108,20 @@ func (db *DB) insertToken(ctx context.Context, t model.Token, secret string, rep
 	return t, err
 }
 
+func expiryMS(t *time.Time) any {
+	if t == nil {
+		return nil
+	}
+	return t.UnixMilli()
+}
+
+func expiryTime(ms sql.NullInt64) *time.Time {
+	if !ms.Valid {
+		return nil
+	}
+	return new(time.UnixMilli(ms.Int64).UTC())
+}
+
 func parseList(s string) ([]string, error) {
 	var out []string
 	if err := json.Unmarshal([]byte(s), &out); err != nil {
@@ -121,12 +138,16 @@ func (db *DB) LookupToken(ctx context.Context, secret string) (model.Token, erro
 	var t model.Token
 	var kind, sources string
 	var created int64
+	var expires sql.NullInt64
 	err := db.r.QueryRowContext(ctx, `
-		SELECT id, tenant_id, kind, principal, source_id, label, created_at, sources
+		SELECT id, tenant_id, kind, principal, source_id, label, created_at, sources, expires_at
 		FROM tokens WHERE hash = ? AND revoked_at IS NULL`, hashToken(secret),
-	).Scan(&t.ID, &t.TenantID, &kind, &t.Principal, &t.SourceID, &t.Label, &created, &sources)
+	).Scan(&t.ID, &t.TenantID, &kind, &t.Principal, &t.SourceID, &t.Label, &created, &sources, &expires)
 	t.Kind = model.TokenKind(kind)
-	t.CreatedAt = time.UnixMilli(created).UTC()
+	t.CreatedAt, t.ExpiresAt = time.UnixMilli(created).UTC(), expiryTime(expires)
+	if err == nil && t.Expired(time.Now()) {
+		return model.Token{}, store.ErrExpired
+	}
 	if err == nil {
 		t.Sources, err = parseList(sources)
 	}
@@ -135,7 +156,7 @@ func (db *DB) LookupToken(ctx context.Context, secret string) (model.Token, erro
 
 func (db *DB) ListTokens(ctx context.Context, tenantID string) ([]model.Token, error) {
 	rows, err := db.r.QueryContext(ctx, `
-		SELECT id, kind, principal, source_id, label, created_at, sources FROM tokens
+		SELECT id, kind, principal, source_id, label, created_at, sources, expires_at FROM tokens
 		WHERE tenant_id = ? AND revoked_at IS NULL ORDER BY created_at, id`, tenantID)
 	if err != nil {
 		return nil, err
@@ -146,7 +167,8 @@ func (db *DB) ListTokens(ctx context.Context, tenantID string) ([]model.Token, e
 		var t model.Token
 		var kind, sources string
 		var created int64
-		if err := rows.Scan(&t.ID, &kind, &t.Principal, &t.SourceID, &t.Label, &created, &sources); err != nil {
+		var expires sql.NullInt64
+		if err := rows.Scan(&t.ID, &kind, &t.Principal, &t.SourceID, &t.Label, &created, &sources, &expires); err != nil {
 			return nil, err
 		}
 		var err error
@@ -155,7 +177,7 @@ func (db *DB) ListTokens(ctx context.Context, tenantID string) ([]model.Token, e
 		}
 		t.Kind = model.TokenKind(kind)
 		t.TenantID = tenantID
-		t.CreatedAt = time.UnixMilli(created).UTC()
+		t.CreatedAt, t.ExpiresAt = time.UnixMilli(created).UTC(), expiryTime(expires)
 		out = append(out, t)
 	}
 	return out, rows.Err()

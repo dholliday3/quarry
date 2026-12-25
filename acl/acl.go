@@ -46,6 +46,44 @@ func Normalize(tokens []string) []string {
 	return out
 }
 
+// Problem says why a normalized token lets nobody in, or "" when it is one
+// of the four kinds. A token of another kind is kept, since dropping it
+// could leave an ACL empty or make it look right, but no person ever holds
+// it.
+func Problem(token string) string {
+	kind, rest, _ := strings.Cut(token, ":")
+	switch kind {
+	case Public:
+		if token == Public {
+			return ""
+		}
+	case "user":
+		if strings.Contains(rest, "@") {
+			return ""
+		}
+		return "user: needs an email address"
+	case "domain":
+		if rest != "" && !strings.Contains(rest, "@") {
+			return ""
+		}
+		return "domain: needs a domain, such as domain:example.com"
+	case "group":
+		if ns, id, ok := strings.Cut(rest, ":"); ok && ns != "" && id != "" {
+			return ""
+		}
+		return "group: needs a namespace and an id, such as group:hr-wiki:editors"
+	}
+	switch low := strings.ToLower(token); {
+	case low == Public || low == "everyone" || low == "all" || low == "*" || low == "anyone":
+		return `did you mean "public"?`
+	case strings.HasPrefix(low, "user:") || strings.HasPrefix(low, "domain:") || strings.HasPrefix(low, "group:"):
+		return "the part before the colon is lower case"
+	case strings.Contains(token, "@") && !strings.Contains(token, ":"):
+		return `an email address needs "user:" before it`
+	}
+	return "an entry is public, user:<email>, domain:<domain> or group:<namespace>:<id>"
+}
+
 // Narrow returns an ACL that only lets in people both lists do, as far as
 // the tokens tell: a group's members are not known here, so a token in one
 // list and a group in the other share nobody. It is who may read a stored

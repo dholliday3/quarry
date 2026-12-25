@@ -89,7 +89,26 @@ side, and an existing install may notice them:
   searches wait while it does. Passages already stored are then indexed in
   the background; nothing is embedded again. Stop older servers first:
   passages they write are not indexed this way until their document next
-  changes.
+  changes. The same goes for passages written after going back to an older
+  build.
+- **Credentials in a source config must be references.** The API used to
+  accept a Slack, GitHub, Intercom or Google credential written into the
+  config, store it in plain text and show it to admins. It now refuses one
+  and says how to store it (`PUT /v1/secrets/NAME`, then `secret:NAME`, or
+  `env:QUARRY_SOURCE_NAME`). Sources that already have one keep working, and
+  show `"[hidden]"` in its place. To clean one up, store the secret and
+  `PATCH` the source with the reference; replace the credential too if
+  admins should not have seen it. A Google `service_account` given as an
+  object counts as a credential even if its private key is a reference: store
+  the whole JSON as one secret.
+- **Pushes warn about ACL entries that let nobody in**, such as `Public` for
+  `public`: the answer has a new field, `warnings`. They are applied as
+  before. A `files` source's config with such an entry in `acl` is refused
+  when it is created or changed.
+- **Tokens can expire** (`expires_at`). Those already made never do. SQLite
+  files are marked so that older builds, which would ignore the date, refuse
+  them; back up the file first if you may want to go back. On Postgres stop
+  older servers first, for the same reason.
 - **The newest version of a text comes first**, and the order of results no
   longer changes with `limit`, so some searches put another document first
   than before.

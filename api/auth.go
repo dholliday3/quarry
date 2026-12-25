@@ -46,6 +46,9 @@ func (s *server) authenticateAs(r *http.Request, asPerson bool) (*caller, error)
 	if errors.Is(err, store.ErrNotFound) {
 		return nil, errUnauthorized
 	}
+	if errors.Is(err, store.ErrExpired) {
+		return nil, newError(http.StatusUnauthorized, "token_expired", "this token has expired; an admin can make a new one")
+	}
 	if err != nil {
 		return nil, err
 	}
