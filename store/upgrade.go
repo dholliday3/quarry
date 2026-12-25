@@ -8,6 +8,8 @@ import (
 	"slices"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/dholliday3/quarry/internal/spaceless"
 )
 
 // Meta is a small key-value table for Quarry's own bookkeeping, such as
@@ -28,7 +30,14 @@ type Meta interface {
 	// size than dims, so each is indexed anew when next written, and returns
 	// their sources.
 	ForgetWrongSizes(ctx context.Context, tenantID, embedModel string, dims int) ([]string, error)
+	// IndexSpaceless adds to the keyword index the passages in scripts
+	// written without spaces, such as Japanese, that were stored before they
+	// were indexed for it, and returns how many. It runs once.
+	IndexSpaceless(ctx context.Context) (int64, error)
 }
+
+// MetaSpaceless records that IndexSpaceless has run.
+const MetaSpaceless = "passages.spaceless"
 
 var _ Meta = (*Store)(nil)
 
@@ -95,6 +104,64 @@ func (s *Store) ForgetWrongSizes(ctx context.Context, tenantID, embedModel strin
 	return slices.Sorted(maps.Keys(sources)), nil
 }
 
+func (s *Store) IndexSpaceless(ctx context.Context) (int64, error) {
+	if done, err := s.Meta(ctx, MetaSpaceless); err != nil || done == "done" {
+		return 0, err
+	}
+	var top int64
+	if err := s.Pool.QueryRow(ctx, `SELECT COALESCE(max(id), 0) FROM passages`).Scan(&top); err != nil {
+		return 0, err
+	}
+	const batch = 1000
+	var indexed int64
+	for lo := int64(0); lo < top; lo += batch {
+		var ids []int64
+		var grams []string
+		var id int64
+		var text string
+		rows, err := s.Pool.Query(ctx, `SELECT id, text FROM passages WHERE id > $1 AND id <= $2 AND grams = '' AND text ~ '`+spaceless.PostgresClass+`'`, lo, lo+batch)
+		if err == nil {
+			_, err = pgx.ForEachRow(rows, []any{&id, &text}, func() error {
+				ids, grams = append(ids, id), append(grams, spaceless.Index(text))
+				return nil
+			})
+		}
+		if err != nil {
+			return indexed, fmt.Errorf("look for text without spaces in passages %d-%d: %w", lo, lo+batch, err)
+		}
+		if len(ids) == 0 {
+			continue
+		}
+		n, err := s.updatePassages(ctx, ids, `UPDATE passages p SET grams = n.grams FROM unnest($1::bigint[], $2::text[]) AS n(id, grams) WHERE p.id = n.id`, ids, grams)
+		if err != nil {
+			return indexed, fmt.Errorf("index text without spaces in passages %d-%d: %w", lo, lo+batch, err)
+		}
+		indexed += n
+	}
+	if indexed > 0 {
+		if _, err := s.Pool.Exec(ctx, `VACUUM (ANALYZE) passages`); err != nil {
+			return indexed, fmt.Errorf("vacuum passages: %w", err)
+		}
+	}
+	return indexed, s.SetMeta(ctx, MetaSpaceless, "done")
+}
+
+// updatePassages runs an update of the passages named, with their documents
+// locked first in the order every write locks them, so it and a permission
+// change never wait for each other.
+func (s *Store) updatePassages(ctx context.Context, ids []int64, sql string, args ...any) (n int64, err error) {
+	err = pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT id FROM documents WHERE id IN (SELECT document_id FROM passages WHERE id = ANY($1))
+			ORDER BY `+lockOrder+` FOR UPDATE`, ids); err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, sql, args...)
+		n = tag.RowsAffected()
+		return err
+	})
+	return n, err
+}
+
 const metaPassageMeta = "passages.updated_at_author"
 
 // BackfillPassageMeta copies each document's update time and author onto
@@ -112,14 +179,21 @@ func (s *Store) BackfillPassageMeta(ctx context.Context) (int64, error) {
 	const batch = 5000
 	var updated int64
 	for lo := int64(0); lo < top; lo += batch {
-		tag, err := s.Pool.Exec(ctx, `UPDATE passages p SET updated_at = d.updated_at, author = d.author
-			FROM documents d
-			WHERE d.id = p.document_id AND p.id > $1 AND p.id <= $2
-			  AND (p.updated_at <> d.updated_at OR p.author <> d.author)`, lo, lo+batch)
+		rows, err := s.Pool.Query(ctx, `SELECT p.id FROM passages p JOIN documents d ON d.id = p.document_id
+			WHERE p.id > $1 AND p.id <= $2 AND (p.updated_at <> d.updated_at OR p.author <> d.author)`, lo, lo+batch)
+		var ids []int64
+		if err == nil {
+			ids, err = pgx.CollectRows(rows, pgx.RowTo[int64])
+		}
+		var n int64
+		if err == nil && len(ids) > 0 {
+			n, err = s.updatePassages(ctx, ids, `UPDATE passages p SET updated_at = d.updated_at, author = d.author
+				FROM documents d WHERE d.id = p.document_id AND p.id = ANY($1)`, ids)
+		}
 		if err != nil {
 			return updated, fmt.Errorf("backfill passages %d-%d: %w", lo, lo+batch, err)
 		}
-		updated += tag.RowsAffected()
+		updated += n
 	}
 	if updated > 0 {
 		if _, err := s.Pool.Exec(ctx, `VACUUM (ANALYZE) passages`); err != nil {

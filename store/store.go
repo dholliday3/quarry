@@ -188,6 +188,10 @@ var columns = []struct{ table, name, def string }{
 	// in small batches after start, outside this migration's lock.
 	{"passages", "updated_at", "bigint NOT NULL DEFAULT 0"},
 	{"passages", "author", "text NOT NULL DEFAULT ''"},
+	// The words of text in scripts written without spaces, such as Japanese,
+	// for the keyword index (package spaceless); empty for other text.
+	// IndexSpaceless fills older rows.
+	{"passages", "grams", "text NOT NULL DEFAULT ''"},
 }
 
 var indexes = []struct{ name, table, def string }{

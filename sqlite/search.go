@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/dholliday3/quarry/internal/spaceless"
 	"github.com/dholliday3/quarry/search"
 )
 
@@ -314,11 +315,16 @@ func (db *DB) visible(ctx context.Context, q search.Query, rs []ranked, n int) (
 // as BM25 search usually does. Quoting makes FTS5 syntax in the text (AND,
 // NEAR, column filters, *) plain words.
 func queryTerms(text string) []string {
+	// Text written without spaces is looked for as it was indexed (ftsText).
+	grams, text := spaceless.Query(text)
 	// Combining marks stay inside words, so decomposed text ("re\u0301sume\u0301",
 	// common from macOS and PDFs) is one word, as FTS5's tokenizer sees it.
 	words := strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
 		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && !unicode.IsMark(r)
 	})
+	// Neither kind crowds out the other when there are too many.
+	grams = grams[:min(len(grams), max(maxTerms/2, maxTerms-len(words)))]
+	words = append(grams, words...)
 	seen := map[string]bool{}
 	var terms []string
 	for _, w := range words {

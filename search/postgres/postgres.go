@@ -8,14 +8,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pgvector/pgvector-go"
 
+	"github.com/dholliday3/quarry/internal/spaceless"
 	"github.com/dholliday3/quarry/search"
 )
 
@@ -53,10 +56,11 @@ func Open(ctx context.Context, pool *pgxpool.Pool, requireBM25 bool) (*Index, er
 			if _, err := tx.Exec(ctx, `CREATE EXTENSION IF NOT EXISTS pg_search`); err != nil {
 				return fmt.Errorf("pg_search: %w", err)
 			}
-			// An index from before date and author filters is rebuilt once.
+			// An index from before date and author filters, or before text
+			// written without spaces (grams), is rebuilt once.
 			var def string
 			err := tx.QueryRow(ctx, `SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'passages_bm25'`).Scan(&def)
-			if err == nil && !strings.Contains(def, "updated_at") {
+			if err == nil && !strings.Contains(def, "grams") {
 				if _, err := tx.Exec(ctx, `DROP INDEX passages_bm25`); err != nil {
 					return fmt.Errorf("bm25 index: %w", err)
 				}
@@ -66,6 +70,7 @@ func Open(ctx context.Context, pool *pgxpool.Pool, requireBM25 bool) (*Index, er
 			if err := createIndex(ctx, tx, "passages_bm25", `CREATE INDEX passages_bm25 ON passages USING bm25 (
 				id,
 				(text::pdb.simple('stemmer=english')),
+				(grams::pdb.whitespace),
 				(tenant_id::pdb.literal),
 				(source_id::pdb.literal),
 				(acl::pdb.literal),
@@ -75,7 +80,7 @@ func Open(ctx context.Context, pool *pgxpool.Pool, requireBM25 bool) (*Index, er
 			}
 			// The full-text index of a server that had no pg_search is no
 			// longer read, but every write would still maintain it.
-			if _, err := tx.Exec(ctx, `DROP INDEX IF EXISTS passages_fts`); err != nil {
+			if _, err := tx.Exec(ctx, `DROP INDEX IF EXISTS passages_fts, passages_grams`); err != nil {
 				return err
 			}
 			ix.BM25 = true
@@ -84,6 +89,12 @@ func Open(ctx context.Context, pool *pgxpool.Pool, requireBM25 bool) (*Index, er
 		} else {
 			if err := createIndex(ctx, tx, "passages_fts", `CREATE INDEX passages_fts ON passages
 				USING gin (to_tsvector('english', title || ' ' || text))`); err != nil {
+				return err
+			}
+			// Text written without spaces is indexed by its grams, as they
+			// are: the parser would drop them under some locales.
+			if err := createIndex(ctx, tx, "passages_grams", `CREATE INDEX passages_grams ON passages
+				USING gin (`+gramsVector+`) WHERE grams <> ''`); err != nil {
 				return err
 			}
 			// Likewise a BM25 index left from a server with pg_search. Without
@@ -338,15 +349,47 @@ func filters(q search.Query, args []any, bm25 bool) (string, []any) {
 }
 
 func (ix *Index) keyword(ctx context.Context, q search.Query, n int) ([]search.Hit, error) {
-	args := []any{q.Text, q.TenantID, q.Tokens, n}
+	grams, plain := gramTerms(q.Text)
+	// The iphone of iPhoneの設定 is a word of other texts too.
+	text := q.Text
+	for _, g := range grams {
+		if !spaceless.Has(g) {
+			text += " " + g
+		}
+	}
+	args := []any{text, q.TenantID, q.Tokens, n}
 	filter, args := filters(q, args, ix.BM25)
 	var sql string
 	if ix.BM25 {
+		match := "text ||| $1::text"
+		if len(grams) > 0 {
+			args = append(args, strings.Join(grams, " "))
+			match += fmt.Sprintf(" OR grams ||| $%d::text", len(args))
+		}
+		if len(plain) > 0 {
+			// Few passages have plain words in grams, which would make "API"
+			// there look rarer, and count for more, than in text. So there it
+			// only counts as found.
+			args = append(args, strings.Join(plain, " "))
+			match += fmt.Sprintf(" OR grams ||| $%d::text::pdb.const(0.01)", len(args))
+		}
 		// A document's first passage starts with its title, so text alone
 		// finds titles; searching the title column too would count them twice.
 		sql = `SELECT id, document_id, pdb.score(id) FROM passages
-			WHERE text ||| $1::text AND tenant_id === $2::text AND acl === $3::text[]` + filter + `
+			WHERE (` + match + `) AND tenant_id === $2::text AND acl === $3::text[]` + filter + `
 			ORDER BY pdb.score(id) DESC, id LIMIT $4`
+	} else if len(grams)+len(plain) > 0 {
+		// The two parts are matched in turn, so each uses its index.
+		args = append(args, tsquery(append(grams, plain...)))
+		where := " AND tenant_id = $2 AND acl && $3" + filter
+		sql = fmt.Sprintf(`WITH q AS (SELECT replace(plainto_tsquery('english', $1)::text, '&', '|')::tsquery AS q)
+			SELECT id, document_id, sum(score) FROM (
+				SELECT id, document_id, ts_rank_cd(to_tsvector('english', title || ' ' || text), q.q)::float8 AS score
+				FROM passages, q WHERE to_tsvector('english', title || ' ' || text) @@ q.q%[1]s
+				UNION ALL
+				SELECT id, document_id, ts_rank(%[2]s, $%[3]d::tsquery)::float8
+				FROM passages WHERE grams <> '' AND %[2]s @@ $%[3]d::tsquery%[1]s) found
+			GROUP BY id, document_id ORDER BY 3 DESC, id LIMIT $4`, where, gramsVector, len(args))
 	} else {
 		sql = `WITH q AS (SELECT replace(plainto_tsquery('english', $1)::text, '&', '|')::tsquery AS q)
 			SELECT id, document_id, ts_rank_cd(to_tsvector('english', title || ' ' || text), q.q)
@@ -407,6 +450,33 @@ func (ix *Index) Similarities(ctx context.Context, q search.Query, ids []int64) 
 		return nil
 	})
 	return out, err
+}
+
+// gramsVector is what the full-text fallback indexes of passages.grams.
+const gramsVector = `array_to_tsvector(string_to_array(grams, ' '))`
+
+// gramTerms are the terms a query looks for in passages.grams, and its plain
+// words, which may be there too, for texts like iPhoneの設定.
+func gramTerms(query string) (grams, plain []string) {
+	grams, rest := spaceless.Query(query)
+	for w := range strings.FieldsFuncSeq(strings.ToLower(rest), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) && !unicode.IsMark(r) }) {
+		if len(w) <= spaceless.MaxWord && !slices.Contains(plain, w) && !slices.Contains(grams, w) && len(plain) < maxGrams {
+			plain = append(plain, w)
+		}
+	}
+	return grams[:min(len(grams), maxGrams)], plain
+}
+
+// maxGrams keeps a pasted page one quick search.
+const maxGrams = 256
+
+// tsquery matches any of the terms, taken as they are.
+func tsquery(terms []string) string {
+	quoted := make([]string, len(terms))
+	for i, t := range terms {
+		quoted[i] = "'" + strings.NewReplacer(`'`, `''`, `\`, `\\`).Replace(t) + "'"
+	}
+	return strings.Join(quoted, " | ")
 }
 
 func collect(rows pgx.Rows, err error) ([]search.Hit, error) {

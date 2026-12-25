@@ -12,6 +12,7 @@ import (
 	"unicode"
 
 	"github.com/dholliday3/quarry/embed"
+	"github.com/dholliday3/quarry/internal/spaceless"
 )
 
 // Search always has nearest passages to give, however far away they are. How
@@ -153,6 +154,9 @@ func termsOf(texts ...string) terms {
 	}
 	out := make(terms, 0, n/6+1)
 	for _, t := range texts {
+		for g := range strings.FieldsSeq(spaceless.Index(t)) {
+			out = append(out, termOf(stem(g)))
+		}
 		for w := range strings.FieldsFuncSeq(strings.ToLower(t), notWord) {
 			if !stopWords[w] {
 				out = append(out, termOf(stem(w)))
@@ -184,19 +188,46 @@ func (t terms) shared(o terms) int {
 	return n
 }
 
-// queryWord is a word of a query, as typed.
+// queryWord is a word of a query, as typed. A stretch of Japanese or another
+// script written without spaces is one word of many terms.
 type queryWord struct {
-	word string
-	term uint64
+	word  string
+	terms []uint64
+}
+
+// in reports whether a text of these terms has the word: half of the terms
+// of one that is really several words will do.
+func (q queryWord) in(texts []terms) bool {
+	n := 0
+	for _, term := range q.terms {
+		if slices.ContainsFunc(texts, func(t terms) bool { return t.has(term) }) {
+			n++
+		}
+	}
+	return 2*n >= len(q.terms) && n > 0
 }
 
 func queryWords(query string) []queryWord {
 	var out []queryWord
 	for w := range strings.FieldsFuncSeq(query, notWord) {
 		low := strings.ToLower(w)
-		t := termOf(stem(low))
-		if !stopWords[low] && !slices.ContainsFunc(out, func(q queryWord) bool { return q.term == t }) {
-			out = append(out, queryWord{w, t})
+		if stopWords[low] {
+			continue
+		}
+		q := queryWord{word: w}
+		if grams, _ := spaceless.Query(w); len(grams) > 0 {
+			// Pairs of Hiragana are mostly grammar: は, いつ, ますか.
+			if said := slices.DeleteFunc(slices.Clone(grams), spaceless.IsHiragana); len(said) > 0 {
+				grams = said
+			}
+			for _, g := range grams {
+				q.terms = append(q.terms, termOf(stem(g)))
+			}
+		} else {
+			q.terms = []uint64{termOf(stem(low))}
+		}
+		if !slices.ContainsFunc(out, func(o queryWord) bool { return slices.Equal(o.terms, q.terms) }) {
+			out = append(out, q)
 		}
 	}
 	return out
@@ -205,7 +236,7 @@ func queryWords(query string) []queryWord {
 func missingFrom(query []queryWord, texts ...terms) []string {
 	var missing []string
 	for _, q := range query {
-		if !slices.ContainsFunc(texts, func(t terms) bool { return t.has(q.term) }) {
+		if !q.in(texts) {
 			missing = append(missing, q.word)
 		}
 	}

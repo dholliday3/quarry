@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 
+	"github.com/dholliday3/quarry/internal/spaceless"
 	"github.com/dholliday3/quarry/store"
 )
 
@@ -37,6 +38,61 @@ func (db *DB) OtherModels(ctx context.Context, tenantID, embedModel string) (boo
 	var other bool
 	err := db.r.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM passages WHERE tenant_id = ? AND model <> ?)`, tenantID, embedModel).Scan(&other)
 	return other, err
+}
+
+func (db *DB) IndexSpaceless(ctx context.Context) (int64, error) {
+	if done, err := db.Meta(ctx, store.MetaSpaceless); err != nil || done == "done" {
+		return 0, err
+	}
+	// In batches of short transactions, so searches and writes carry on.
+	const batch = 1000
+	var indexed int64
+	for last, more := int64(0), true; more; {
+		n := int64(0)
+		err := db.write(ctx, func(tx *sql.Tx, _ *change) error {
+			type passage struct {
+				id          int64
+				title, text string
+			}
+			var found []passage
+			rows, err := tx.QueryContext(ctx, `SELECT p.id, d.title, p.text FROM passages p JOIN documents d ON d.id = p.document_id
+				WHERE p.id > ? ORDER BY p.id LIMIT ?`, last, batch)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			read := 0
+			for rows.Next() {
+				var p passage
+				if err := rows.Scan(&p.id, &p.title, &p.text); err != nil {
+					return err
+				}
+				read, last = read+1, p.id
+				if spaceless.Has(p.title) || spaceless.Has(p.text) {
+					found = append(found, p)
+				}
+			}
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			more = read == batch
+			for _, p := range found {
+				if _, err := tx.ExecContext(ctx, `DELETE FROM passages_fts WHERE rowid = ?`, p.id); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `INSERT INTO passages_fts (rowid, title, text) VALUES (?, ?, ?)`, p.id, ftsText(p.title), ftsText(p.text)); err != nil {
+					return err
+				}
+			}
+			n = int64(len(found))
+			return nil
+		})
+		if err != nil {
+			return indexed, err
+		}
+		indexed += n
+	}
+	return indexed, db.SetMeta(ctx, store.MetaSpaceless, "done")
 }
 
 func (db *DB) ForgetWrongSizes(ctx context.Context, tenantID, embedModel string, dims int) ([]string, error) {
