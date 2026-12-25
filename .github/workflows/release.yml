@@ -76,7 +76,7 @@ jobs:
           gh api "repos/$GH_REPO/releases/generate-notes" \
             -f tag_name="$VERSION" -f target_commitish="$GITHUB_SHA" --jq .body >notes.md
           { echo "# $VERSION on $GITHUB_SHA"; echo; cat notes.md; } | tee -a "$GITHUB_STEP_SUMMARY"
-      # GitHub refuses to tag a commit that changes a workflow file unless a branch
+      # GitHub can refuse to tag a commit that changes a workflow file unless a branch
       # still points at it, and an old run started again shouldn't release old code.
       - name: main hasn't moved and the version is still new
         run: |
@@ -99,7 +99,7 @@ jobs:
           gh release create "$VERSION" --target "$GITHUB_SHA" --title "$VERSION" --notes-file notes.md
           tagged=$(gh api "repos/$GH_REPO/git/ref/tags/$VERSION" --jq .object.sha)
           if [[ $tagged != "$GITHUB_SHA" ]]; then
-            echo "::error::$VERSION is on $tagged, not on the commit this run checked."
+            echo "::error::$VERSION is on $tagged, not on the commit this run checked. Take the release down."
             exit 1
           fi
           echo "Released $VERSION." | tee -a "$GITHUB_STEP_SUMMARY"
