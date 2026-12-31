@@ -395,4 +395,6 @@ again. A release needs Daniel's yes for that version; a trial doesn't.
 
 ## License
 
-Not chosen yet.
+MIT. See [LICENSE](LICENSE). The GitHub connector follows Onyx's
+MIT-licensed one, and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+carries Onyx's notice.
